@@ -1,11 +1,10 @@
-# Sumeragi committee and certificate structure
+# Sumeragi certificates and signed availability
 
-Import the local `iroha_sumeragi` package and call its `sumeragi` module.
-This ports structural checks from Iroha's sans-IO core. A successful shape
-check means the projected fields are eligible for further verification.
-Treat every certificate as unauthenticated until its exact subject and
-signatures have been verified against the independently authenticated
-committee of its height.
+This Kamotsu package verifies Iroha's canonical global CommitQC, the original
+proposer signature on an availability manifest, and each original row signature.
+It also exposes the structural quorum and timeout predicates from the Sumeragi
+sans-I/O core. Supply independently authenticated committee and layout material
+for the certificate's height.
 
 ## Preparing the expected context
 
@@ -31,6 +30,41 @@ caller supplies that canonical order so seat indices have a fixed meaning.
 These bytes are an existing preimage component. Full Norito message decoding
 belongs at the wire boundary.
 
+## Verifying a CommitQC
+
+1. Authenticate the global committee and its height range against the genesis
+   trust anchor or a verified schedule handoff. Provide the canonical key list
+   described above. Call `qc_wire::admit_roster` with the corresponding
+   96-byte proofs of possession in seat order before retaining that roster.
+   It verifies each proof with Iroha's key-bound BLS-normal PoP transcript.
+2. Call `qc_wire::decode_frame` for a complete compact Norito root frame of
+   `iroha_sumeragi::Qc`. For the nested QC inside a declared compact
+   `SyncEntry`, use `qc_wire::decode(data, start, end)`. Both enforce the
+   exact nine-field encoding, bounded bitmap and signature width.
+3. Call `qc_wire::verify_commit` with the original admitted keys, selected
+   context, consensus header hash and expected execution result. It checks
+   the Commit kind, instance, epoch number and context, height, subject,
+   exact quorum and bitmap. It hashes the 165-byte vote preimage with SHA-256
+   and verifies the IETF BLS12-381 min-pk POP aggregate under the selected
+   keys. Matching the subject binds the certificate to these supplied
+   identities. Execution, block body validation and authorization of a
+   successor schedule have separate checks.
+
+## Verifying availability
+
+`da_manifest::verify` consumes the canonical inner table from a decoded
+`AvailabilityFrame`, the checked consensus header fields, the scheduled
+Reed-Solomon-16 layout and the admitted roster. The caller also enforces the
+height range and block byte limit. The verifier checks layout caps, derives
+the exact row geometry, hashes the ordered commitment table and authenticates
+the original proposer's manifest and each row signature. The row transcript
+binds the row index, exact length and original commitment.
+
+A returned `Manifest` owns its verified commitments. Use `row_length` and
+`row_hash` to authenticate received or reconstructed row bytes. Row bodies,
+codeword reconstruction, execution and persistence belong to the consuming
+peer.
+
 ## Checking projections
 
 - `exact_signers` requires exactly ceil(n / 8) bytes, zero spare bits and
@@ -51,9 +85,9 @@ belongs at the wire boundary.
 
 These checks implement the structural portion of
 `crates/iroha_sumeragi/src/crypto.rs::Verifier` and sections 1 and 3.4 of
-`specs/sumeragi.md`. Key admission, proofs of possession, signed preimages,
-aggregate verification, durable voting, availability, state transitions and
-finality remain separate work. The library performs no signing or I/O.
+`specs/sumeragi.md`. The projection functions perform structural checks only. Use the CommitQC and
+availability verifiers above when admitting original evidence. Timeout
+aggregate authentication, durable voting and state transitions remain open. The library performs no signing or I/O.
 
 ## Replaying the checks
 
@@ -73,11 +107,35 @@ views, malformed certificates and the global policy. On hosts outside the
 native build target use `test` and `--backend interpreter`. Source refinement,
 release proofs and whole-peer qualification remain open.
 
+Replay the captured CommitQCs and signed row tables with the checked native
+target on arm64 macOS. The public vectors come from the three-block Iroha
+`fixtures/core/first_release_history` capture. The public keys and PoPs come
+from the deterministic four-validator test genesis. The optional checkout
+argument verifies both original block digests and the extracted frames.
+
+```sh
+python3 conformance/check_certificates.py --kamotsu "$(command -v kamotsu)" --iroha-root /path/to/iroha
+```
+
+The driver rejects mutated signatures, signer bitmaps, QCs with a changed
+view, result or kind, malformed frames and damaged row commitments. To
+compare the vote digest and aggregate against Rust directly, build
+`conformance/certificate_reference.rs` as a binary with path dependencies on
+the checkout's `iroha_crypto` (BLS enabled), `iroha_sumeragi` and `norito`.
+Pass its binary path with `--rust-reference`.
+
 ## Use with Kamotsu
 
 This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `iroha_sumeragi`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.
 
 ```sh
+git clone https://github.com/soramitsu/makoto-blake2.git blake2
+git clone https://github.com/soramitsu/makoto-blst.git blst
+git clone https://github.com/soramitsu/makoto-iroha-crypto.git iroha_crypto
+git clone https://github.com/soramitsu/makoto-iroha-primitives.git iroha_primitives
+git clone https://github.com/soramitsu/makoto-norito.git norito
+git clone https://github.com/soramitsu/makoto-sha2.git sha2
+git clone https://github.com/soramitsu/makoto-simdutf8.git simdutf8
 git clone https://github.com/soramitsu/makoto-iroha-sumeragi.git iroha_sumeragi
 kamotsu --package iroha_sumeragi check
 kamotsu --package iroha_sumeragi test

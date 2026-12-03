@@ -93,3 +93,9 @@ pub fn timeout_shape(
             && aggregate.len() == 96
             && signers.len() == has_high.len()
             && signers.len() == high_views.len();
+
+/// Check a canonical global roster in the first used bytes of a fixed buffer.
+pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority>;
+
+/// Enforce the same canonical signer rule on the first used bitmap bytes.
+pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool;

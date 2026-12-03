@@ -1,0 +1,370 @@
+use payload::Layout;
+use payload::Span;
+use sumeragi::VoteKind;
+
+#[derive(Copy)]
+struct Cursor {
+    at: usize,
+    end: usize,
+    failed: bool,
+}
+
+// Consumption is monotonic and failure permanent, including failed nested reads.
+fn field(data: &[u8], cursor: &mut Cursor) -> Span {
+    if !cursor.failed {
+        let member = payload::read_field(&data, cursor.at, cursor.end, Layout::Compact);
+        match member {
+            Some(span) => {
+                cursor.at = span.end;
+                return span;
+            }
+            None => {
+                cursor.failed = true;
+            }
+        }
+    }
+    Span { start: 0, end: 0 }
+}
+
+fn word(data: &[u8], cursor: &mut Cursor, width: usize) -> u64 {
+    let span = field(&data, &mut cursor);
+    let value = payload::read_word(&data, span.start, span.end, width);
+    match value {
+        Some(w) => {
+            if w.next == span.end {
+                return w.value;
+            }
+        }
+        None => {}
+    }
+    cursor.failed = true;
+    0
+}
+
+// Hash32 and AggregateSignature are single-field records of fixed-width raw arrays.
+fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
+    let outer = field(&data, &mut cursor);
+    let mut inner = Cursor { at: outer.start, end: outer.end, failed: cursor.failed };
+    let span = field(&data, &mut inner);
+    if inner.failed || inner.at != inner.end {
+        cursor.failed = true;
+    }
+    span
+}
+
+fn read_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8]) {
+    let span = wrapped(&data, &mut cursor);
+    if cursor.failed || span.end - span.start != out.len() {
+        cursor.failed = true;
+        return;
+    }
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        out[i] = data[span.start + i];
+        i += 1;
+    }
+}
+
+fn hash32(data: &[u8], cursor: &mut Cursor) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    read_fixed(&data, &mut cursor, &mut bytes);
+    bytes
+}
+
+fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
+    let span = wrapped(&data, &mut cursor);
+    let count = match payload::read_count(&data, span.start, span.end, Layout::Compact) {
+        Some(w) => w,
+        None => {
+            cursor.failed = true;
+            return 0;
+        }
+    };
+    if cursor.failed
+        || count.value == 0
+        || count.value > 4
+        || count.value != (span.end - count.next) as u64 {
+        cursor.failed = true;
+        return 0;
+    }
+    let used = count.value as usize;
+    let mut i: usize = 0;
+    while i < used
+        invariant i <= used
+        decreases used - i
+    {
+        out[i] = data[count.next + i];
+        i += 1;
+    }
+    used
+}
+
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut record = Cursor { at: start, end: end, failed: false };
+    let tag = word(&data, &mut record, 4);
+    if record.failed || tag > 1 {
+        return None;
+    }
+    let instance = hash32(&data, &mut record);
+    let span = field(&data, &mut record);
+    let mut epoch_id = Cursor { at: span.start, end: span.end, failed: record.failed };
+    let epoch = word(&data, &mut epoch_id, 8);
+    let epoch_context = hash32(&data, &mut epoch_id);
+    if epoch_id.failed || epoch_id.at != epoch_id.end {
+        return None;
+    }
+    let height = word(&data, &mut record, 8);
+    let view = word(&data, &mut record, 8);
+    let block_hash = hash32(&data, &mut record);
+    let execution_result = hash32(&data, &mut record);
+    let mut bitmap = [0u8; 4];
+    let bitmap_bytes = read_bitmap(&data, &mut record, &mut bitmap);
+    let mut signature = [0u8; 96];
+    read_fixed(&data, &mut record, &mut signature);
+    if record.failed || record.at != record.end {
+        return None;
+    }
+    let context = Context {
+        instance: instance,
+        epoch: epoch,
+        epoch_context: epoch_context,
+        height: height,
+    };
+    let kind = if tag == 0 { VoteKind::Prepare } else { VoteKind::Commit };
+    Some(Certificate {
+        subject: Qc { context: context, view: view, kind: kind },
+        block_hash: block_hash,
+        execution_result: execution_result,
+        bitmap: bitmap,
+        bitmap_bytes: bitmap_bytes,
+        signature: signature,
+    })
+}
+
+pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate> {
+    let name = b"iroha_sumeragi::Qc";
+    let schema = sha256::schema_hash(&name);
+    let view = match frame::open_frame(&data, used, &schema, 1) {
+        Some(f) => f,
+        None => {
+            return None;
+        }
+    };
+    if view.layout != Layout::Compact || view.start != 40 {
+        return None;
+    }
+    decode(&data, view.start, used)
+}
+
+fn put_word(out: &mut [u8; 165], start: usize, value: u64)
+    requires start <= 157
+{
+    let mut i: usize = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        out[start + i] = ((value >> (8 * (7 - i) as u32)) & 255) as u8;
+        i += 1;
+    }
+}
+
+pub fn vote_digest(cert: &Certificate) -> [u8; 32] {
+    let mut bytes = [0u8; 165];
+    let tag = b"sumeragi/sig";
+    let mut i: usize = 0;
+    while i < 12
+        invariant i <= 12
+        decreases 12 - i
+    {
+        bytes[i] = tag[i];
+        i += 1;
+    }
+    bytes[12] = if cert.subject.kind == VoteKind::Prepare { 2 } else { 3 };
+    i = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        bytes[13 + i] = cert.subject.context.instance[i];
+        bytes[53 + i] = cert.subject.context.epoch_context[i];
+        bytes[101 + i] = cert.block_hash[i];
+        bytes[133 + i] = cert.execution_result[i];
+        i += 1;
+    }
+    put_word(&mut bytes, 45, cert.subject.context.epoch);
+    put_word(&mut bytes, 85, cert.subject.context.height);
+    put_word(&mut bytes, 93, cert.subject.view);
+    sha2::digest(&bytes)
+}
+
+pub fn verify_commit(
+    cert: &Certificate,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if cert.subject.kind != VoteKind::Commit || cert.subject.context != expected {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] {
+            return false;
+        }
+        i += 1;
+    }
+    let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
+        Some(a) => a,
+        None => {
+            return false;
+        }
+    };
+    let n = sumeragi::seats(authority);
+    if !sumeragi::exact_signers_prefix(n, &cert.bitmap, cert.bitmap_bytes) {
+        return false;
+    }
+    let mut selected = [0u8; 1488];
+    let mut used: usize = 0;
+    let mut seat: usize = 0;
+    while seat < n
+        invariant seat <= n
+        decreases n - seat
+    {
+        if sumeragi::signer_bit(&cert.bitmap, seat as u32) {
+            // The checked global roster has exactly 48 bytes after each be16 width.
+            let start = 6 + 50 * seat;
+            i = 0;
+            while i < 48
+                invariant i <= 48
+                decreases 48 - i
+            {
+                selected[used + i] = keys[start + i];
+                i += 1;
+            }
+            used += 48;
+        }
+        seat += 1;
+    }
+    let digest = vote_digest(&cert);
+    bls_min_pk::verify_aggregate(&selected, used, &digest, &cert.signature)
+}
+
+pub fn admit_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> bool {
+    let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let n = sumeragi::seats(authority);
+    if proof_bytes != n * 96 || proof_bytes > proofs.len() {
+        return false;
+    }
+    let mut seat: usize = 0;
+    while seat < n
+        invariant seat <= n
+        decreases n - seat
+    {
+        let mut pk = [0u8; 48];
+        let mut possession = [0u8; 96];
+        let mut i: usize = 0;
+        while i < 96
+            invariant i <= 96
+            decreases 96 - i
+        {
+            if i < 48 {
+                pk[i] = keys[6 + seat * 50 + i];
+            }
+            possession[i] = proofs[seat * 96 + i];
+            i += 1;
+        }
+        let ok = bls_pop::verify(&pk, &possession);
+        if !ok {
+            return false;
+        }
+        seat += 1;
+    }
+    true
+}
+
+#[test]
+fn rejects_invalid_offsets_and_truncated_wrappers() {
+    let data = [4u8, 1, 0, 0, 0, 33, 32, 1];
+    let past = decode(&data, 0, 9);
+    let reversed = decode(&data, 5, 4);
+    let incomplete = decode(&data, 0, 8);
+    let no_frame = decode_frame(&data, 8);
+    assert past == None && reversed == None && incomplete == None && no_frame == None;
+}
+
+#[test]
+fn vote_digest_preserves_full_width_epoch_height_and_view() {
+    let ctx = Context {
+        instance: [0x12u8; 32],
+        epoch: 0xabcd1234ef567890,
+        epoch_context: [0x34u8; 32],
+        height: 0x123456789abcdef0,
+    };
+    let cert = Certificate {
+        subject: Qc { kind: VoteKind::Prepare, context: ctx, view: 0xfedcba9876543210 },
+        block_hash: [0x56u8; 32],
+        execution_result: [0x78u8; 32],
+        bitmap: [0u8; 4],
+        bitmap_bytes: 0,
+        signature: [0u8; 96],
+    };
+    let expected = [
+        0xbeu8,
+        0xd2u8,
+        0x03u8,
+        0x82u8,
+        0x4fu8,
+        0x0cu8,
+        0xbau8,
+        0x21u8,
+        0x46u8,
+        0x16u8,
+        0x22u8,
+        0x98u8,
+        0x37u8,
+        0xa2u8,
+        0x80u8,
+        0x43u8,
+        0x39u8,
+        0x1au8,
+        0x8au8,
+        0x15u8,
+        0x41u8,
+        0x8fu8,
+        0x50u8,
+        0x61u8,
+        0xe7u8,
+        0x6du8,
+        0x38u8,
+        0x4cu8,
+        0x6du8,
+        0x8eu8,
+        0x9bu8,
+        0xf9u8,
+    ];
+    let digest = vote_digest(&cert);
+    assert digest == expected;
+}

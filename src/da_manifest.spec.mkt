@@ -1,0 +1,42 @@
+use sumeragi::Context;
+use rs16::Shape;
+
+/// Reed-Solomon-16 parameters supplied by the independently authenticated epoch.
+#[derive(Copy)]
+pub struct DaLayout {
+    pub chunk_size: usize,
+    pub data_shards: usize,
+    pub parity_shards: usize,
+    pub max_payload: usize,
+    pub max_chunks: usize,
+}
+
+/// All original author signatures checked. No row bodies or native custody supplied.
+#[derive(Copy)]
+pub struct Manifest {
+    pub chunks: usize,
+    pub encoded_bytes: usize,
+    geometry: Shape,
+    commitments: [u8; 32768],
+}
+
+/// Authenticate exact table bytes against the independently selected height context,
+/// layout and PoP-admitted canonical roster. The caller must verify the consensus
+/// header hash, scheduled height range and local max_block_bytes before using it.
+pub fn verify(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Manifest>;
+
+pub fn row_length(m: &Manifest, index: usize) -> Option<usize>;
+pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>;

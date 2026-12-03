@@ -1,0 +1,45 @@
+use sumeragi::Qc;
+use sumeragi::Context;
+
+/// Compact Qc for a global committee with at most 31 seats.
+#[derive(Copy)]
+pub struct Certificate {
+    pub subject: Qc,
+    pub block_hash: [u8; 32],
+    pub execution_result: [u8; 32],
+    pub bitmap: [u8; 4],
+    pub bitmap_bytes: usize,
+    pub signature: [u8; 96],
+}
+
+/// Decode exactly one unframed compact Qc from an enclosing declared compact message.
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>;
+
+/// Decode a canonical compact Norito root frame of iroha_sumeragi::Qc.
+pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>;
+
+/// SHA-256 of the fixed 165-byte Sumeragi vote preimage.
+pub fn vote_digest(cert: &Certificate) -> [u8; 32];
+
+/// Verify a Commit QC under the height's independently authenticated, PoP-admitted
+/// roster. key_bytes selects exactly the counted roster preimage from keys.
+/// Obtain core_hash and execution_result from the independently processed candidate.
+pub fn verify_commit(
+    cert: &Certificate,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
+
+/// Validate the canonical roster and the Iroha PoP for every key in seat order.
+/// Proofs are packed 96-byte values. Authenticate the roster's assignment to the
+/// instance, epoch and height separately (for example through a genesis pin).
+pub fn admit_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> bool;

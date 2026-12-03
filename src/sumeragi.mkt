@@ -34,8 +34,8 @@ fn precedes(keys: &[u8], left: usize, right: usize, width: usize) -> bool
 
 // Rust preimage::put_keys writes be32(n) followed by be16(width) and raw
 // bytes per canonical key. A decoded roster must already have canonical indices.
-fn read_roster(expected: Context, keys: &[u8], global: bool) -> Option<Authority> {
-    if keys.len() < 4 {
+fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Option<Authority> {
+    if used > keys.len() || used < 4 {
         return None;
     }
     let n = ((keys[0] as usize) << 24)
@@ -50,18 +50,18 @@ fn read_roster(expected: Context, keys: &[u8], global: bool) -> Option<Authority
     let mut previous_width: usize = 0;
     let mut seat: usize = 0;
     while seat < n
-        invariant seat <= n && at <= keys.len()
+        invariant seat <= n && at <= used
         invariant previous + previous_width <= at
         decreases n - seat
     {
-        if keys.len() - at < 2 {
+        if used - at < 2 {
             return None;
         }
         let width = ((keys[at] as usize) << 8) | (keys[at + 1] as usize);
         at += 2;
         if width == 0
             || width > MAX_KEY_BYTES
-            || width > keys.len() - at
+            || width > used - at
             || (global && width != GLOBAL_KEY_BYTES) {
             return None;
         }
@@ -74,18 +74,18 @@ fn read_roster(expected: Context, keys: &[u8], global: bool) -> Option<Authority
         at += width;
         seat += 1;
     }
-    if at != keys.len() {
+    if at != used {
         return None;
     }
     Some(Authority { expected: expected, n: n })
 }
 
 pub fn core_authority(expected: Context, keys: &[u8]) -> Option<Authority> {
-    read_roster(expected, &keys, false)
+    read_roster(expected, &keys, keys.len(), false)
 }
 
 pub fn global_authority(expected: Context, keys: &[u8]) -> Option<Authority> {
-    read_roster(expected, &keys, true)
+    global_authority_prefix(expected, &keys, keys.len())
 }
 
 pub fn seats(authority: Authority) -> usize {
@@ -97,19 +97,27 @@ pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool {
     index < bitmap.len() && ((bitmap[index] >> (seat % 8)) & 1) == 1
 }
 
+pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority> {
+    read_roster(expected, &keys, used, true)
+}
+
 pub fn exact_signers(n: usize, bitmap: &[u8]) -> bool {
-    if n == 0 || n > MAX_COMMITTEE || bitmap.len() != (n + 7) / 8 {
+    exact_signers_prefix(n, &bitmap, bitmap.len())
+}
+
+pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool {
+    if used > bitmap.len() || n == 0 || n > MAX_COMMITTEE || used != (n + 7) / 8 {
         return false;
     }
     let remainder = (n % 8) as u32;
-    if remainder != 0 && (bitmap[bitmap.len() - 1] >> remainder) != 0 {
+    if remainder != 0 && (bitmap[used - 1] >> remainder) != 0 {
         return false;
     }
     let mut count: usize = 0;
     let mut i: usize = 0;
-    while i < bitmap.len()
-        invariant i <= bitmap.len()
-        decreases bitmap.len() - i
+    while i < used
+        invariant i <= used
+        decreases used - i
     {
         let mut bits = bitmap[i];
         while bits != 0
@@ -547,4 +555,31 @@ fn timeout_binds_the_maximum_reported_prepare() {
         &aggregate,
     );
     assert good && !future && !excess && !stale && !commit && !unrelated;
+}
+
+#[test]
+fn bounded_roster_and_bitmap() {
+    let mut roster = [0u8; 205];
+    roster[3] = 4;
+    let mut i: usize = 0;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        roster[5 + 50 * i] = 48;
+        roster[6 + 50 * i] = i as u8;
+        i += 1;
+    }
+    let ctx = Context { instance: [0u8; 32], epoch: 0, epoch_context: [0u8; 32], height: 2 };
+    let prefix = global_authority_prefix(ctx, &roster, 204);
+    let trailing = global_authority_prefix(ctx, &roster, 205);
+    let short = global_authority_prefix(ctx, &roster, 203);
+    let overflow = global_authority_prefix(ctx, &roster, 206);
+    assert prefix != None && trailing == None && short == None && overflow == None;
+    let bitmap = [7u8, 255, 1, 2];
+    let three = exact_signers_prefix(4, &bitmap, 1);
+    let padded = exact_signers_prefix(4, &bitmap, 2);
+    let missing = exact_signers_prefix(4, &bitmap, 0);
+    let longer = exact_signers_prefix(4, &bitmap, 5);
+    assert three && !padded && !missing && !longer;
 }

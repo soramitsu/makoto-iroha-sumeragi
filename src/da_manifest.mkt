@@ -1,0 +1,295 @@
+fn geometry(payload: usize, layout: DaLayout) -> Option<Shape> {
+    if layout.chunk_size < 2
+        || layout.chunk_size > 262144
+        || layout.chunk_size % 2 != 0
+        || layout.data_shards == 0
+        || layout.data_shards > 16
+        || layout.parity_shards == 0
+        || layout.parity_shards > 16
+        || layout.max_payload == 0
+        || layout.max_payload > 16777216
+        || layout.max_chunks == 0
+        || layout.max_chunks > 1024
+        || payload == 0
+        || payload > layout.max_payload {
+        return None;
+    }
+    let maximum = match rs16::shape(
+        layout.max_payload,
+        layout.data_shards,
+        layout.parity_shards,
+        layout.chunk_size,
+    ) {
+        Some(g) => g,
+        None => {
+            return None;
+        }
+    };
+    if maximum.chunks > layout.max_chunks || maximum.encoded > 33554432 {
+        return None;
+    }
+    rs16::shape(payload, layout.data_shards, layout.parity_shards, layout.chunk_size)
+}
+
+pub fn row_length(m: &Manifest, index: usize) -> Option<usize> {
+    match rs16::chunk_range(&m.geometry, index) {
+        Some(span) => Some(span.end - span.start),
+        None => None,
+    }
+}
+
+pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]> {
+    if index >= m.geometry.chunks || index >= 1024 {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        h[i] = m.commitments[32 * index + i];
+        i += 1;
+    }
+    Some(h)
+}
+
+fn content_matches(data: &[u8], start: usize, size: usize, expected: &[u8; 32]) -> bool {
+    if start > data.len() || size > data.len() - start {
+        return false;
+    }
+    let mut stream = blake2::start();
+    let domain = b"sumeragi/availability/content";
+    let mut i: usize = 0;
+    while i < domain.len()
+        invariant i <= domain.len()
+        decreases domain.len() - i
+    {
+        let ok = blake2::push(&mut stream, domain[i]);
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < size
+        invariant i <= size
+        decreases size - i
+    {
+        let ok = blake2::push(&mut stream, data[start + i]);
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    let mut digest = blake2::finish(&stream);
+    digest[31] |= 1;
+    i = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        if digest[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Prefix and row suffix are disjoint. Only the row statement includes the latter.
+fn statement(
+    context: Context,
+    origin_view: u64,
+    core_hash: &[u8; 32],
+    content: &[u8; 32],
+    kind: u8,
+) -> [u8; 179] {
+    let mut bytes = [0u8; 179];
+    let domain = b"sumeragi/availability/sign";
+    let mut i: usize = 0;
+    while i < 26
+        invariant i <= 26
+        decreases 26 - i
+    {
+        bytes[i] = domain[i];
+        i += 1;
+    }
+    bytes[26] = kind;
+    i = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        bytes[27 + i] = context.instance[i];
+        bytes[67 + i] = context.epoch_context[i];
+        bytes[115 + i] = core_hash[i];
+        bytes[147 + i] = content[i];
+        i += 1;
+    }
+    i = 0;
+    while i < 8
+        invariant i <= 8
+        decreases 8 - i
+    {
+        let shift = (8 * (7 - i)) as u32;
+        bytes[59 + i] = ((context.epoch >> shift) & 255) as u8;
+        bytes[99 + i] = ((context.height >> shift) & 255) as u8;
+        bytes[107 + i] = ((origin_view >> shift) & 255) as u8;
+        i += 1;
+    }
+    bytes
+}
+
+fn check_signature(data: &[u8], start: usize, digest: &[u8; 32], author: &[u8; 48]) -> bool {
+    if start > data.len() || 96 > data.len() - start {
+        return false;
+    }
+    let mut signature = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        invariant i <= 96
+        decreases 96 - i
+    {
+        signature[i] = data[start + i];
+        i += 1;
+    }
+    bls_min_pk::verify_aggregate(&author, 48, &digest, &signature)
+}
+
+pub fn verify(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Manifest> {
+    let shape = match geometry(payload_len, layout) {
+        Some(g) => g,
+        None => {
+            return None;
+        }
+    };
+    let count = shape.chunks;
+    if start > end || end > data.len() || end - start != 100 + 128 * count {
+        return None;
+    }
+    if data[start] != 0
+        || data[start + 1] != 0
+        || data[start + 2] != (count >> 8) as u8
+        || data[start + 3] != (count & 255) as u8 {
+        return None;
+    }
+    let authority = match sumeragi::global_authority_prefix(context, &keys, key_bytes) {
+        Some(a) => a,
+        None => {
+            return None;
+        }
+    };
+    if proposer >= sumeragi::seats(authority) {
+        return None;
+    }
+    let content_size = 4 + 32 * count;
+    let same = content_matches(&data, start, content_size, &availability_digest);
+    if !same {
+        return None;
+    }
+    let mut author = [0u8; 48];
+    let mut i: usize = 0;
+    while i < 48
+        invariant i <= 48
+        decreases 48 - i
+    {
+        author[i] = keys[6 + 50 * proposer + i];
+        i += 1;
+    }
+    let prefix = statement(context, origin_view, &core_hash, &availability_digest, 0);
+    let digest = sha2::digest(&prefix);
+    let signatures = start + content_size;
+    let signed = check_signature(&data, signatures, &digest, &author);
+    if !signed {
+        return None;
+    }
+    let row_prefix = statement(context, origin_view, &core_hash, &availability_digest, 1);
+    let mut m = Manifest {
+        chunks: count,
+        encoded_bytes: shape.encoded,
+        geometry: shape,
+        commitments: [0u8; 32768],
+    };
+    let mut row: usize = 0;
+    while row < count
+        invariant row <= count
+        decreases count - row
+    {
+        let size = match row_length(&m, row) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let mut suffix = [0u8; 40];
+        i = 0;
+        while i < 4
+            invariant i <= 4
+            decreases 4 - i
+        {
+            let shift = (8 * (3 - i)) as u32;
+            suffix[i] = ((row >> shift) & 255) as u8;
+            suffix[4 + i] = ((size >> shift) & 255) as u8;
+            i += 1;
+        }
+        i = 0;
+        while i < 32
+            invariant i <= 32
+            decreases 32 - i
+        {
+            let index = 32 * row + i;
+            let byte = data[start + 4 + index];
+            suffix[8 + i] = byte;
+            m.commitments[index] = byte;
+            i += 1;
+        }
+        let mut hash = sha2::new();
+        sha2::update(&mut hash, &row_prefix);
+        sha2::update(&mut hash, &suffix);
+        let message = sha2::finalize(&hash);
+        let ok = check_signature(&data, signatures + 96 * (row + 1), &message, &author);
+        if !ok {
+            return None;
+        }
+        row += 1;
+    }
+    Some(m)
+}
+
+#[test]
+fn apply_epoch_limits_to_maximum_geometry() {
+    let mut layout = DaLayout {
+        chunk_size: 4,
+        data_shards: 2,
+        parity_shards: 1,
+        max_payload: 13,
+        max_chunks: 6,
+    };
+    let ok = geometry(13, layout);
+    let too_long = geometry(14, layout);
+    let empty = geometry(0, layout);
+    layout.max_chunks = 5;
+    let maximum = geometry(1, layout);
+    layout.max_chunks = 6;
+    layout.chunk_size = 3;
+    let odd = geometry(1, layout);
+    assert match ok {
+        Some(s) => s.chunks == 6 && s.terminal_row == 4 && s.encoded == 24,
+        None => false,
+    };
+    assert too_long == None && empty == None && maximum == None && odd == None;
+}
