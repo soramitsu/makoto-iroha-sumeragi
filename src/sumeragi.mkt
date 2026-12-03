@@ -1,0 +1,550 @@
+// Iroha Sumeragi sections 1, 3.1 and 3.4. All inputs here are public.
+const MAX_COMMITTEE: usize = 1024;
+const MAX_KEY_BYTES: usize = 128;
+const GLOBAL_KEY_BYTES: usize = 48;
+const AGGREGATE_BYTES: usize = 96;
+
+pub fn fault_threshold(n: usize) -> usize {
+    if n == 0 { 0 } else { (n - 1) / 3 }
+}
+
+pub fn quorum(n: usize) -> usize {
+    n - fault_threshold(n)
+}
+
+pub fn global_size(n: usize) -> bool {
+    n >= 4 && n <= 31 && n % 3 == 1
+}
+
+fn precedes(keys: &[u8], left: usize, right: usize, width: usize) -> bool
+    requires left + width <= right && right + width <= keys.len()
+{
+    let mut i: usize = 0;
+    while i < width
+        invariant i <= width
+        decreases width - i
+    {
+        if keys[left + i] != keys[right + i] {
+            return keys[left + i] < keys[right + i];
+        }
+        i += 1;
+    }
+    false
+}
+
+// Rust preimage::put_keys writes be32(n) followed by be16(width) and raw
+// bytes per canonical key. A decoded roster must already have canonical indices.
+fn read_roster(expected: Context, keys: &[u8], global: bool) -> Option<Authority> {
+    if keys.len() < 4 {
+        return None;
+    }
+    let n = ((keys[0] as usize) << 24)
+        | ((keys[1] as usize) << 16)
+        | ((keys[2] as usize) << 8)
+        | (keys[3] as usize);
+    if n == 0 || n > MAX_COMMITTEE || (global && !global_size(n)) {
+        return None;
+    }
+    let mut at: usize = 4;
+    let mut previous: usize = 0;
+    let mut previous_width: usize = 0;
+    let mut seat: usize = 0;
+    while seat < n
+        invariant seat <= n && at <= keys.len()
+        invariant previous + previous_width <= at
+        decreases n - seat
+    {
+        if keys.len() - at < 2 {
+            return None;
+        }
+        let width = ((keys[at] as usize) << 8) | (keys[at + 1] as usize);
+        at += 2;
+        if width == 0
+            || width > MAX_KEY_BYTES
+            || width > keys.len() - at
+            || (global && width != GLOBAL_KEY_BYTES) {
+            return None;
+        }
+        if width < previous_width
+            || (width == previous_width && !precedes(&keys, previous, at, width)) {
+            return None;
+        }
+        previous = at;
+        previous_width = width;
+        at += width;
+        seat += 1;
+    }
+    if at != keys.len() {
+        return None;
+    }
+    Some(Authority { expected: expected, n: n })
+}
+
+pub fn core_authority(expected: Context, keys: &[u8]) -> Option<Authority> {
+    read_roster(expected, &keys, false)
+}
+
+pub fn global_authority(expected: Context, keys: &[u8]) -> Option<Authority> {
+    read_roster(expected, &keys, true)
+}
+
+pub fn seats(authority: Authority) -> usize {
+    authority.n
+}
+
+pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool {
+    let index = (seat / 8) as usize;
+    index < bitmap.len() && ((bitmap[index] >> (seat % 8)) & 1) == 1
+}
+
+pub fn exact_signers(n: usize, bitmap: &[u8]) -> bool {
+    if n == 0 || n > MAX_COMMITTEE || bitmap.len() != (n + 7) / 8 {
+        return false;
+    }
+    let remainder = (n % 8) as u32;
+    if remainder != 0 && (bitmap[bitmap.len() - 1] >> remainder) != 0 {
+        return false;
+    }
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < bitmap.len()
+        invariant i <= bitmap.len()
+        decreases bitmap.len() - i
+    {
+        let mut bits = bitmap[i];
+        while bits != 0
+            decreases bits
+        {
+            bits &= bits - 1;
+            count += 1;
+        }
+        i += 1;
+    }
+    count == quorum(n)
+}
+
+pub fn qc_shape(authority: Authority, qc: Qc, bitmap: &[u8], aggregate: &[u8]) -> bool {
+    qc.context == authority.expected
+        && aggregate.len() == AGGREGATE_BYTES
+        && exact_signers(authority.n, &bitmap)
+}
+
+pub fn timeout_shape(
+    authority: Authority,
+    context: Context,
+    view: u64,
+    signers: &[u32],
+    has_high: &[bool],
+    high_views: &[u64],
+    aggregate: &[u8],
+    high_qc: Option<Qc>,
+    high_bitmap: &[u8],
+    high_aggregate: &[u8],
+) -> bool {
+    if context != authority.expected
+        || aggregate.len() != AGGREGATE_BYTES
+        || signers.len() != quorum(authority.n)
+        || has_high.len() != signers.len()
+        || high_views.len() != signers.len() {
+        return false;
+    }
+    let mut maximum: Option<u64> = None;
+    let mut i: usize = 0;
+    while i < signers.len()
+        invariant i <= signers.len()
+        decreases signers.len() - i
+    {
+        if (signers[i] as usize) >= authority.n || (i > 0 && signers[i - 1] >= signers[i]) {
+            return false;
+        }
+        if has_high[i] {
+            let reported = high_views[i];
+            if reported > view {
+                return false;
+            }
+            maximum = match maximum {
+                Some(old_view) => Some(if reported > old_view { reported } else { old_view }),
+                None => Some(reported),
+            };
+        }
+        i += 1;
+    }
+    match high_qc {
+        None => maximum == None && high_bitmap.len() == 0 && high_aggregate.len() == 0,
+        Some(qc) => qc.kind == VoteKind::Prepare
+            && maximum == Some(qc.view)
+            && qc_shape(authority, qc, &high_bitmap, &high_aggregate),
+    }
+}
+
+#[test]
+fn committee_arithmetic_and_global_policy() {
+    let mut n: usize = 0;
+    while n <= 1025
+        invariant n <= 1026
+        decreases 1026 - n
+    {
+        let f = fault_threshold(n);
+        let q = quorum(n);
+        let global = global_size(n);
+        assert global
+            == (n == 4
+                || n == 7
+                || n == 10
+                || n == 13
+                || n == 16
+                || n == 19
+                || n == 22
+                || n == 25
+                || n == 28
+                || n == 31);
+        assert q + f == n && (n == 0 || 2 * q > n + f);
+        n += 1;
+    }
+    let five = quorum(5);
+    let six = quorum(6);
+    let maximum = quorum(31);
+    assert five == 4 && six == 5 && maximum == 21;
+}
+
+fn test_context() -> Context {
+    Context { instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4 }
+}
+
+#[test]
+fn canonical_keys_and_production_width() {
+    let context = test_context();
+    // Same canonical roster as types.rs committee_canonical_and_errors.
+    let keys = [0u8, 0, 0, 3, 0, 1, 9, 0, 2, 1, 5, 0, 2, 3, 0];
+    let core = core_authority(context, &keys);
+    let global = global_authority(context, &keys);
+    let count = match core {
+        Some(a) => seats(a),
+        None => 0,
+    };
+    assert count == 3 && global == None;
+    let empty = [0u8; 4];
+    let empty_key = [0u8, 0, 0, 1, 0, 0];
+    let truncated = [0u8, 0, 0, 1, 0, 2, 1];
+    let trailing = [0u8, 0, 0, 1, 0, 1, 1, 2];
+    let duplicate = [0u8, 0, 0, 2, 0, 1, 1, 0, 1, 1];
+    let descending = [0u8, 0, 0, 2, 0, 2, 0, 0, 0, 1, 255];
+    let a = core_authority(context, &empty);
+    let b = core_authority(context, &empty_key);
+    let c = core_authority(context, &truncated);
+    let d = core_authority(context, &trailing);
+    let e = core_authority(context, &duplicate);
+    let f = core_authority(context, &descending);
+    assert a == None && b == None && c == None && d == None && e == None && f == None;
+    let tiny = [0u8, 0, 0, 4, 0, 1, 1, 0, 1, 2, 0, 1, 3, 0, 1, 4];
+    let wrong_width = global_authority(context, &tiny);
+    assert wrong_width == None;
+    let mut four = [0u8; 204];
+    four[3] = 4;
+    let mut i: usize = 0;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        four[5 + 50 * i] = 48;
+        four[53 + 50 * i] = i as u8;
+        i += 1;
+    }
+    let accepted = global_authority(context, &four);
+    four[53] = 9;
+    let unsorted = global_authority(context, &four);
+    assert accepted != None && unsorted == None;
+}
+
+#[test]
+fn bitmap_width_spare_bits_and_exact_count() {
+    let valid = [0x3fu8, 2];
+    let spare = [0x3fu8, 4];
+    let short = [127u8];
+    let extra = [0x3fu8, 2, 0];
+    let few = [0x3fu8, 0];
+    let many = [0xffu8, 0];
+    let a = exact_signers(10, &valid);
+    let b = exact_signers(10, &spare);
+    let c = exact_signers(10, &short);
+    let d = exact_signers(10, &extra);
+    let e = exact_signers(10, &few);
+    let f = exact_signers(10, &many);
+    assert a && !b && !c && !d && !e && !f;
+    let ninth = signer_bit(&valid, 8);
+    let tenth = signer_bit(&valid, 9);
+    let absent = signer_bit(&valid, u32::MAX);
+    assert !ninth && tenth && !absent;
+    let empty = b"";
+    let zero = exact_signers(0, &empty);
+    let mut boundary = [0u8; 128];
+    let mut i: usize = 0;
+    while i < 85
+        invariant i <= 85
+        decreases 85 - i
+    {
+        boundary[i] = 255;
+        i += 1;
+    }
+    boundary[127] = 224;
+    let last = exact_signers(1024, &boundary);
+    let overflow = exact_signers(usize::MAX, &boundary);
+    assert !zero && last && !overflow;
+}
+
+#[test]
+fn qc_requires_independent_height_epoch_and_instance() {
+    let context = test_context();
+    let authority = Authority { expected: context, n: 4 };
+    let bitmap = [13u8; 1];
+    let aggregate = [0u8; 96];
+    let short = [0u8; 95];
+    let mut qc = Qc { kind: VoteKind::Commit, context: context, view: u64::MAX };
+    let accepted = qc_shape(authority, qc, &bitmap, &aggregate);
+    let wrong_size = qc_shape(authority, qc, &bitmap, &short);
+    qc.context.height += 1;
+    let height = qc_shape(authority, qc, &bitmap, &aggregate);
+    qc.context = context;
+    qc.context.epoch += 1;
+    let epoch = qc_shape(authority, qc, &bitmap, &aggregate);
+    qc.context = context;
+    qc.context.epoch_context[31] ^= 1;
+    let digest = qc_shape(authority, qc, &bitmap, &aggregate);
+    qc.context = context;
+    qc.context.instance[31] ^= 1;
+    let instance = qc_shape(authority, qc, &bitmap, &aggregate);
+    assert accepted && !wrong_size && !height && !epoch && !digest && !instance;
+}
+
+#[test]
+fn timeout_order_bounds_and_absent_high_qc() {
+    let context = test_context();
+    let authority = Authority { expected: context, n: 4 };
+    let aggregate = [0u8; 96];
+    let empty = b"";
+    let present = [false; 3];
+    let views = [0u64; 3];
+    let valid = [0u32, 1, 3];
+    let repeated = [0u32, 1, 1];
+    let reversed = [1u32, 0, 3];
+    let outside = [0u32, 1, 4];
+    let more = [0u32, 1, 2, 3];
+    let all_absent = [false; 4];
+    let all_views = [0u64; 4];
+    let a = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &present,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let b = timeout_shape(
+        authority,
+        context,
+        0,
+        &repeated,
+        &present,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let c = timeout_shape(
+        authority,
+        context,
+        0,
+        &reversed,
+        &present,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let d = timeout_shape(
+        authority,
+        context,
+        0,
+        &outside,
+        &present,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let e = timeout_shape(
+        authority,
+        context,
+        0,
+        &more,
+        &all_absent,
+        &all_views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let f = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &all_absent,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let g = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &present,
+        &views,
+        &empty,
+        None,
+        &empty,
+        &empty,
+    );
+    assert a && !b && !c && !d && !e && !f && !g;
+    let reported_zero = [true, false, false];
+    let missing = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &reported_zero,
+        &views,
+        &aggregate,
+        None,
+        &empty,
+        &empty,
+    );
+    let qc = Qc { kind: VoteKind::Prepare, context: context, view: 0 };
+    let bitmap = [7u8; 1];
+    let zero = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &reported_zero,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    let spurious = timeout_shape(
+        authority,
+        context,
+        0,
+        &valid,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    assert !missing && zero && !spurious;
+}
+
+#[test]
+fn timeout_binds_the_maximum_reported_prepare() {
+    let context = test_context();
+    let authority = Authority { expected: context, n: 4 };
+    let aggregate = [0u8; 96];
+    let bitmap = [7u8; 1];
+    let extra = [15u8; 1];
+    let signers = [0u32, 1, 3];
+    let present = [true, true, true];
+    let views = [4u64, 9, 2];
+    let mut qc = Qc { kind: VoteKind::Prepare, context: context, view: 9 };
+    let good = timeout_shape(
+        authority,
+        context,
+        9,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    let future = timeout_shape(
+        authority,
+        context,
+        8,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    let excess = timeout_shape(
+        authority,
+        context,
+        9,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &extra,
+        &aggregate,
+    );
+    qc.view = 4;
+    let stale = timeout_shape(
+        authority,
+        context,
+        9,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    qc.view = 9;
+    qc.kind = VoteKind::Commit;
+    let commit = timeout_shape(
+        authority,
+        context,
+        9,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    qc.kind = VoteKind::Prepare;
+    qc.context.height += 1;
+    let unrelated = timeout_shape(
+        authority,
+        context,
+        9,
+        &signers,
+        &present,
+        &views,
+        &aggregate,
+        Some(qc),
+        &bitmap,
+        &aggregate,
+    );
+    assert good && !future && !excess && !stale && !commit && !unrelated;
+}

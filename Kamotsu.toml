@@ -1,0 +1,10 @@
+[package]
+name = "iroha_sumeragi"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["sumeragi"]

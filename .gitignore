@@ -1,0 +1,7 @@
+target/
+Kamotsu.lock
+__pycache__/
+*.pyc
+.DS_Store
+.lake/
+*.olean

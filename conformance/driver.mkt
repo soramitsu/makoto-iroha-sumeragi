@@ -1,0 +1,36 @@
+// compare.py appends one caller per Lean signer vector to a temporary consumer.
+use sumeragi::Context;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+
+fn compare(
+    n: usize,
+    height: u64,
+    f: usize,
+    q: usize,
+    keys: &[u8],
+    bitmap: &[u8],
+    signers: &[u32],
+    present: &[bool],
+    views: &[u64],
+    accepts: bool,
+) -> bool {
+    let context = Context { instance: [1u8; 32], epoch: 0, epoch_context: [2u8; 32], height: height };
+    let authority = match sumeragi::core_authority(context, &keys) {
+        Some(a) => a,
+        None => { return false; }
+    };
+    if sumeragi::seats(authority) != n || sumeragi::fault_threshold(n) != f || sumeragi::quorum(n) != q {
+        return false;
+    }
+    // Only the width of the opaque aggregate enters these structural checks.
+    let aggregate = [0u8; 96];
+    let empty = b"";
+    let prepare = Qc { kind: VoteKind::Prepare, context: context, view: 0 };
+    let commit = Qc { kind: VoteKind::Commit, context: context, view: 0 };
+    let p = sumeragi::qc_shape(authority, prepare, &bitmap, &aggregate);
+    let c = sumeragi::qc_shape(authority, commit, &bitmap, &aggregate);
+    let t = sumeragi::timeout_shape(authority, context, 0, &signers, &present, &views,
+        &aggregate, None, &empty, &empty);
+    p == accepts && c == accepts && t == accepts
+}
