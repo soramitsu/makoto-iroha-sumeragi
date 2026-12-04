@@ -409,3 +409,268 @@ fn vote_digest_preserves_full_width_epoch_height_and_view() {
     let digest = vote_digest(&cert);
     assert digest == expected;
 }
+
+#[derive(Copy)]
+struct Timeouts {
+    count: usize,
+    signers: [u32; 31],
+    present: [bool; 31],
+    high_views: [u64; 31],
+    has_high: bool,
+    max_view: u64,
+}
+
+fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<Timeouts> {
+    let count = match payload::read_count(&data, outer.start, outer.end, Layout::Compact) {
+        Some(w) => w,
+        None => {
+            return None;
+        }
+    };
+    if count.value != sumeragi::quorum(seats) as u64 || count.value > 31 {
+        return None;
+    }
+    let mut entries = Timeouts {
+        count: count.value as usize,
+        signers: [0u32; 31],
+        present: [false; 31],
+        high_views: [0u64; 31],
+        has_high: false,
+        max_view: 0,
+    };
+    let mut list = Cursor { at: count.next, end: outer.end, failed: false };
+    let mut i: usize = 0;
+    while i < entries.count
+        decreases entries.count - i
+    {
+        let item = field(&data, &mut list);
+        let mut fields = Cursor { at: item.start, end: item.end, failed: list.failed };
+        let seat = word(&data, &mut fields, 4);
+        let opt = field(&data, &mut fields);
+        if fields.failed
+            || fields.at != fields.end
+            || seat >= seats as u64
+            || (i > 0 && seat <= entries.signers[i - 1] as u64) {
+            return None;
+        }
+        entries.signers[i] = seat as u32;
+        let value = match payload::read_option(&data, opt.start, opt.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if value.end != opt.end {
+            return None;
+        }
+        if value.tag == 1 {
+            let h = match payload::read_word(&data, value.start, value.end, 8) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            if h.next != value.end || h.value > view {
+                return None;
+            }
+            entries.present[i] = true;
+            entries.high_views[i] = h.value;
+            if !entries.has_high || h.value > entries.max_view {
+                entries.max_view = h.value;
+            }
+            entries.has_high = true;
+        }
+        i += 1;
+    }
+    if list.at != list.end || list.failed { None } else { Some(entries) }
+}
+
+fn timeout_word(value: u64) -> [u8; 8] {
+    let mut bytes = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        bytes[i] = (value >> (8 * (7 - i) as u32)) as% u8;
+        i += 1;
+    }
+    bytes
+}
+
+fn timeout_digest(ctx: Context, view: u64, present: bool, high: u64) -> [u8; 32] {
+    let tag = b"sumeragi/sig";
+    let kind = [4u8];
+    let epoch = timeout_word(ctx.epoch);
+    let height = timeout_word(ctx.height);
+    let timed_out = timeout_word(view);
+    let marker = [if present { 1u8 } else { 0u8 }];
+    let mut h = sha2::new();
+    sha2::update(&mut h, &tag);
+    sha2::update(&mut h, &kind);
+    sha2::update(&mut h, &ctx.instance);
+    sha2::update(&mut h, &epoch);
+    sha2::update(&mut h, &ctx.epoch_context);
+    sha2::update(&mut h, &height);
+    sha2::update(&mut h, &timed_out);
+    sha2::update(&mut h, &marker);
+    if present {
+        let reported = timeout_word(high);
+        sha2::update(&mut h, &reported);
+    }
+    sha2::finalize(&h)
+}
+
+fn timeout_signature(
+    entries: &Timeouts,
+    ctx: Context,
+    view: u64,
+    keys: &[u8],
+    sig: &[u8; 96],
+) -> bool {
+    let mut selected = [0u8; 1488];
+    let mut digests = [0u8; 992];
+    let mut sizes = [0usize; 31];
+    let mut grouped = [false; 31];
+    let mut groups: usize = 0;
+    let mut at: usize = 0;
+    let mut i: usize = 0;
+    while i < entries.count
+        decreases entries.count - i
+    {
+        if !grouped[i] {
+            let digest = timeout_digest(ctx, view, entries.present[i], entries.high_views[i]);
+            let mut k: usize = 0;
+            while k < 32
+                decreases 32 - k
+            {
+                digests[groups * 32 + k] = digest[k];
+                k += 1;
+            }
+            let mut j = i;
+            while j < entries.count
+                decreases entries.count - j
+            {
+                if entries.present[j] == entries.present[i]
+                    && entries.high_views[j] == entries.high_views[i] {
+                    grouped[j] = true;
+                    sizes[groups] += 1;
+                    let start = 6 + 50 * (entries.signers[j] as usize);
+                    k = 0;
+                    while k < 48
+                        decreases 48 - k
+                    {
+                        selected[at + k] = keys[start + k];
+                        k += 1;
+                    }
+                    at += 48;
+                }
+                j += 1;
+            }
+            groups += 1;
+        }
+        i += 1;
+    }
+    bls_min_pk::verify_groups(&selected, at, &sizes, groups, &digests, groups * 32, &sig)
+}
+
+pub fn verify_timeout_frame(
+    data: &[u8],
+    used: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<Timeout> {
+    let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let name = b"iroha_sumeragi::TimeoutCert";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, used, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.layout != Layout::Compact || f.start != 40 {
+        return None;
+    }
+    let mut cursor = Cursor { at: f.start, end: used, failed: false };
+    let instance = hash32(&data, &mut cursor);
+    let epoch = field(&data, &mut cursor);
+    let mut id = Cursor { at: epoch.start, end: epoch.end, failed: cursor.failed };
+    let number = word(&data, &mut id, 8);
+    let context = hash32(&data, &mut id);
+    let height = word(&data, &mut cursor, 8);
+    let view = word(&data, &mut cursor, 8);
+    let span = field(&data, &mut cursor);
+    if cursor.failed
+        || id.failed
+        || id.at != id.end
+        || instance != expected.instance
+        || number != expected.epoch
+        || context != expected.epoch_context
+        || height != expected.height
+        || view != expected_view {
+        return None;
+    }
+    let entries = match timeout_entries(&data, span, sumeragi::seats(authority), view) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut signature = [0u8; 96];
+    read_fixed(&data, &mut cursor, &mut signature);
+    let optional = field(&data, &mut cursor);
+    if cursor.failed || cursor.at != cursor.end {
+        return None;
+    }
+    let carried = match payload::read_option(&data, optional.start, optional.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if carried.end != optional.end {
+        return None;
+    }
+    let mut high_start: usize = 0;
+    let mut high_end: usize = 0;
+    if entries.has_high != (carried.tag == 1) {
+        return None;
+    }
+    if entries.has_high {
+        let qc = match decode(&data, carried.start, carried.end) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if !verify_prepare(
+            &qc,
+            expected,
+            entries.max_view,
+            &keys,
+            key_bytes,
+            &qc.block_hash,
+            &qc.execution_result,
+        ) {
+            return None;
+        }
+        high_start = carried.start;
+        high_end = carried.end;
+    }
+    if !timeout_signature(&entries, expected, view, &keys, &signature) {
+        return None;
+    }
+    Some(Timeout {
+        has_high: entries.has_high,
+        high_view: entries.max_view,
+        high_start: high_start,
+        high_end: high_end,
+    })
+}

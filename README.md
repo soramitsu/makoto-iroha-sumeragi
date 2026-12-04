@@ -130,6 +130,12 @@ Pass its binary path with `--rust-reference`.
 
 Run `python3 conformance/check_prepare.py --kamotsu "$KAMOTSU" --rust-reference "$REFERENCE"` to generate fresh Rust certificates and test 4-, 7-, 10- and 31-seat committees. The cases bind the vote phase, expected view, epoch, block, result, exact signer set and signature.
 
+### Timeout certificates
+
+`qc_wire::verify_timeout_frame` verifies a complete Rust compact TimeoutCert at a selected Global height and view. It checks the ordered exact quorum, each signer's reported high view, the grouped timeout aggregate and the greatest carried PrepareQC. A successful return gives the byte range of that PrepareQC in the original frame, or an explicit absent result. A timeout is evidence of a view change. Only the CommitQC path advances the observer's certified height.
+
+The Rust source `conformance/timeout_reference.rs` forms valid aggregates and runs every certificate through the stock Sumeragi verifier. Build it with Iroha's `iroha_core`, `iroha_crypto`, `iroha_sumeragi` and `norito`. Run `python3 conformance/timeouts/compare.py --kamotsu "$KAMOTSU" --rust-reference "$TIMEOUT_REFERENCE"`. The comparison covers 132 decisions, including the difference between an absent high view and view zero.
+
 ## Use with Kamotsu
 
 This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `iroha_sumeragi`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.

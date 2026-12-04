@@ -1,0 +1,98 @@
+use sumeragi::Context;
+fn fill(out: &mut [u8], n: usize) -> bool
+    uses io
+{
+    if n > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut cases: usize = 0;
+    while cases < 4096
+        decreases 4096 - cases
+    {
+        let low = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 0;
+            }
+        };
+        let high = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 1;
+            }
+        };
+        let roster = low + 256 * high;
+        let a = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 1;
+            }
+        };
+        let b = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 1;
+            }
+        };
+        let size = a + 256 * b;
+        let mut keys = [0u8; 1554];
+        let mut wire = [0u8; 4096];
+        let read_keys = fill(&mut keys, roster);
+        let read_wire = fill(&mut wire, size);
+        if !read_keys || !read_wire {
+            return 1;
+        }
+        let expected = Context {
+            instance: [1u8; 32],
+            epoch: 5,
+            epoch_context: [2u8; 32],
+            height: 67,
+        };
+        let checked = qc_wire::verify_timeout_frame(&wire, size, expected, 42, &keys, roster);
+        match checked {
+            None => {
+                print_str("invalid");
+            }
+            Some(tc) => {
+                if tc.has_high {
+                    let qc = match qc_wire::decode(&wire, tc.high_start, tc.high_end) {
+                        Some(v) => v,
+                        None => {
+                            return 4;
+                        }
+                    };
+                    if qc.subject.view != tc.high_view {
+                        return 5;
+                    }
+                    print_uint(tc.high_view);
+                } else {
+                    if tc.high_start != 0 || tc.high_end != 0 {
+                        return 6;
+                    }
+                    print_str("none");
+                }
+            }
+        }
+        println();
+        cases += 1;
+    }
+    2
+}

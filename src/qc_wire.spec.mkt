@@ -55,3 +55,24 @@ pub fn admit_roster(
     proofs: &[u8],
     proof_bytes: usize,
 ) -> bool;
+
+/// The authenticated timeout's greatest carried PrepareQC, if any. A timeout does not finalize a block.
+#[derive(Copy)]
+pub struct Timeout {
+    pub has_high: bool,
+    pub high_view: u64,
+    /// Offsets in the original frame of the authenticated high PrepareQC, both zero when absent.
+    pub high_start: usize,
+    pub high_end: usize,
+}
+
+/// Verify a complete canonical compact Global TimeoutCert for the authenticated height and view.
+/// Each timeout signer must contribute exactly once. Any high PrepareQC is verified under the same roster.
+pub fn verify_timeout_frame(
+    data: &[u8],
+    used: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<Timeout>;
