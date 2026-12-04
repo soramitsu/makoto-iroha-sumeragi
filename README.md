@@ -124,6 +124,12 @@ compare the vote digest and aggregate against Rust directly, build
 the checkout's `iroha_crypto` (BLS enabled), `iroha_sumeragi` and `norito`.
 Pass its binary path with `--rust-reference`.
 
+### Prepare certificates
+
+`qc_wire::verify_prepare` takes the expected view, height context, block and execution result. It verifies the exact quorum under the independently authenticated PoP-admitted roster and the Prepare signing domain. The nonvoting observer requires `verify_commit` when advancing its finality journal.
+
+Run `python3 conformance/check_prepare.py --kamotsu "$KAMOTSU" --rust-reference "$REFERENCE"` to generate fresh Rust certificates and test 4-, 7-, 10- and 31-seat committees. The cases bind the vote phase, expected view, epoch, block, result, exact signer set and signature.
+
 ## Use with Kamotsu
 
 This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `iroha_sumeragi`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.

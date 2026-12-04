@@ -212,7 +212,48 @@ pub fn verify_commit(
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
 ) -> bool {
-    if cert.subject.kind != VoteKind::Commit || cert.subject.context != expected {
+    verify_signed(
+        VoteKind::Commit,
+        &cert,
+        expected,
+        &keys,
+        key_bytes,
+        &core_hash,
+        &execution_result,
+    )
+}
+
+pub fn verify_prepare(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    cert.subject.view == expected_view
+        && verify_signed(
+            VoteKind::Prepare,
+            &cert,
+            expected,
+            &keys,
+            key_bytes,
+            &core_hash,
+            &execution_result,
+        )
+}
+
+fn verify_signed(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if cert.subject.kind != kind || cert.subject.context != expected {
         return false;
     }
     let mut i: usize = 0;

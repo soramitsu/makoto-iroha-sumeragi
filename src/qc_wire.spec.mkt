@@ -33,6 +33,18 @@ pub fn verify_commit(
     execution_result: &[u8; 32],
 ) -> bool;
 
+/// Verify PrepareQC for the selected view and independently known block and execution result.
+/// The ordered roster must already have its proof of possession and context authenticated.
+pub fn verify_prepare(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
+
 /// Validate the canonical roster and the Iroha PoP for every key in seat order.
 /// Proofs are packed 96-byte values. Authenticate the roster's assignment to the
 /// instance, epoch and height separately (for example through a genesis pin).
