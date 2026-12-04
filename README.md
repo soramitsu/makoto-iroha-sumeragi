@@ -133,6 +133,7 @@ git clone https://github.com/soramitsu/makoto-blake2.git blake2
 git clone https://github.com/soramitsu/makoto-blst.git blst
 git clone https://github.com/soramitsu/makoto-iroha-crypto.git iroha_crypto
 git clone https://github.com/soramitsu/makoto-iroha-primitives.git iroha_primitives
+git clone https://github.com/soramitsu/makoto-num-bigint.git num_bigint
 git clone https://github.com/soramitsu/makoto-norito.git norito
 git clone https://github.com/soramitsu/makoto-sha2.git sha2
 git clone https://github.com/soramitsu/makoto-simdutf8.git simdutf8
