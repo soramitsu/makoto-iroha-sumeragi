@@ -6,6 +6,8 @@ It also exposes the structural quorum and timeout predicates from the Sumeragi
 sans-I/O core. Supply independently authenticated committee and layout material
 for the certificate's height.
 
+The public `da_manifest::geometry` function validates the signed layout at its maximum and derives the exact row geometry for the requested payload.
+
 ## Preparing the expected context
 
 Supply the instance digest, epoch number, epoch context digest and height

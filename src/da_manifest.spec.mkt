@@ -11,6 +11,9 @@ pub struct DaLayout {
     pub max_chunks: usize,
 }
 
+/// Validate the signed V1 layout and return its compact RS16 geometry for one payload.
+pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape>;
+
 /// All original author signatures checked. No row bodies or native custody supplied.
 #[derive(Copy)]
 pub struct Manifest {
