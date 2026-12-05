@@ -1,0 +1,1258 @@
+// The durable signing record (§7.4): persist-before-send needs the record to survive a crash.
+//
+// A store is a directory with generation files `record-<16 hex>`, a staging file `record.stage`
+// and a lock file `record.lock`. Persisting generation `g + 1` runs a fixed plan over the
+// language's file operations: remove a stale stage, create the stage exclusively, write the
+// sealed envelope, sync and close it, hard-link it as the generation file (a link never replaces
+// an existing name), remove the stage, sync the directory (the durability point), then remove
+// generation `g` and sync again. The link publishes only synced bytes, and the directory sync
+// makes the link durable, so after any crash the newest generation present is either the last
+// one reported durable or the one being written; removing the older generation only after the
+// durability point means a crash never leaves neither. Restore reads only the newest generation
+// and refuses it when it is damaged: it never falls back to an older one, because a rolled-back
+// record could let the node sign again below its real history.
+//
+// The plan's decisions (`plan_op`, `plan_required`, `advance`, `persist_begin`, `persist_end`)
+// are shared by the file executor (`persist`) and by the crash model (`model_step`), which
+// tests and the conformance harness use to evaluate a crash after every step under every
+// subset of directory operations not yet synced.
+
+use sha512::Algorithm;
+
+const STAGE: u64 = 1;
+const LOCK: u64 = 2;
+const GENERATION: u64 = 0;
+
+fn magic_byte(i: usize) -> u8 {
+    // "SUMREC01"
+    if i == 0 {
+        83
+    } else if i == 1 {
+        85
+    } else if i == 2 {
+        77
+    } else if i == 3 {
+        82
+    } else if i == 4 {
+        69
+    } else if i == 5 {
+        67
+    } else if i == 6 {
+        48
+    } else {
+        49
+    }
+}
+
+fn put_u64(out: &mut [u8], at: usize, v: u64) {
+    let mut k: usize = 0;
+    while k < 8 && at + k < out.len()
+        decreases 8 - k
+    {
+        out[at + k] = ((v >> ((8 * k) as u32)) & 255) as u8;
+        k += 1;
+    }
+}
+
+fn get_u64(bytes: &[u8], at: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k: usize = 0;
+    while k < 8 && at + k < bytes.len()
+        decreases 8 - k
+    {
+        v = v | ((bytes[at + k] as u64) << ((8 * k) as u32));
+        k += 1;
+    }
+    v
+}
+
+fn checksum(bytes: &[u8], n: usize) -> [u8; 32] {
+    let mut ctx = sha512::new(Algorithm::Sha512_256);
+    let appended = sha512::update_prefix(&mut ctx, &bytes, n);
+    let mut out = [0u8; 32];
+    let finished = sha512::finalize(&ctx, &mut out);
+    if !appended || !finished {
+        return [0u8; 32];
+    }
+    out
+}
+
+pub fn plan_op(step: usize) -> u64 {
+    if step == 0 || step == 6 {
+        OP_UNLINK_STAGE
+    } else if step == 1 {
+        OP_CREATE_STAGE
+    } else if step == 2 {
+        OP_WRITE_STAGE
+    } else if step == 3 {
+        OP_SYNC_STAGE
+    } else if step == 4 {
+        OP_CLOSE_STAGE
+    } else if step == 5 {
+        OP_LINK
+    } else if step == 8 {
+        OP_UNLINK_PREVIOUS
+    } else {
+        OP_SYNC_DIR
+    }
+}
+
+pub fn plan_required(step: usize) -> bool {
+    step >= 1 && step <= 5 || step == 7
+}
+
+pub fn advance(status: u64, step: usize, ok: bool) -> u64 {
+    if status != RUNNING {
+        status
+    } else if !ok && plan_required(step) {
+        FAILED
+    } else if step == DURABLE_STEP {
+        DURABLE
+    } else {
+        RUNNING
+    }
+}
+
+pub fn seal(generation: u64, payload: &[u8], len: usize, out: &mut [u8]) -> usize {
+    if len > MAX_PAYLOAD || len > payload.len() || out.len() < len + OVERHEAD {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out[i] = magic_byte(i);
+        i += 1;
+    }
+    put_u64(&mut out, 8, generation);
+    put_u64(&mut out, 16, len as u64);
+    i = 0;
+    while i < len
+        decreases len - i
+    {
+        out[24 + i] = payload[i];
+        i += 1;
+    }
+    let sum = checksum(&out, 24 + len);
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[24 + len + i] = sum[i];
+        i += 1;
+    }
+    len + OVERHEAD
+}
+
+pub fn open_envelope(bytes: &[u8], n: usize, generation: u64) -> Opened {
+    let bad = Opened { ok: false, len: 0 };
+    if n < OVERHEAD || n > bytes.len() || n > MAX_ENVELOPE {
+        return bad;
+    }
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if bytes[i] != magic_byte(i) {
+            return bad;
+        }
+        i += 1;
+    }
+    if get_u64(&bytes, 8) != generation || get_u64(&bytes, 16) != (n - OVERHEAD) as u64 {
+        return bad;
+    }
+    let sum = checksum(&bytes, n - 32);
+    i = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if bytes[n - 32 + i] != sum[i] {
+            return bad;
+        }
+        i += 1;
+    }
+    Opened { ok: true, len: n - OVERHEAD }
+}
+
+fn name_len(kind: u64) -> usize {
+    if kind == STAGE { 12 } else if kind == LOCK { 11 } else { NAME_LEN }
+}
+
+fn hex_digit(v: u64) -> u8 {
+    if v < 10 { 48 + (v as u8) } else { 87 + (v as u8) }
+}
+
+/// Byte `i` of a store file name: `record-<16 hex>`, `record.stage` or `record.lock`.
+fn name_byte(kind: u64, generation: u64, i: usize) -> u8 {
+    if i < 6 {
+        // "record"
+        if i == 0 {
+            114
+        } else if i == 1 {
+            101
+        } else if i == 2 {
+            99
+        } else if i == 3 {
+            111
+        } else if i == 4 {
+            114
+        } else {
+            100
+        }
+    } else if kind == GENERATION {
+        if i == 6 { 45 } else { hex_digit((generation >> ((4 * (22 - i)) as u32)) & 15) }
+    } else if i == 6 {
+        46
+    } else if kind == STAGE {
+        // "stage"
+        if i == 7 {
+            115
+        } else if i == 8 {
+            116
+        } else if i == 9 {
+            97
+        } else if i == 10 {
+            103
+        } else {
+            101
+        }
+    } else if i == 7 {
+        // "lock"
+        108
+    } else if i == 8 {
+        111
+    } else if i == 9 {
+        99
+    } else {
+        107
+    }
+}
+
+pub fn generation_name(generation: u64, out: &mut [u8]) -> usize {
+    if generation == 0 || generation == MALFORMED || out.len() < NAME_LEN {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < NAME_LEN
+        decreases NAME_LEN - i
+    {
+        out[i] = name_byte(GENERATION, generation, i);
+        i += 1;
+    }
+    NAME_LEN
+}
+
+pub fn generation_of(name: &[u8], n: usize) -> u64 {
+    if n < 7 || n > name.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 7
+        decreases 7 - i
+    {
+        if name[i] != name_byte(GENERATION, 0, i) {
+            return 0;
+        }
+        i += 1;
+    }
+    if n != NAME_LEN {
+        return MALFORMED;
+    }
+    let mut v: u64 = 0;
+    i = 7;
+    while i < NAME_LEN
+        decreases NAME_LEN - i
+    {
+        let c = name[i];
+        let digit: u64 = if c >= 48 && c <= 57 {
+            (c - 48) as u64
+        } else if c >= 97 && c <= 102 {
+            (c - 87) as u64
+        } else {
+            16
+        };
+        if digit == 16 {
+            return MALFORMED;
+        }
+        v = (v << 4u32) | digit;
+        i += 1;
+    }
+    if v == 0 || v == MALFORMED {
+        return MALFORMED;
+    }
+    v
+}
+
+pub fn new_store() -> Store {
+    Store {
+        dir: [0u8; 1024],
+        dir_len: 0,
+        dir_fd: -1,
+        lock_fd: -1,
+        stage_fd: -1,
+        restored: false,
+        state: ABSENT,
+        failed: false,
+        generation: 0,
+        pending: 0,
+        envelope: [0u8; 16440],
+        envelope_len: 0,
+        path: [0u8; 1100],
+        other: [0u8; 1100],
+    }
+}
+
+/// `dir/name` into `path` (or `other`); its length.
+fn join(st: &mut Store, kind: u64, generation: u64, into_other: bool) -> usize {
+    let n = name_len(kind);
+    let total = st.dir_len + 1 + n;
+    if total > 1100 || st.dir_len > 1024 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < total
+        decreases total - i
+    {
+        let b = if i < st.dir_len {
+            st.dir[i]
+        } else if i == st.dir_len {
+            47
+        } else {
+            name_byte(kind, generation, i - st.dir_len - 1)
+        };
+        if into_other {
+            st.other[i] = b;
+        } else {
+            st.path[i] = b;
+        }
+        i += 1;
+    }
+    total
+}
+
+pub fn open_store(st: &mut Store, dir: &[u8], dir_len: usize) -> bool {
+    if dir_len == 0 || dir_len > dir.len() || dir_len > 1024 || st.dir_fd >= 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < dir_len
+        decreases dir_len - i
+    {
+        if dir[i] == 0 {
+            return false;
+        }
+        st.dir[i] = dir[i];
+        i += 1;
+    }
+    st.dir_len = dir_len;
+    let d = os_open(&st.dir, dir_len, 2);
+    if d < 0 {
+        return false;
+    }
+    let n = join(&mut st, LOCK, 0, false);
+    let l = os_open(&st.path, n, 3);
+    if l < 0 {
+        let closed = os_close(d);
+        if closed != 0 {
+            return false;
+        }
+        return false;
+    }
+    st.dir_fd = d;
+    st.lock_fd = l;
+    true
+}
+
+fn write_all(fd: i64, data: &[u8], used: usize) -> bool
+    uses io
+{
+    let mut at: usize = 0;
+    while at < used
+        decreases used - at
+    {
+        let count = os_write(fd, &data, at, used - at);
+        if count <= 0 || count as usize > used - at {
+            return false;
+        }
+        at += count as usize;
+    }
+    true
+}
+
+/// Read generation file `generation` into the envelope buffer: its length, `MAX_ENVELOPE + 1`
+/// when it is longer, or `None` when it cannot be read.
+fn read_generation(st: &mut Store, generation: u64) -> Option<usize>
+    uses io
+{
+    let n = join(&mut st, GENERATION, generation, false);
+    let fd = os_open(&st.path, n, 4);
+    if fd < 0 {
+        return None;
+    }
+    let mut total: usize = 0;
+    let mut more = true;
+    let mut failed = false;
+    let mut rounds: usize = 0;
+    while more && total < MAX_ENVELOPE && rounds <= MAX_ENVELOPE
+        decreases MAX_ENVELOPE + 1 - rounds
+    {
+        let count = os_read(fd, &mut st.envelope, total, MAX_ENVELOPE - total);
+        if count < 0 || count as usize > MAX_ENVELOPE - total {
+            failed = true;
+            more = false;
+        } else if count == 0 {
+            more = false;
+        } else {
+            total += count as usize;
+        }
+        rounds += 1;
+    }
+    if !failed && more && total == MAX_ENVELOPE {
+        let mut extra = [0u8; 1];
+        let count = os_read(fd, &mut extra, 0, 1);
+        if count > 0 {
+            total = MAX_ENVELOPE + 1;
+        } else if count < 0 {
+            failed = true;
+        }
+    }
+    let closed = os_close(fd);
+    if failed || closed < 0 {
+        return None;
+    }
+    Some(total)
+}
+
+pub fn restore(st: &mut Store, out: &mut [u8]) -> Restored {
+    let refused = Restored { state: UNREADABLE, len: 0, generation: 0 };
+    if st.dir_fd < 0 || st.restored {
+        return refused;
+    }
+    let listing = os_open(&st.dir, st.dir_len, 2);
+    if listing < 0 {
+        return refused;
+    }
+    let mut name = [0u8; 256];
+    let mut newest: u64 = 0;
+    let mut malformed = false;
+    let mut more = true;
+    let mut failed = false;
+    let mut entries: usize = 0;
+    while more && entries < 1048576
+        decreases 1048576 - entries
+    {
+        let n = os_dir_next(listing, &mut name);
+        if n < 0 || n > 256 {
+            failed = true;
+            more = false;
+        } else if n == 0 {
+            more = false;
+        } else {
+            let g = generation_of(&name, n as usize);
+            if g == MALFORMED {
+                malformed = true;
+            } else if g > newest {
+                newest = g;
+            }
+        }
+        entries += 1;
+    }
+    let closed = os_close(listing);
+    if failed || more || closed < 0 {
+        return refused;
+    }
+    if malformed {
+        st.restored = true;
+        st.state = CORRUPT;
+        return Restored { state: CORRUPT, len: 0, generation: newest };
+    }
+    if newest == 0 {
+        st.restored = true;
+        st.state = ABSENT;
+        st.generation = 0;
+        return Restored { state: ABSENT, len: 0, generation: 0 };
+    }
+    let read = read_generation(&mut st, newest);
+    let total = match read {
+        Some(t) => t,
+        None => {
+            return refused;
+        }
+    };
+    let opened = open_envelope(&st.envelope, total, newest);
+    st.restored = true;
+    if !opened.ok {
+        st.state = CORRUPT;
+        return Restored { state: CORRUPT, len: 0, generation: newest };
+    }
+    if out.len() < opened.len {
+        st.restored = false;
+        return refused;
+    }
+    let mut i: usize = 0;
+    while i < opened.len
+        decreases opened.len - i
+    {
+        out[i] = st.envelope[24 + i];
+        i += 1;
+    }
+    st.state = PRESENT;
+    st.generation = newest;
+    Restored { state: PRESENT, len: opened.len, generation: newest }
+}
+
+pub fn persist_begin(st: &mut Store, payload: &[u8], len: usize) -> bool {
+    if !st.restored || st.failed || st.state == CORRUPT || st.state == UNREADABLE {
+        return false;
+    }
+    if len > MAX_PAYLOAD || st.generation >= MALFORMED - 1 {
+        return false;
+    }
+    let next = st.generation + 1;
+    let n = seal(next, &payload, len, &mut st.envelope);
+    if n == 0 {
+        return false;
+    }
+    st.envelope_len = n;
+    st.pending = next;
+    true
+}
+
+pub fn persist_end(st: &mut Store, status: u64) -> bool {
+    if status == DURABLE {
+        st.generation = st.pending;
+        st.state = PRESENT;
+        return true;
+    }
+    st.failed = true;
+    false
+}
+
+pub fn newest(st: &Store) -> u64 {
+    st.generation
+}
+
+fn real_step(st: &mut Store, step: usize) -> bool
+    uses io
+{
+    let op = plan_op(step);
+    if op == OP_UNLINK_STAGE {
+        let n = join(&mut st, STAGE, 0, false);
+        return os_unlink(&st.path, n) == 0;
+    }
+    if op == OP_CREATE_STAGE {
+        let n = join(&mut st, STAGE, 0, false);
+        let fd = os_open(&st.path, n, 1);
+        if fd < 0 {
+            return false;
+        }
+        st.stage_fd = fd;
+        return true;
+    }
+    if op == OP_WRITE_STAGE {
+        return st.stage_fd >= 0 && write_all(st.stage_fd, &st.envelope, st.envelope_len);
+    }
+    if op == OP_SYNC_STAGE {
+        return st.stage_fd >= 0 && os_sync(st.stage_fd) == 0;
+    }
+    if op == OP_CLOSE_STAGE {
+        if st.stage_fd < 0 {
+            return false;
+        }
+        let closed = os_close(st.stage_fd);
+        st.stage_fd = -1;
+        return closed == 0;
+    }
+    if op == OP_LINK {
+        let pending = st.pending;
+        let a = join(&mut st, STAGE, 0, false);
+        let b = join(&mut st, GENERATION, pending, true);
+        return os_link(&st.path, a, &st.other, b) == 0;
+    }
+    if op == OP_UNLINK_PREVIOUS {
+        let previous = st.generation;
+        if previous == 0 {
+            return true;
+        }
+        let n = join(&mut st, GENERATION, previous, false);
+        return os_unlink(&st.path, n) == 0;
+    }
+    os_sync(st.dir_fd) == 0
+}
+
+pub fn persist(st: &mut Store, payload: &[u8], len: usize) -> bool {
+    let begun = persist_begin(&mut st, &payload, len);
+    if !begun {
+        return false;
+    }
+    let mut status = RUNNING;
+    let mut step: usize = 0;
+    while step < PLAN_STEPS && status != FAILED
+        decreases PLAN_STEPS - step
+    {
+        let ok = real_step(&mut st, step);
+        status = advance(status, step, ok);
+        step += 1;
+    }
+    if st.stage_fd >= 0 {
+        let closed = os_close(st.stage_fd);
+        st.stage_fd = -1;
+        if closed != 0 {
+            st.failed = true;
+        }
+    }
+    let durable = persist_end(&mut st, status);
+    durable
+}
+
+pub fn close_store(st: &mut Store) {
+    if st.lock_fd >= 0 {
+        let closed = os_close(st.lock_fd);
+        st.lock_fd = -1;
+        if closed != 0 {
+            st.failed = true;
+        }
+    }
+    if st.dir_fd >= 0 {
+        let closed = os_close(st.dir_fd);
+        st.dir_fd = -1;
+        if closed != 0 {
+            st.failed = true;
+        }
+    }
+}
+
+pub fn record_payload(o: &Out, at: usize, out: &mut [u8]) -> usize {
+    let len = reducer::out_len(&o);
+    if at + 1 >= len {
+        return 0;
+    }
+    let count = reducer::out_word(&o, at) as usize;
+    let code = reducer::out_word(&o, at + 1);
+    if code != 0 || count < 1 || count >= len - at {
+        return 0;
+    }
+    let words = count - 1;
+    if words > MAX_PAYLOAD / 8 || words * 8 > out.len() {
+        return 0;
+    }
+    let mut k: usize = 0;
+    while k < words
+        decreases words - k
+    {
+        let w = reducer::out_word(&o, at + 2 + k);
+        put_u64(&mut out, 8 * k, w);
+        k += 1;
+    }
+    words * 8
+}
+
+// ---------------------------------------------------------------------------------------
+// Crash model.
+
+pub fn new_model() -> Model {
+    Model {
+        names: [0u64; 8],
+        files: [0usize; 8],
+        durable_names: [0u64; 8],
+        durable_files: [0usize; 8],
+        op_add: [false; 8],
+        op_name: [0u64; 8],
+        op_file: [0usize; 8],
+        pending: 0,
+        data: [0u8; 49320],
+        data_len: [0usize; 3],
+        synced: [0u8; 49320],
+        synced_len: [0usize; 3],
+    }
+}
+
+fn code_of(kind: u64, generation: u64) -> u64 {
+    if kind == STAGE { 1 } else { generation + 1 }
+}
+
+fn find(m: &Model, code: u64) -> usize {
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        if m.names[i] == code {
+            return i;
+        }
+        i += 1;
+    }
+    MODEL_ENTRIES
+}
+
+fn referenced(m: &Model, f: usize) -> bool {
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        if m.names[i] != 0 && m.files[i] == f
+            || m.durable_names[i] != 0 && m.durable_files[i] == f {
+            return true;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < m.pending && i < MODEL_PENDING
+        decreases MODEL_PENDING - i
+    {
+        if m.op_file[i] == f {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn add_pending(m: &mut Model, add: bool, code: u64, file: usize) -> bool {
+    if m.pending >= MODEL_PENDING {
+        return false;
+    }
+    m.op_add[m.pending] = add;
+    m.op_name[m.pending] = code;
+    m.op_file[m.pending] = file;
+    m.pending += 1;
+    true
+}
+
+fn model_unlink(m: &mut Model, code: u64) -> bool {
+    let slot = find(&m, code);
+    if slot >= MODEL_ENTRIES {
+        return false;
+    }
+    let file = m.files[slot];
+    let added = add_pending(&mut m, false, code, file);
+    if !added {
+        return false;
+    }
+    m.names[slot] = 0;
+    true
+}
+
+fn model_add(m: &mut Model, code: u64, file: usize) -> bool {
+    let existing = find(&m, code);
+    let slot = find(&m, 0);
+    if existing < MODEL_ENTRIES || slot >= MODEL_ENTRIES {
+        return false;
+    }
+    let added = add_pending(&mut m, true, code, file);
+    if !added {
+        return false;
+    }
+    m.names[slot] = code;
+    m.files[slot] = file;
+    true
+}
+
+fn copy_file(m: &mut Model, f: usize, to_synced: bool) {
+    let n = if to_synced { m.data_len[f] } else { m.synced_len[f] };
+    let base = f * MAX_ENVELOPE;
+    let mut i: usize = 0;
+    while i < n && i < MAX_ENVELOPE
+        decreases MAX_ENVELOPE - i
+    {
+        if to_synced {
+            m.synced[base + i] = m.data[base + i];
+        } else {
+            m.data[base + i] = m.synced[base + i];
+        }
+        i += 1;
+    }
+    if to_synced {
+        m.synced_len[f] = n;
+    } else {
+        m.data_len[f] = n;
+    }
+}
+
+pub fn model_step(m: &mut Model, st: &mut Store, step: usize) -> bool {
+    let op = plan_op(step);
+    if op == OP_UNLINK_STAGE {
+        let removed = model_unlink(&mut m, code_of(STAGE, 0));
+        return removed;
+    }
+    if op == OP_CREATE_STAGE {
+        let mut f: usize = 0;
+        let mut found = MODEL_FILES;
+        while f < MODEL_FILES
+            decreases MODEL_FILES - f
+        {
+            if found == MODEL_FILES && !referenced(&m, f) {
+                found = f;
+            }
+            f += 1;
+        }
+        if found >= MODEL_FILES {
+            return false;
+        }
+        m.data_len[found] = 0;
+        m.synced_len[found] = 0;
+        let added = model_add(&mut m, code_of(STAGE, 0), found);
+        if !added {
+            return false;
+        }
+        st.stage_fd = found as i64;
+        return true;
+    }
+    if op == OP_WRITE_STAGE {
+        if st.stage_fd < 0 || st.stage_fd >= MODEL_FILES as i64 || st.envelope_len > MAX_ENVELOPE {
+            return false;
+        }
+        let f = st.stage_fd as usize;
+        let base = f * MAX_ENVELOPE;
+        let mut i: usize = 0;
+        while i < st.envelope_len
+            decreases st.envelope_len - i
+        {
+            m.data[base + i] = st.envelope[i];
+            i += 1;
+        }
+        m.data_len[f] = st.envelope_len;
+        return true;
+    }
+    if op == OP_SYNC_STAGE {
+        if st.stage_fd < 0 || st.stage_fd >= MODEL_FILES as i64 {
+            return false;
+        }
+        copy_file(&mut m, st.stage_fd as usize, true);
+        return true;
+    }
+    if op == OP_CLOSE_STAGE {
+        if st.stage_fd < 0 {
+            return false;
+        }
+        st.stage_fd = -1;
+        return true;
+    }
+    if op == OP_LINK {
+        let source = find(&m, code_of(STAGE, 0));
+        if source >= MODEL_ENTRIES {
+            return false;
+        }
+        let file = m.files[source];
+        let linked = model_add(&mut m, code_of(GENERATION, st.pending), file);
+        return linked;
+    }
+    if op == OP_UNLINK_PREVIOUS {
+        if st.generation == 0 {
+            return true;
+        }
+        let removed = model_unlink(&mut m, code_of(GENERATION, st.generation));
+        return removed;
+    }
+    m.durable_names = m.names;
+    m.durable_files = m.files;
+    m.pending = 0;
+    true
+}
+
+pub fn model_pending(m: &Model) -> usize {
+    m.pending
+}
+
+/// The directory a crash keeping the selected pending operations leaves: names and files.
+fn after_crash(m: &Model, mask: u64, names: &mut [u64; 8], files: &mut [usize; 8]) {
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        names[i] = m.durable_names[i];
+        files[i] = m.durable_files[i];
+        i += 1;
+    }
+    let mut p: usize = 0;
+    while p < m.pending && p < MODEL_PENDING
+        decreases MODEL_PENDING - p
+    {
+        if (mask >> (p as u32)) & 1 == 1 {
+            let code = m.op_name[p];
+            let mut slot = MODEL_ENTRIES;
+            let mut free = MODEL_ENTRIES;
+            let mut k: usize = 0;
+            while k < MODEL_ENTRIES
+                decreases MODEL_ENTRIES - k
+            {
+                if names[k] == code && slot == MODEL_ENTRIES {
+                    slot = k;
+                }
+                if names[k] == 0 && free == MODEL_ENTRIES {
+                    free = k;
+                }
+                k += 1;
+            }
+            if m.op_add[p] {
+                let at = if slot < MODEL_ENTRIES { slot } else { free };
+                if at < MODEL_ENTRIES {
+                    names[at] = code;
+                    files[at] = m.op_file[p];
+                }
+            } else if slot < MODEL_ENTRIES {
+                names[slot] = 0;
+            }
+        }
+        p += 1;
+    }
+}
+
+pub fn model_outcome(m: &Model, mask: u64, out: &mut [u8]) -> Restored {
+    let mut names = [0u64; 8];
+    let mut files = [0usize; 8];
+    after_crash(&m, mask, &mut names, &mut files);
+    let mut newest: u64 = 0;
+    let mut file: usize = 0;
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        if names[i] >= 2 && names[i] - 1 > newest {
+            newest = names[i] - 1;
+            file = files[i];
+        }
+        i += 1;
+    }
+    if newest == 0 {
+        return Restored { state: ABSENT, len: 0, generation: 0 };
+    }
+    let n = m.synced_len[file];
+    let mut bytes = [0u8; 16440];
+    let base = file * MAX_ENVELOPE;
+    i = 0;
+    while i < n && i < MAX_ENVELOPE
+        decreases MAX_ENVELOPE - i
+    {
+        bytes[i] = m.synced[base + i];
+        i += 1;
+    }
+    let opened = open_envelope(&bytes, n, newest);
+    if !opened.ok {
+        return Restored { state: CORRUPT, len: 0, generation: newest };
+    }
+    if out.len() < opened.len {
+        return Restored { state: UNREADABLE, len: 0, generation: 0 };
+    }
+    i = 0;
+    while i < opened.len
+        decreases opened.len - i
+    {
+        out[i] = bytes[24 + i];
+        i += 1;
+    }
+    Restored { state: PRESENT, len: opened.len, generation: newest }
+}
+
+pub fn model_crash(m: &mut Model, mask: u64) {
+    let mut names = [0u64; 8];
+    let mut files = [0usize; 8];
+    after_crash(&m, mask, &mut names, &mut files);
+    m.names = names;
+    m.files = files;
+    m.durable_names = names;
+    m.durable_files = files;
+    m.pending = 0;
+    let mut f: usize = 0;
+    while f < MODEL_FILES
+        decreases MODEL_FILES - f
+    {
+        copy_file(&mut m, f, false);
+        f += 1;
+    }
+}
+
+pub fn model_restore(m: &Model, st: &mut Store, out: &mut [u8]) -> Restored {
+    if st.restored {
+        return Restored { state: UNREADABLE, len: 0, generation: 0 };
+    }
+    let r = model_outcome(&m, 0, &mut out);
+    if r.state == UNREADABLE {
+        return r;
+    }
+    st.restored = true;
+    st.state = r.state;
+    st.generation = if r.state == PRESENT { r.generation } else { 0 };
+    r
+}
+
+pub fn model_damage(m: &mut Model, at: usize) {
+    let mut newest: u64 = 0;
+    let mut file: usize = MODEL_FILES;
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        if m.durable_names[i] >= 2 && m.durable_names[i] - 1 > newest {
+            newest = m.durable_names[i] - 1;
+            file = m.durable_files[i];
+        }
+        i += 1;
+    }
+    if file < MODEL_FILES && at < m.synced_len[file] {
+        let k = file * MAX_ENVELOPE + at;
+        m.synced[k] = m.synced[k] ^ 1;
+        m.data[k] = m.synced[k];
+    }
+}
+
+pub fn model_delete(m: &mut Model) {
+    let mut i: usize = 0;
+    while i < MODEL_ENTRIES
+        decreases MODEL_ENTRIES - i
+    {
+        if m.names[i] >= 2 {
+            m.names[i] = 0;
+        }
+        if m.durable_names[i] >= 2 {
+            m.durable_names[i] = 0;
+        }
+        i += 1;
+    }
+    m.pending = 0;
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests.
+
+/// A 12-word record whose Prepare reservation is `(height 1, view, block 10 + view, result
+/// 20 + view)`, as the reducer writes it: height, no parent, no proposal, unsigned, the
+/// Prepare, signed, no timeout, no lock, no high TC.
+fn test_record(view: u64, out: &mut [u8; 96]) {
+    let words = [1u64, 0, 0, 0, 1, view, 10 + view, 20 + view, 1, 0, 0, 0];
+    let mut k: usize = 0;
+    while k < 12
+        decreases 12 - k
+    {
+        put_u64(&mut out, 8 * k, words[k]);
+        k += 1;
+    }
+}
+
+fn same_record(out: &[u8], view: u64) -> bool {
+    let mut want = [0u8; 96];
+    test_record(view, &mut want);
+    let mut k: usize = 0;
+    while k < 96
+        decreases 96 - k
+    {
+        if out[k] != want[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+fn model_persist(m: &mut Model, st: &mut Store, view: u64) -> bool {
+    let mut payload = [0u8; 96];
+    test_record(view, &mut payload);
+    let begun = persist_begin(&mut st, &payload, 96);
+    if !begun {
+        return false;
+    }
+    let mut status = RUNNING;
+    let mut step: usize = 0;
+    while step < PLAN_STEPS && status != FAILED
+        decreases PLAN_STEPS - step
+    {
+        let ok = model_step(&mut m, &mut st, step);
+        status = advance(status, step, ok);
+        step += 1;
+    }
+    let durable = persist_end(&mut st, status);
+    durable
+}
+
+fn subsets(pending: usize) -> u64 {
+    let mut masks: u64 = 1;
+    let mut k: usize = 0;
+    while k < pending && k < MODEL_PENDING
+        decreases MODEL_PENDING - k
+    {
+        masks = masks * 2;
+        k += 1;
+    }
+    masks
+}
+
+#[test]
+fn envelope_round_trips_and_refuses_damage() {
+    let mut payload = [0u8; 96];
+    test_record(3, &mut payload);
+    let mut env = [0u8; 200];
+    let n = seal(7, &payload, 96, &mut env);
+    let good = open_envelope(&env, n, 7);
+    let other_generation = open_envelope(&env, n, 8);
+    let truncated = open_envelope(&env, n - 1, 7);
+    let mut damaged_everywhere = true;
+    let mut at: usize = 0;
+    while at < n
+        decreases n - at
+    {
+        env[at] = env[at] ^ 4;
+        let damaged = open_envelope(&env, n, 7);
+        damaged_everywhere = damaged_everywhere && !damaged.ok;
+        env[at] = env[at] ^ 4;
+        at += 1;
+    }
+    let restored = open_envelope(&env, n, 7);
+    let mut tiny = [0u8; 100];
+    let too_long = seal(7, &payload, 96, &mut tiny);
+    assert n == 152 && good.ok && good.len == 96 && !other_generation.ok && !truncated.ok;
+    assert damaged_everywhere && restored.ok && too_long == 0;
+}
+
+#[test]
+fn generation_names_parse_back_and_order() {
+    let mut name = [0u8; 32];
+    let n = generation_name(0x1234_abcd, &mut name);
+    let back = generation_of(&name, n);
+    let zero = generation_name(0, &mut name);
+    let stage = [114u8, 101, 99, 111, 114, 100, 46, 115, 116, 97, 103, 101];
+    let stage_is_ignored = generation_of(&stage, 12);
+    let short = [114u8, 101, 99, 111, 114, 100, 45, 122, 122];
+    let short_is_malformed = generation_of(&short, 9);
+    let mut upper = [0u8; 32];
+    let m = generation_name(10, &mut upper);
+    upper[22] = 65;
+    let upper_is_malformed = generation_of(&upper, m);
+    let mut zeros = [48u8; 23];
+    let k = generation_name(1, &mut zeros);
+    zeros[22] = 48;
+    let zero_is_malformed = generation_of(&zeros, k);
+    assert n == 23 && back == 0x1234_abcd && zero == 0 && stage_is_ignored == 0;
+    assert short_is_malformed == MALFORMED && upper_is_malformed == MALFORMED;
+    assert zero_is_malformed == MALFORMED;
+}
+
+#[test]
+fn durability_is_reported_only_at_the_directory_sync() {
+    let mut status = RUNNING;
+    let mut step: usize = 0;
+    let mut early = false;
+    while step < PLAN_STEPS
+        decreases PLAN_STEPS - step
+    {
+        status = advance(status, step, true);
+        if step < DURABLE_STEP && status == DURABLE {
+            early = true;
+        }
+        step += 1;
+    }
+    let link_failed = advance(RUNNING, 5, false);
+    let stale_absent = advance(RUNNING, 0, false);
+    let cleanup_failed = advance(DURABLE, 8, false);
+    let sync_failed = advance(RUNNING, 7, false);
+    assert !early && status == DURABLE && link_failed == FAILED && stale_absent == RUNNING;
+    assert cleanup_failed == DURABLE && sync_failed == FAILED;
+}
+
+#[test]
+fn every_crash_point_restores_the_last_durable_record_or_the_next() {
+    let mut m = new_model();
+    let mut st = new_store();
+    let mut out = [0u8; 16384];
+    let first = model_restore(&m, &mut st, &mut out);
+    let mut good = first.state == ABSENT;
+    let mut points: usize = 0;
+    let mut view: u64 = 1;
+    while view <= 4
+        decreases 5 - view
+    {
+        let mut payload = [0u8; 96];
+        test_record(view, &mut payload);
+        let begun = persist_begin(&mut st, &payload, 96);
+        good = good && begun;
+        let mut status = RUNNING;
+        let mut step: usize = 0;
+        while step < PLAN_STEPS
+            decreases PLAN_STEPS - step
+        {
+            let ok = model_step(&mut m, &mut st, step);
+            status = advance(status, step, ok);
+            let masks = subsets(model_pending(&m));
+            let mut mask: u64 = 0;
+            while mask < masks
+                decreases masks - mask
+            {
+                let r = model_outcome(&m, mask, &mut out);
+                let current = r.state == PRESENT && r.generation == view && same_record(&out, view);
+                let previous = if view == 1 {
+                    r.state == ABSENT
+                } else {
+                    r.state == PRESENT && r.generation == view - 1 && same_record(&out, view - 1)
+                };
+                good = good && (current || status != DURABLE && previous);
+                // Once this view's Prepare may leave the node, the restored reservation refuses a
+                // conflicting Prepare at the same view.
+                if status == DURABLE {
+                    let conflicting = reducer::reservation_allows(
+                        r.state == PRESENT,
+                        get_u64(&out, 40),
+                        get_u64(&out, 48),
+                        get_u64(&out, 56),
+                        view,
+                        99,
+                        20 + view,
+                    );
+                    good = good && !conflicting;
+                }
+                points += 1;
+                mask += 1;
+            }
+            step += 1;
+        }
+        let ended = persist_end(&mut st, status);
+        good = good && ended && newest(&st) == view;
+        view += 1;
+    }
+    model_crash(&mut m, 255);
+    let mut again = new_store();
+    let back = model_restore(&m, &mut again, &mut out);
+    let resumed = model_persist(&mut m, &mut again, 5);
+    assert good && points > 40 && back.state == PRESENT && back.generation == 4;
+    let last = newest(&again);
+    assert resumed && last == 5;
+}
+
+#[test]
+fn a_damaged_newest_record_is_refused_not_rolled_back() {
+    let mut m = new_model();
+    let mut st = new_store();
+    let mut out = [0u8; 16384];
+    let first = model_restore(&m, &mut st, &mut out);
+    let one = model_persist(&mut m, &mut st, 1);
+    let two = model_persist(&mut m, &mut st, 2);
+    model_damage(&mut m, 30);
+    let mut after = new_store();
+    let damaged = model_restore(&m, &mut after, &mut out);
+    let refused = model_persist(&mut m, &mut after, 3);
+    model_delete(&mut m);
+    let mut deleted = new_store();
+    let gone = model_restore(&m, &mut deleted, &mut out);
+    assert first.state == ABSENT && one && two;
+    assert damaged.state == CORRUPT && damaged.generation == 2 && !refused;
+    assert gone.state == ABSENT;
+}
+
+#[test]
+fn a_stale_stage_does_not_block_the_next_record() {
+    let mut m = new_model();
+    let mut st = new_store();
+    let mut out = [0u8; 16384];
+    let first = model_restore(&m, &mut st, &mut out);
+    let one = model_persist(&mut m, &mut st, 1);
+    let mut payload = [0u8; 96];
+    test_record(2, &mut payload);
+    let begun = persist_begin(&mut st, &payload, 96);
+    let removed = model_step(&mut m, &mut st, 0);
+    let created = model_step(&mut m, &mut st, 1);
+    let written = model_step(&mut m, &mut st, 2);
+    model_crash(&mut m, 255);
+    let mut again = new_store();
+    let back = model_restore(&m, &mut again, &mut out);
+    let two = model_persist(&mut m, &mut again, 2);
+    assert first.state == ABSENT && one && begun && !removed && created && written;
+    let last = newest(&again);
+    assert back.state == PRESENT && back.generation == 1 && two && last == 2;
+}

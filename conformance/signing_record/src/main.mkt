@@ -1,0 +1,729 @@
+// Signing-record harness.
+//
+// `sumeragi_signing_record trace` replays recorded Sumeragi inputs through the reducer and runs
+// every `Persist` through `signing_record` on the crash model, performing a step's actions in
+// order and nothing after a persist that did not report durable. After every plan step it
+// prints what a restart would restore under every subset of unsynced directory operations.
+// Input records (little-endian u64 words `[kind, len, word * len]`): kind 1 starts a replica
+// `[budget, off, S...]`, kind 3 restarts it `[directive, budget, off, S...]` and kind 2 is an
+// event `[E...]`. `off` is the index of the record state in the S words; `budget` is how many
+// persists of the lifetime complete (the next one crashes before its link, as the recorded
+// replica's write was still in flight); `directive` 1 damages and 2 deletes the record while the
+// replica is down. Output per input record ends with `N <performed actions>`:
+//   I                      the next persist is the installation record
+//   A <action>             the next persist is that action of the step
+//   P <generation>         a persist begins
+//   K <step> <outcome>*    after a plan step: the distinct restore outcomes (0 absent, the
+//                          generation when its payload is the one written for it, 2^64-1 corrupt,
+//                          2^64-2 a wrong payload, 2^64-3 unreadable)
+//   D                      the persist reported durable (printed before that step's K)
+//   X                      crash: the persist stopped before its link
+//   F <reason>             a persist failed
+//   R <1|0> <state> <g>    at a restart: the restored record is (or is not) the recorded one
+//
+// `sumeragi_signing_record files <dir>` exercises the file executor in an empty directory.
+
+use signing_record::Model;
+use signing_record::Store;
+
+const MAXEV: usize = 16384;
+const CORRUPT_CODE: u64 = 0xffff_ffff_ffff_ffff;
+const WRONG_CODE: u64 = 0xffff_ffff_ffff_fffe;
+const UNREADABLE_CODE: u64 = 0xffff_ffff_ffff_fffd;
+
+struct Harness {
+    budget: u64,
+    done: u64,
+    down: bool,
+    prev: [u8; 16384],
+    prev_len: usize,
+    prev_gen: u64,
+    cur: [u8; 16384],
+    cur_len: usize,
+}
+
+fn new_harness() -> Harness {
+    Harness {
+        budget: 0,
+        done: 0,
+        down: false,
+        prev: [0u8; 16384],
+        prev_len: 0,
+        prev_gen: 0,
+        cur: [0u8; 16384],
+        cur_len: 0,
+    }
+}
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value: u64 = 0;
+    let mut k: u32 = 0;
+    while k < 8
+        decreases 8 - k
+    {
+        let byte = read_byte();
+        match byte {
+            Some(v) => {
+                value = value | ((v as u64) << (8 * k));
+            }
+            None => {
+                return None;
+            }
+        }
+        k += 1;
+    }
+    Some(value)
+}
+
+fn same(a: &[u8], a_len: usize, b: &[u8], b_len: usize) -> bool {
+    if a_len != b_len || a_len > a.len() || b_len > b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a_len
+        decreases a_len - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn subsets(pending: usize) -> u64 {
+    let mut masks: u64 = 1;
+    let mut k: usize = 0;
+    while k < pending && k < 16
+        decreases 16 - k
+    {
+        masks = masks * 2;
+        k += 1;
+    }
+    masks
+}
+
+fn report(m: &Model, h: &Harness, step: usize, generation: u64, buf: &mut [u8])
+    uses io
+{
+    let masks = subsets(signing_record::model_pending(&m));
+    let mut codes = [0u64; 8];
+    let mut count: usize = 0;
+    let mut mask: u64 = 0;
+    while mask < masks
+        decreases masks - mask
+    {
+        let r = signing_record::model_outcome(&m, mask, &mut buf);
+        let code = if r.state == signing_record::ABSENT {
+            0
+        } else if r.state == signing_record::CORRUPT {
+            CORRUPT_CODE
+        } else if r.state != signing_record::PRESENT {
+            UNREADABLE_CODE
+        } else if r.generation == generation && same(&buf, r.len, &h.cur, h.cur_len) {
+            r.generation
+        } else if r.generation == h.prev_gen && same(&buf, r.len, &h.prev, h.prev_len) {
+            r.generation
+        } else {
+            WRONG_CODE
+        };
+        let mut seen = false;
+        let mut k: usize = 0;
+        while k < count
+            decreases count - k
+        {
+            if codes[k] == code {
+                seen = true;
+            }
+            k += 1;
+        }
+        if !seen && count < 8 {
+            codes[count] = code;
+            count += 1;
+        }
+        mask += 1;
+    }
+    print_str("K ");
+    print_uint(step as u64);
+    let mut k: usize = 0;
+    while k < count
+        decreases count - k
+    {
+        print_str(" ");
+        print_uint(codes[k]);
+        k += 1;
+    }
+    println();
+}
+
+/// Run one persist on the model, reporting every crash point. `crash` stops it before the link.
+fn persist_traced(
+    m: &mut Model,
+    st: &mut Store,
+    h: &mut Harness,
+    payload: &[u8],
+    len: usize,
+    crash: bool,
+    buf: &mut [u8],
+) -> bool
+    uses io
+{
+    let mut i: usize = 0;
+    while i < len && i < 16384
+        decreases 16384 - i
+    {
+        h.cur[i] = payload[i];
+        i += 1;
+    }
+    h.cur_len = len;
+    let begun = signing_record::persist_begin(&mut st, &payload, len);
+    if !begun {
+        print_str("F begin");
+        println();
+        return false;
+    }
+    let generation = signing_record::newest(&st) + 1;
+    print_str("P ");
+    print_uint(generation);
+    println();
+    let last = if crash { 5 } else { signing_record::PLAN_STEPS };
+    let mut status = signing_record::RUNNING;
+    let mut reported = false;
+    let mut step: usize = 0;
+    while step < last && status != signing_record::FAILED
+        decreases signing_record::PLAN_STEPS - step
+    {
+        let ok = signing_record::model_step(&mut m, &mut st, step);
+        status = signing_record::advance(status, step, ok);
+        if status == signing_record::DURABLE && !reported {
+            print_str("D");
+            println();
+            reported = true;
+        }
+        report(&m, &h, step, generation, &mut buf);
+        step += 1;
+    }
+    if crash {
+        print_str("X");
+        println();
+        return false;
+    }
+    let durable = signing_record::persist_end(&mut st, status);
+    if !durable {
+        print_str("F plan");
+        println();
+        return false;
+    }
+    i = 0;
+    while i < len && i < 16384
+        decreases 16384 - i
+    {
+        h.prev[i] = h.cur[i];
+        i += 1;
+    }
+    h.prev_len = len;
+    h.prev_gen = generation;
+    true
+}
+
+/// Perform a step's actions in order: a `Persist` goes through the store, and nothing is
+/// performed after one that did not report durable.
+fn perform(o: &reducer::Out, m: &mut Model, st: &mut Store, h: &mut Harness, buf: &mut [u8])
+    uses io
+{
+    let len = reducer::out_len(&o);
+    let mut payload = [0u8; 16384];
+    let mut i: usize = 0;
+    let mut index: u64 = 0;
+    let mut performed: u64 = 0;
+    while i < len
+        decreases len - i
+    {
+        let count = reducer::out_word(&o, i) as usize;
+        let code = if i + 1 < len { reducer::out_word(&o, i + 1) } else { 0 };
+        if !h.down {
+            if code == 0 {
+                let n = signing_record::record_payload(&o, i, &mut payload);
+                if n == 0 {
+                    print_str("F payload");
+                    println();
+                    h.down = true;
+                } else {
+                    print_str("A ");
+                    print_uint(index);
+                    println();
+                    let crash = h.done >= h.budget;
+                    let ok = persist_traced(&mut m, &mut st, &mut h, &payload, n, crash, &mut buf);
+                    if ok {
+                        h.done += 1;
+                        performed += 1;
+                    } else {
+                        h.down = true;
+                    }
+                }
+            } else {
+                performed += 1;
+            }
+        }
+        let advance = count + 1;
+        if advance > len - i {
+            i = len;
+        } else {
+            i += advance;
+        }
+        index += 1;
+    }
+    print_str("N ");
+    print_uint(performed);
+    println();
+}
+
+fn words_to_bytes(w: &[u64], from: usize, to: usize, out: &mut [u8]) -> usize {
+    let mut n: usize = 0;
+    let mut k = from;
+    while k < to && n + 8 <= out.len()
+        decreases to - k
+    {
+        let v = w[k];
+        let mut b: u32 = 0;
+        while b < 8
+            decreases 8 - b
+        {
+            out[n] = ((v >> (8 * b)) & 255) as u8;
+            n += 1;
+            b += 1;
+        }
+        k += 1;
+    }
+    n
+}
+
+fn trace() -> u8
+    uses io
+{
+    let mut s = reducer::new_core();
+    let mut o = reducer::new_out();
+    let mut m = signing_record::new_model();
+    let mut st = signing_record::new_store();
+    let mut h = new_harness();
+    let mut buf = [0u8; 16384];
+    let mut bytes = [0u8; 16384];
+    let mut ev = [0u64; 16384];
+    let mut sw = [0u64; 16384];
+    let mut records: u64 = 0;
+    while records < u64::MAX
+        decreases u64::MAX - records
+    {
+        let first = read_word();
+        let kind = match first {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let second = read_word();
+        let len = match second {
+            Some(v) => v,
+            None => {
+                return 2;
+            }
+        };
+        if len > 16384 {
+            return 3;
+        }
+        let n = len as usize;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let word = read_word();
+            match word {
+                Some(v) => {
+                    ev[i] = v;
+                }
+                None => {
+                    return 2;
+                }
+            }
+            i += 1;
+        }
+        if kind == 2 {
+            let stepped = reducer::step(&mut s, &mut o, &ev, n);
+            if !stepped {
+                print_str("F scope");
+                println();
+            }
+            perform(&o, &mut m, &mut st, &mut h, &mut buf);
+        } else if kind == 1 || kind == 3 {
+            let head: usize = if kind == 1 { 2 } else { 3 };
+            if n < head + 1 {
+                return 4;
+            }
+            let directive = if kind == 3 { ev[0] } else { 0 };
+            let budget = ev[head - 2];
+            let off = ev[head - 1] as usize;
+            let slen = n - head;
+            i = 0;
+            while i < slen
+                decreases slen - i
+            {
+                sw[i] = ev[head + i];
+                i += 1;
+            }
+            if off >= slen {
+                return 4;
+            }
+            let state = sw[off];
+            let recorded = words_to_bytes(&sw, off + 1, slen, &mut bytes);
+            h.budget = budget;
+            h.done = 0;
+            h.down = false;
+            if kind == 1 {
+                m = signing_record::new_model();
+                st = signing_record::new_store();
+                h.prev_gen = 0;
+                h.prev_len = 0;
+                let fresh = signing_record::model_restore(&m, &mut st, &mut buf);
+                if fresh.state != signing_record::ABSENT {
+                    print_str("F fresh");
+                    println();
+                }
+                if state == 1 {
+                    print_str("I");
+                    println();
+                    let installed = persist_traced(
+                        &mut m,
+                        &mut st,
+                        &mut h,
+                        &bytes,
+                        recorded,
+                        false,
+                        &mut buf,
+                    );
+                    if !installed {
+                        h.down = true;
+                    }
+                }
+            } else {
+                if directive == 1 {
+                    signing_record::model_damage(&mut m, 40);
+                } else if directive == 2 {
+                    signing_record::model_delete(&mut m);
+                }
+                signing_record::model_crash(&mut m, 0xffff);
+                st = signing_record::new_store();
+                let r = signing_record::model_restore(&m, &mut st, &mut buf);
+                let matches = if state == 1 {
+                    r.state == signing_record::PRESENT && same(&buf, r.len, &bytes, recorded)
+                } else if state == 0 {
+                    r.state == signing_record::ABSENT
+                } else {
+                    r.state == signing_record::CORRUPT
+                };
+                if matches {
+                    print_str("R 1 ");
+                } else {
+                    print_str("R 0 ");
+                }
+                print_uint(r.state);
+                print_str(" ");
+                print_uint(r.generation);
+                println();
+                h.prev_gen = if r.state == signing_record::PRESENT { r.generation } else { 0 };
+                h.prev_len = if r.state == signing_record::PRESENT { r.len } else { 0 };
+                i = 0;
+                while i < h.prev_len && i < 16384
+                    decreases 16384 - i
+                {
+                    h.prev[i] = buf[i];
+                    i += 1;
+                }
+            }
+            s = reducer::new_core();
+            let started = reducer::start(&mut s, &mut o, &sw, slen);
+            if !started {
+                print_str("F scope");
+                println();
+            }
+            perform(&o, &mut m, &mut st, &mut h, &mut buf);
+        } else {
+            return 4;
+        }
+        records += 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------------------
+// The file executor in a real directory.
+
+/// `dir/name` for a generation (`kind` 0), the stage (1), or `record-zz` (2).
+fn path_of(dir: &[u8], dlen: usize, kind: u64, generation: u64, out: &mut [u8]) -> usize {
+    let mut name = [0u8; 32];
+    let mut nlen: usize = 0;
+    if kind == 0 {
+        nlen = signing_record::generation_name(generation, &mut name);
+    } else if kind == 1 {
+        let stage = [114u8, 101, 99, 111, 114, 100, 46, 115, 116, 97, 103, 101];
+        let mut k: usize = 0;
+        while k < 12
+            decreases 12 - k
+        {
+            name[k] = stage[k];
+            k += 1;
+        }
+        nlen = 12;
+    } else {
+        let bad = [114u8, 101, 99, 111, 114, 100, 45, 122, 122];
+        let mut k: usize = 0;
+        while k < 9
+            decreases 9 - k
+        {
+            name[k] = bad[k];
+            k += 1;
+        }
+        nlen = 9;
+    }
+    if dlen + 1 + nlen > out.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < dlen
+        decreases dlen - i
+    {
+        out[i] = dir[i];
+        i += 1;
+    }
+    out[dlen] = 47;
+    i = 0;
+    while i < nlen
+        decreases nlen - i
+    {
+        out[dlen + 1 + i] = name[i];
+        i += 1;
+    }
+    dlen + 1 + nlen
+}
+
+fn test_payload(round: u64, out: &mut [u8]) -> usize {
+    let len = (56 * round) as usize;
+    let mut i: usize = 0;
+    while i < len && i < out.len()
+        decreases len - i
+    {
+        out[i] = ((round * 31 + i as u64 * 7) % 251) as u8;
+        i += 1;
+    }
+    len
+}
+
+/// A new store on `dir`, restored; the outcome goes to `r` (state 9 when it did not open).
+fn reopen(dir: &[u8], dlen: usize, buf: &mut [u8], r: &mut [u64; 3]) -> Store
+    uses io
+{
+    let mut fresh = signing_record::new_store();
+    let opened = signing_record::open_store(&mut fresh, &dir, dlen);
+    let restored = signing_record::restore(&mut fresh, &mut buf);
+    r[0] = if opened { restored.state } else { 9 };
+    r[1] = restored.generation;
+    r[2] = restored.len as u64;
+    fresh
+}
+
+/// One result line: a fixed label, `ok` or `bad`, then two numbers.
+fn line(tag: u64, ok: bool, a: u64, b: u64)
+    uses io
+{
+    if tag == 0 {
+        print_str("open");
+    } else if tag == 1 {
+        print_str("second");
+    } else if tag == 2 {
+        print_str("restore");
+    } else if tag == 3 {
+        print_str("round");
+    } else if tag == 4 {
+        print_str("generations");
+    } else if tag == 5 {
+        print_str("stale");
+    } else if tag == 6 {
+        print_str("leftover");
+    } else if tag == 7 {
+        print_str("damaged");
+    } else {
+        print_str("malformed");
+    }
+    if ok {
+        print_str(" ok ");
+    } else {
+        print_str(" bad ");
+    }
+    print_uint(a);
+    print_str(" ");
+    print_uint(b);
+    println();
+}
+
+fn create_junk(path: &[u8], n: usize) -> bool
+    uses io
+{
+    let fd = os_open(&path, n, 1);
+    if fd < 0 {
+        return false;
+    }
+    let junk = [1u8, 2, 3];
+    let wrote = os_write(fd, &junk, 0, 3);
+    let closed = os_close(fd);
+    wrote == 3 && closed == 0
+}
+
+fn count_generations(dir: &[u8], dlen: usize) -> u64
+    uses io
+{
+    let listing = os_open(&dir, dlen, 2);
+    if listing < 0 {
+        return 999;
+    }
+    let mut name = [0u8; 256];
+    let mut count: u64 = 0;
+    let mut more = true;
+    let mut rounds: usize = 0;
+    while more && rounds < 1000
+        decreases 1000 - rounds
+    {
+        let n = os_dir_next(listing, &mut name);
+        if n <= 0 {
+            more = false;
+        } else {
+            let g = signing_record::generation_of(&name, n as usize);
+            if g != 0 {
+                count += 1;
+            }
+        }
+        rounds += 1;
+    }
+    let closed = os_close(listing);
+    if closed != 0 {
+        return 998;
+    }
+    count
+}
+
+fn files(dir: &[u8], dlen: usize) -> u8
+    uses io
+{
+    let mut buf = [0u8; 16384];
+    let mut payload = [0u8; 16384];
+    let mut path = [0u8; 1200];
+    let mut r = [0u64; 3];
+    let mut st = signing_record::new_store();
+    let opened = signing_record::open_store(&mut st, &dir, dlen);
+    line(0, opened, 0, 0);
+    let mut other = signing_record::new_store();
+    let second = signing_record::open_store(&mut other, &dir, dlen);
+    line(1, !second, 0, 0);
+    if second {
+        signing_record::close_store(&mut other);
+    }
+    let first = signing_record::restore(&mut st, &mut buf);
+    line(2, first.state == signing_record::ABSENT, first.state, first.generation);
+    let mut round: u64 = 1;
+    while round <= 5
+        decreases 6 - round
+    {
+        let len = test_payload(round, &mut payload);
+        let ok = signing_record::persist(&mut st, &payload, len);
+        signing_record::close_store(&mut st);
+        st = reopen(&dir, dlen, &mut buf, &mut r);
+        let back = same(&buf, r[2] as usize, &payload, len);
+        line(3, ok && back && r[0] == signing_record::PRESENT && r[1] == round, r[0], r[1]);
+        round += 1;
+    }
+    let generations = count_generations(&dir, dlen);
+    let latest = signing_record::newest(&st);
+    line(4, generations == 1 && latest == 5, generations, latest);
+    // A stale stage left by a crash does not block the next record.
+    let stage_len = path_of(&dir, dlen, 1, 0, &mut path);
+    let staged = create_junk(&path, stage_len);
+    let len = test_payload(6, &mut payload);
+    let stale = signing_record::persist(&mut st, &payload, len);
+    signing_record::close_store(&mut st);
+    st = reopen(&dir, dlen, &mut buf, &mut r);
+    line(5, staged && stale && r[0] == signing_record::PRESENT && r[1] == 6, r[0], r[1]);
+    // A leftover older generation is ignored.
+    let old_len = path_of(&dir, dlen, 0, 1, &mut path);
+    let leftover = create_junk(&path, old_len);
+    signing_record::close_store(&mut st);
+    st = reopen(&dir, dlen, &mut buf, &mut r);
+    line(6, leftover && r[0] == signing_record::PRESENT && r[1] == 6, r[0], r[1]);
+    // Damage one payload byte of the newest generation (rewritten in place by removing and
+    // recreating it): corrupt, never an older generation.
+    let newest_len = path_of(&dir, dlen, 0, 6, &mut path);
+    let fd = os_open(&path, newest_len, 0);
+    let mut file = [0u8; 16440];
+    let mut size: usize = 0;
+    let mut more = fd >= 0;
+    let mut rounds: usize = 0;
+    while more && size < 16440 && rounds < 16441
+        decreases 16441 - rounds
+    {
+        let got = os_read(fd, &mut file, size, 16440 - size);
+        if got <= 0 || got as usize > 16440 - size {
+            more = false;
+        } else {
+            size += got as usize;
+        }
+        rounds += 1;
+    }
+    let closed = if fd >= 0 { os_close(fd) } else { -1 };
+    file[33] = file[33] ^ 1;
+    let unlinked = os_unlink(&path, newest_len);
+    let wfd = os_open(&path, newest_len, 1);
+    let wrote = if wfd >= 0 { os_write(wfd, &file, 0, size) } else { -1 };
+    let wclosed = if wfd >= 0 { os_close(wfd) } else { -1 };
+    let damaged = size > 40 && closed == 0 && unlinked == 0 && wrote == size as i64 && wclosed == 0;
+    signing_record::close_store(&mut st);
+    st = reopen(&dir, dlen, &mut buf, &mut r);
+    let accepted = signing_record::persist(&mut st, &payload, len);
+    let refused = !accepted;
+    line(7, damaged && refused && r[0] == signing_record::CORRUPT && r[1] == 6, r[0], r[1]);
+    // A malformed generation name is corrupt, also with no generation present.
+    let removed_newest = os_unlink(&path, newest_len);
+    let old_again = path_of(&dir, dlen, 0, 1, &mut path);
+    let removed_old = os_unlink(&path, old_again);
+    let bad_len = path_of(&dir, dlen, 2, 0, &mut path);
+    let named = create_junk(&path, bad_len);
+    signing_record::close_store(&mut st);
+    st = reopen(&dir, dlen, &mut buf, &mut r);
+    line(
+        8,
+        removed_newest == 0 && removed_old == 0 && named && r[0] == signing_record::CORRUPT,
+        r[0],
+        r[1],
+    );
+    signing_record::close_store(&mut st);
+    0
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut arg = [0u8; 1024];
+    let n = os_arg(1, &mut arg);
+    if n == 5 && arg[0] == 116 {
+        let code = trace();
+        return code;
+    }
+    if n == 5 && arg[0] == 102 {
+        let mut dir = [0u8; 1024];
+        let d = os_arg(2, &mut dir);
+        if d <= 0 || d > 1000 {
+            return 2;
+        }
+        let code = files(&dir, d as usize);
+        return code;
+    }
+    2
+}

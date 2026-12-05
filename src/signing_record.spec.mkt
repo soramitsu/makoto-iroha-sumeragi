@@ -1,0 +1,212 @@
+use reducer::Out;
+
+/// Record states at startup (§7.4 `RecordState`, plus a local read failure).
+pub const ABSENT: u64 = 0;
+pub const PRESENT: u64 = 1;
+pub const CORRUPT: u64 = 2;
+pub const UNREADABLE: u64 = 3;
+
+/// Largest record payload, and the envelope around it: magic (8), generation (8), payload
+/// length (8), payload, SHA-512/256 of everything before the checksum (32).
+pub const MAX_PAYLOAD: usize = 16384;
+pub const OVERHEAD: usize = 56;
+pub const MAX_ENVELOPE: usize = 16440;
+
+/// The persist plan: one file operation per step. Step 7, the directory sync after the new
+/// generation is linked, is the durability point.
+pub const PLAN_STEPS: usize = 10;
+pub const DURABLE_STEP: usize = 7;
+pub const OP_UNLINK_STAGE: u64 = 0;
+pub const OP_CREATE_STAGE: u64 = 1;
+pub const OP_WRITE_STAGE: u64 = 2;
+pub const OP_SYNC_STAGE: u64 = 3;
+pub const OP_CLOSE_STAGE: u64 = 4;
+pub const OP_LINK: u64 = 5;
+pub const OP_UNLINK_PREVIOUS: u64 = 6;
+pub const OP_SYNC_DIR: u64 = 7;
+
+/// Persist status.
+pub const RUNNING: u64 = 0;
+pub const DURABLE: u64 = 1;
+pub const FAILED: u64 = 2;
+
+/// Generation file names: `record-` and sixteen lowercase hexadecimal digits.
+pub const NAME_LEN: usize = 23;
+/// `generation_of` for a name with the `record-` prefix that is not a generation name.
+pub const MALFORMED: u64 = 0xffff_ffff_ffff_ffff;
+
+/// Crash model capacity (tests and conformance only).
+pub const MODEL_ENTRIES: usize = 8;
+pub const MODEL_FILES: usize = 3;
+pub const MODEL_PENDING: usize = 8;
+
+/// A validated envelope: the payload is `len` bytes at offset 24.
+#[derive(Copy)]
+pub struct Opened {
+    pub ok: bool,
+    pub len: usize,
+}
+
+/// What a restore found: the state, the payload length written to the caller's buffer, and the
+/// generation it came from (0 for none).
+#[derive(Copy)]
+pub struct Restored {
+    pub state: u64,
+    pub len: usize,
+    pub generation: u64,
+}
+
+/// One record store: a directory holding generation files, a staging file and a lock file. The
+/// store writes generation `g + 1` after the newest durable generation `g` and reports it
+/// durable only after the directory sync that follows the link.
+pub struct Store {
+    dir: [u8; 1024],
+    dir_len: usize,
+    dir_fd: i64,
+    lock_fd: i64,
+    stage_fd: i64,
+    restored: bool,
+    state: u64,
+    failed: bool,
+    generation: u64,
+    pending: u64,
+    envelope: [u8; 16440],
+    envelope_len: usize,
+    path: [u8; 1100],
+    other: [u8; 1100],
+}
+
+/// A filesystem crash model: named directory entries pointing at files, a file's synced and
+/// unsynced contents, and the directory operations since the last directory sync. A crash keeps
+/// the synced directory, applies any subset of the pending operations and reverts every file to
+/// its synced contents. Names are codes: 1 the staging file, `g + 1` generation `g`.
+pub struct Model {
+    names: [u64; 8],
+    files: [usize; 8],
+    durable_names: [u64; 8],
+    durable_files: [usize; 8],
+    op_add: [bool; 8],
+    op_name: [u64; 8],
+    op_file: [usize; 8],
+    pending: usize,
+    data: [u8; 49320],
+    data_len: [usize; 3],
+    synced: [u8; 49320],
+    synced_len: [usize; 3],
+}
+
+/// The operation of each persist step.
+pub fn plan_op(step: usize) -> u64
+    ensures result
+        == (if step == 0 || step == 6 {
+            OP_UNLINK_STAGE
+        } else if step == 1 {
+            OP_CREATE_STAGE
+        } else if step == 2 {
+            OP_WRITE_STAGE
+        } else if step == 3 {
+            OP_SYNC_STAGE
+        } else if step == 4 {
+            OP_CLOSE_STAGE
+        } else if step == 5 {
+            OP_LINK
+        } else if step == 8 {
+            OP_UNLINK_PREVIOUS
+        } else {
+            OP_SYNC_DIR
+        });
+
+/// A failed step fails the persist when it is needed for durability: creating, writing, syncing
+/// and closing the stage, the link and the directory sync. Removing a stale stage or an older
+/// generation and the final directory sync only tidy up.
+pub fn plan_required(step: usize) -> bool
+    ensures result == (step >= 1 && step <= 5 || step == 7);
+
+/// Persist status after `step` returned `ok`: a needed step that fails before durability fails
+/// the persist; the durability point reports durable; nothing after it can undo that.
+pub fn advance(status: u64, step: usize, ok: bool) -> u64
+    ensures result
+        == (if status != RUNNING {
+            status
+        } else if !ok && (step >= 1 && step <= 5 || step == 7) {
+            FAILED
+        } else if step == DURABLE_STEP {
+            DURABLE
+        } else {
+            RUNNING
+        });
+
+/// Seal `payload[..len]` as generation `generation` into `out`; the envelope length, or 0 when the
+/// payload is too long or `out` too short.
+pub fn seal(generation: u64, payload: &[u8], len: usize, out: &mut [u8]) -> usize
+    ensures result == 0 || result == len + OVERHEAD;
+
+/// Validate the `n`-byte envelope read from generation file `generation`: magic, the same
+/// generation, a length that accounts for every byte, and the checksum.
+pub fn open_envelope(bytes: &[u8], n: usize, generation: u64) -> Opened
+    ensures result.ok ==> result.len + OVERHEAD == n && result.len <= MAX_PAYLOAD;
+
+/// The file name of generation `generation` (at least 1) in `out`; its length.
+pub fn generation_name(generation: u64, out: &mut [u8]) -> usize
+    ensures result == 0 || result == NAME_LEN;
+
+/// The generation a directory entry names: 0 for a name without the `record-` prefix (the stage,
+/// the lock, anything else), `MALFORMED` for a prefixed name that is not a generation name.
+pub fn generation_of(name: &[u8], n: usize) -> u64;
+
+pub fn new_store() -> Store;
+
+/// Open the store in directory `dir[..dir_len]` and take its exclusive writer lock. False when the
+/// directory cannot be opened or another process holds the lock.
+pub fn open_store(st: &mut Store, dir: &[u8], dir_len: usize) -> bool
+    uses io;
+
+/// Read the newest generation once, before the first persist. A corrupt or malformed newest
+/// generation is `CORRUPT`; an older generation is never used instead. The payload goes to `out`.
+pub fn restore(st: &mut Store, out: &mut [u8]) -> Restored
+    uses io;
+
+/// Persist `payload[..len]` as the next generation. True only after the directory sync that
+/// makes it durable. The driver performs the actions of one core step in order and performs
+/// nothing after a `Persist` for which this returned false; a false result is sticky.
+pub fn persist(st: &mut Store, payload: &[u8], len: usize) -> bool
+    uses io;
+
+/// Release the lock and the directory handle.
+pub fn close_store(st: &mut Store)
+    uses io;
+
+/// Seal the payload as the next generation and reset the plan (any executor). False when the
+/// store was not restored, is corrupt or failed, or the payload is too long.
+pub fn persist_begin(st: &mut Store, payload: &[u8], len: usize) -> bool;
+
+/// Record the plan's end: the new generation becomes the newest durable one, or the store fails.
+pub fn persist_end(st: &mut Store, status: u64) -> bool;
+
+/// The generation the store regards as newest and durable.
+pub fn newest(st: &Store) -> u64;
+
+/// The persist payload of action `at` in a core step's output: the record words, little-endian.
+pub fn record_payload(o: &Out, at: usize, out: &mut [u8]) -> usize;
+
+pub fn new_model() -> Model;
+
+/// Execute persist step `step` for `st` on the model.
+pub fn model_step(m: &mut Model, st: &mut Store, step: usize) -> bool;
+
+/// Directory operations not yet covered by a directory sync.
+pub fn model_pending(m: &Model) -> usize;
+
+/// What a restart would restore after a crash now that keeps the pending operations selected by
+/// `mask` (bit i for operation i), without changing the model.
+pub fn model_outcome(m: &Model, mask: u64, out: &mut [u8]) -> Restored;
+
+/// Crash now, keeping the pending operations selected by `mask`.
+pub fn model_crash(m: &mut Model, mask: u64);
+
+/// Restore `st` from the model, as `restore` does from a directory.
+pub fn model_restore(m: &Model, st: &mut Store, out: &mut [u8]) -> Restored;
+
+/// Damage the newest generation's synced contents (flip byte `at`), or remove every generation.
+pub fn model_damage(m: &mut Model, at: usize);
+pub fn model_delete(m: &mut Model);

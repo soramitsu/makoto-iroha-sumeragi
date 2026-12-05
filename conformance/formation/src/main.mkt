@@ -1,0 +1,141 @@
+// Forms certificates from recorded real-BLS votes. Input on stdin: little-endian u64 records
+// `[kind, len, word * len]`; kind 3 is one formation case (README.md), kind 9 with one word
+// repeats every following case that many times (timing; only the first pass prints). Output per
+// case: `QC` or `TC` and the frame's bytes, then `| valid verified`; `-` when none formed.
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value: u64 = 0;
+    let mut k: u32 = 0;
+    while k < 8
+        decreases 8 - k
+    {
+        let byte = read_byte();
+        match byte {
+            Some(v) => {
+                value = value | ((v as u64) << (8 * k));
+            }
+            None => {
+                return None;
+            }
+        }
+        k += 1;
+    }
+    Some(value)
+}
+
+fn emit(f: &certificate::Frame, r: certificate::Formed)
+    uses io
+{
+    if r.kind == 1 {
+        print_str("QC");
+    } else if r.kind == 2 {
+        print_str("TC");
+    } else {
+        print_str("-");
+    }
+    if r.kind != 0 {
+        let mut i: usize = 0;
+        while i < f.len
+            decreases f.len - i
+        {
+            print_str(" ");
+            print_uint(f.bytes[i] as u64);
+            i += 1;
+        }
+    }
+    print_str(" | ");
+    print_uint(r.valid as u64);
+    print_str(" ");
+    print_uint(if r.verified { 1 } else { 0 });
+    println();
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut words = [0u64; 8192];
+    let mut frame = certificate::empty_frame();
+    let mut cases = [0u64; 65535];
+    let mut offsets = [0usize; 256];
+    let mut lens = [0usize; 256];
+    let mut ncases: usize = 0;
+    let mut used: usize = 0;
+    let mut rounds: u64 = 1;
+    let mut reading = true;
+    while reading && ncases < 256
+        decreases 256 - ncases
+    {
+        let first = read_word();
+        match first {
+            Some(kind) => {
+                let second = read_word();
+                let len = match second {
+                    Some(v) => v as usize,
+                    None => {
+                        return 2;
+                    }
+                };
+                if len > 8192 || used + len > 65535 {
+                    return 3;
+                }
+                let mut i: usize = 0;
+                while i < len
+                    decreases len - i
+                {
+                    let word = read_word();
+                    match word {
+                        Some(v) => {
+                            cases[used + i] = v;
+                        }
+                        None => {
+                            return 2;
+                        }
+                    }
+                    i += 1;
+                }
+                if kind == 9 && len == 1 {
+                    rounds = cases[used];
+                } else if kind == 3 {
+                    offsets[ncases] = used;
+                    lens[ncases] = len;
+                    used += len;
+                    ncases += 1;
+                } else {
+                    return 4;
+                }
+            }
+            None => {
+                reading = false;
+            }
+        }
+    }
+    let mut round: u64 = 0;
+    while round < rounds
+        decreases rounds - round
+    {
+        let mut c: usize = 0;
+        while c < ncases
+            decreases ncases - c
+        {
+            let len = lens[c];
+            let mut i: usize = 0;
+            while i < len
+                decreases len - i
+            {
+                words[i] = cases[offsets[c] + i];
+                i += 1;
+            }
+            let r = certificate::form_case(&words, len, &mut frame);
+            if round == 0 {
+                emit(&frame, r);
+            } else if r.kind == 0 || !r.verified {
+                return 5;
+            }
+            c += 1;
+        }
+        round += 1;
+    }
+    0
+}

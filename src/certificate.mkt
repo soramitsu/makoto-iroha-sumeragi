@@ -1,0 +1,1641 @@
+// Certificate formation and verification over real BLS12-381 (specs/sumeragi.md §3.4).
+//
+// Formation sums the q vote or timeout signatures of a certificate in G2 and compresses the sum,
+// as Rust's `form_qc`/`form_tc` do through `iroha_crypto::bls::consensus::aggregate`. The
+// `blst` library verifies but exports no G2 addition or compression and must not change, so the
+// field and G2 arithmetic below is copied unchanged from `libraries/blst/src/bls_min_pk.mkt`
+// (private there; Apache-2.0, see that library's UPSTREAM-COPYRIGHT), with compression added.
+// Votes, formed QCs and formed TCs are verified only through the existing entry points:
+// `qc_wire::vote_digest`, `qc_wire::decode_frame`, `qc_wire::verify_prepare`,
+// `qc_wire::verify_commit`, `qc_wire::verify_timeout_frame` and `bls_min_pk::verify_aggregate`.
+use payload::Layout;
+use qc_wire::Certificate;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+
+type Fp = [u64; 6];
+
+#[derive(Copy)]
+struct Fp2 {
+    a: Fp,
+    b: Fp,
+}
+
+#[derive(Copy)]
+struct G2 {
+    x: Fp2,
+    y: Fp2,
+    z: Fp2,
+}
+
+#[derive(Copy)]
+struct DoubleWord {
+    low: u64,
+    high: u64,
+}
+
+const ZERO: Fp = [0u64; 6];
+
+const MODULUS: Fp = [
+    0xb9feffffffffaaab,
+    0x1eabfffeb153ffff,
+    0x6730d2a0f6b0f624,
+    0x64774b84f38512bf,
+    0x4b1ba7b6434bacd7,
+    0x1a0111ea397fe69a,
+];
+
+const ONE: Fp = [
+    0x760900000002fffd,
+    0xebf4000bc40c0002,
+    0x5f48985753c758ba,
+    0x77ce585370525745,
+    0x5c071a97a256ec6d,
+    0x15f65ec3fa80e493,
+];
+
+const R2: Fp = [
+    0xf4df1f341c341746,
+    0x0a76e6a609d104f1,
+    0x8de5476c4c95b6d5,
+    0x67eb88a9939d83c0,
+    0x9a793e85b519952d,
+    0x11988fe592cae3aa,
+];
+
+const TWICE_MODULUS: Fp = [
+    0x73fdffffffff5556,
+    0x3d57fffd62a7ffff,
+    0xce61a541ed61ec48,
+    0xc8ee9709e70a257e,
+    0x96374f6c869759ae,
+    0x340223d472ffcd34,
+];
+
+const HALF: Fp = [
+    0x1804000000015554,
+    0x855000053ab00001,
+    0x633cb57c253c276f,
+    0x6e22d1ec31ebb502,
+    0xd3916126f2d14ca2,
+    0x17fbb8571a006596,
+];
+
+const FOUR: Fp = [
+    0xaa270000000cfff3,
+    0x53cc0032fc34000a,
+    0x478fe97a6b0a807f,
+    0xb1d37ebee6ba24d7,
+    0x8ec9733bbf78ab2f,
+    0x09d645513d83de7e,
+];
+
+const MONT_INV: u64 = 0x89f3fffcfffcfffd;
+
+const PSI_X_IM: Fp = [
+    0x890dc9e4867545c3,
+    0x2af322533285a5d5,
+    0x50880866309b7e2c,
+    0xa20d1b8c7e881024,
+    0x14e4f04fe2db9068,
+    0x14e56d3f1564853a,
+];
+
+const PSI_Y_RE: Fp = [
+    0x3e2f585da55c9ad1,
+    0x4294213d86c18183,
+    0x382844c88b623732,
+    0x92ad2afd19103e18,
+    0x1d794e4fac7cf0b9,
+    0x0bd592fc7d825ec8,
+];
+
+const PSI_Y_IM: Fp = [
+    0x7bcfa7a25aa30fda,
+    0xdc17dec12a927e7c,
+    0x2f088dd86b4ebef1,
+    0xd1ca2087da74d4a7,
+    0x2da2596696cebc1d,
+    0x0e2b7eedbbfd87d2,
+];
+
+const ROOT_WINDOWS: [u8; 78] = [
+    0x48,
+    0x20,
+    0x3f,
+    0x22,
+    0x33,
+    0x35,
+    0x27,
+    0x27,
+    0x36,
+    0x36,
+    0x34,
+    0x19,
+    0x3e,
+    0x26,
+    0x37,
+    0x2e,
+    0x24,
+    0x46,
+    0x35,
+    0x1a,
+    0x19,
+    0x36,
+    0x23,
+    0x19,
+    0x18,
+    0x33,
+    0x23,
+    0x2c,
+    0x23,
+    0x44,
+    0x1b,
+    0x2b,
+    0x3a,
+    0x3c,
+    0x2d,
+    0x27,
+    0x19,
+    0x2b,
+    0x21,
+    0x46,
+    0x2a,
+    0x10,
+    0x4f,
+    0x2e,
+    0x19,
+    0x47,
+    0x19,
+    0x3c,
+    0x4f,
+    0x22,
+    0x2d,
+    0x27,
+    0x27,
+    0x27,
+    0x1b,
+    0x2d,
+    0x32,
+    0x2c,
+    0x27,
+    0x27,
+    0x27,
+    0x27,
+    0x26,
+    0x11,
+    0x37,
+    0x27,
+    0x2f,
+    0x27,
+    0x27,
+    0x27,
+    0x27,
+    0x27,
+    0x27,
+    0x27,
+    0x1a,
+    0x22,
+    0x22,
+    0x10,
+];
+
+fn ge(a: Fp, b: Fp) -> bool {
+    let mut i: usize = 6;
+    while i > 0
+        decreases i
+    {
+        i -= 1;
+        if a[i] != b[i] {
+            return a[i] > b[i];
+        }
+    }
+    true
+}
+
+// Subtract modulo the 384-bit limb radix.
+fn diff(a: Fp, b: Fp) -> Fp {
+    let mut out = ZERO;
+    let mut borrow = 0u64;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let d = a[i] -% b[i];
+        out[i] = d -% borrow;
+        borrow = (if a[i] < b[i] { 1u64 } else { 0u64 }) | (if d < borrow { 1u64 } else { 0u64 });
+        i += 1;
+    }
+    out
+}
+
+// Add modulo 2^384. Two canonical field elements sum to less than 2p.
+fn add_words(a: Fp, b: Fp) -> Fp {
+    let mut out = ZERO;
+    let mut carry = 0u64;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let sum = a[i] +% b[i];
+        out[i] = sum +% carry;
+        carry = (if sum < a[i] { 1u64 } else { 0u64 }) | (if out[i] < sum { 1u64 } else { 0u64 });
+        i += 1;
+    }
+    out
+}
+
+fn reduce_once(a: Fp) -> Fp {
+    let reduced = diff(a, MODULUS);
+    // For 0 <= a < 2p the high bit of a-p is precisely its borrow.
+    if reduced[5] >> 63 != 0 { a } else { reduced }
+}
+
+fn plus(a: Fp, b: Fp) -> Fp {
+    reduce_once(add_words(a, b))
+}
+
+fn neg(a: Fp) -> Fp {
+    if a == ZERO { ZERO } else { diff(MODULUS, a) }
+}
+
+fn sub(a: Fp, b: Fp) -> Fp {
+    let d = diff(a, b);
+    if d[5] >> 63 != 0 { add_words(d, MODULUS) } else { d }
+}
+
+// Upper word of the exact unsigned product, using half-word products.
+fn mul_high(a: u64, b: u64) -> u64 {
+    let a0 = a & 0xffffffffu64;
+    let a1 = a >> 32;
+    let b0 = b & 0xffffffffu64;
+    let b1 = b >> 32;
+    let lo = a0 *% b0;
+    let t = a1 *% b0 +% (lo >> 32);
+    let u = a0 *% b1 +% (t & 0xffffffffu64);
+    a1 *% b1 +% (t >> 32) +% (u >> 32)
+}
+
+// a*b + addend + carry <= (B-1)^2 + 2(B-1) = B^2-1, B = 2^64.
+fn multiply_add(a: u64, b: u64, addend: u64, carry: u64) -> DoubleWord {
+    let product = a *% b;
+    let sum = product +% addend;
+    let low = sum +% carry;
+    let first = if sum < product { 1u64 } else { 0u64 };
+    let second = if low < sum { 1u64 } else { 0u64 };
+    DoubleWord { low: low, high: mul_high(a, b) +% first +% second }
+}
+
+// Montgomery multiplication of operands with a < 4p, b < 2p.
+// Each step preserves t < 5p < R. Since a*b < 8p² < Rp, the result
+// before the final subtraction is (a*b + m*p)/R < 2p for m < R.
+fn mul(a: Fp, b: Fp) -> Fp {
+    let modulus = MODULUS;
+    let mut t = ZERO;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let first = multiply_add(a[0], b[i], t[0], 0);
+        let q = first.low *% MONT_INV;
+        let bottom = multiply_add(q, modulus[0], first.low, 0);
+        let mut product_carry = first.high;
+        let mut reduce_carry = bottom.high;
+        let mut j: usize = 1;
+        while j < 6
+            decreases 6 - j
+        {
+            let product = multiply_add(a[j], b[i], t[j], product_carry);
+            let reduced = multiply_add(q, modulus[j], product.low, reduce_carry);
+            t[j - 1] = reduced.low;
+            product_carry = product.high;
+            reduce_carry = reduced.high;
+            j += 1;
+        }
+        t[5] = product_carry +% reduce_carry;
+        i += 1;
+    }
+    reduce_once(t)
+}
+
+fn exp_bit(exponent: &[u8], i: usize) -> bool {
+    (exponent[i / 8] & (128u8 >> ((i % 8) as u32))) != 0
+}
+
+// Public four-bit windows for (p-3)/8, with a final square for (p-3)/4.
+// The top bits of each byte count squares and the low three select an odd power.
+fn inverse_sqrt_power(x: Fp) -> Fp {
+    let x2 = fp_sq(x);
+    let x3 = mul(x, x2);
+    let x5 = mul(x3, x2);
+    let x7 = mul(x5, x2);
+    let x9 = mul(x7, x2);
+    let x11 = mul(x9, x2);
+    let x13 = mul(x11, x2);
+    let x15 = mul(x13, x2);
+    let mut power = x13;
+    let windows = ROOT_WINDOWS;
+    let mut i: usize = 0;
+    while i < windows.len()
+        decreases windows.len() - i
+    {
+        let window = windows[i];
+        let mut count = window >> 3;
+        while count > 0
+            decreases count
+        {
+            power = fp_sq(power);
+            count -= 1;
+        }
+        let digit = window & 7;
+        let factor = if digit == 0 {
+            x
+        } else if digit == 1 {
+            x3
+        } else if digit == 2 {
+            x5
+        } else if digit == 3 {
+            x7
+        } else if digit == 4 {
+            x9
+        } else if digit == 5 {
+            x11
+        } else if digit == 6 {
+            x13
+        } else {
+            x15
+        };
+        power = mul(power, factor);
+        i += 1;
+    }
+    fp_sq(power)
+}
+
+fn inv(x: Fp) -> Fp {
+    let t = inverse_sqrt_power(x);
+    let u = fp_sq(t);
+    mul(fp_sq(u), x)
+}
+
+fn sqrt(x: Fp) -> Option<Fp> {
+    let y = mul(x, inverse_sqrt_power(x));
+    if fp_sq(y) == x { Some(y) } else { None }
+}
+
+fn raw(x: Fp) -> Fp {
+    let mut r = ZERO;
+    r[0] = 1;
+    mul(x, r)
+}
+
+fn big(x: Fp) -> bool {
+    let a = raw(x);
+    a != ZERO && ge(a, diff(MODULUS, a))
+}
+
+fn f2_zero() -> Fp2 {
+    Fp2 { a: ZERO, b: ZERO }
+}
+
+fn f2_one() -> Fp2 {
+    Fp2 { a: ONE, b: ZERO }
+}
+
+fn f2_add(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 { a: plus(a.a, b.a), b: plus(a.b, b.b) }
+}
+
+// Sum two canonical coefficients for immediate input to f2_mul.
+fn f2_sum_unreduced(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 { a: add_words(a.a, b.a), b: add_words(a.b, b.b) }
+}
+
+fn f2_neg(a: Fp2) -> Fp2 {
+    Fp2 { a: neg(a.a), b: neg(a.b) }
+}
+
+fn f2_sub(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 { a: sub(a.a, b.a), b: sub(a.b, b.b) }
+}
+
+// Compute a*b + c*d with one Montgomery reduction. All four operands
+// are at most 2p. At each step, (t + a*bi + c*di + q*p)/B remains
+// below 5p < R. The final bound is p + 8*p^2/R < 2p (8p < R).
+fn product_sum(a: Fp, b: Fp, c: Fp, d: Fp) -> Fp {
+    let modulus = MODULUS;
+    let mut t = ZERO;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let ab0 = multiply_add(a[0], b[i], t[0], 0);
+        let cd0 = multiply_add(c[0], d[i], ab0.low, 0);
+        let q = cd0.low *% MONT_INV;
+        let bottom = multiply_add(q, modulus[0], cd0.low, 0);
+        let mut first = ab0.high;
+        let mut second = cd0.high;
+        let mut carry = bottom.high;
+        let mut j: usize = 1;
+        while j < 6
+            decreases 6 - j
+        {
+            let ab = multiply_add(a[j], b[i], t[j], first);
+            let cd = multiply_add(c[j], d[i], ab.low, second);
+            let reduced = multiply_add(q, modulus[j], cd.low, carry);
+            t[j - 1] = reduced.low;
+            first = ab.high;
+            second = cd.high;
+            carry = reduced.high;
+            j += 1;
+        }
+        t[5] = first +% second +% carry;
+        i += 1;
+    }
+    reduce_once(t)
+}
+
+fn f2_mul(a: Fp2, b: Fp2) -> Fp2 {
+    Fp2 {
+        a: product_sum(a.a, b.a, diff(TWICE_MODULUS, a.b), b.b),
+        b: product_sum(a.a, b.b, a.b, b.a),
+    }
+}
+
+fn f2_sq(a: Fp2) -> Fp2 {
+    // A component may be a sum below 2p. Choose the difference in
+    // [0,2p), so each product is below 8p² < pR even when its first
+    // operand is almost 4p. Montgomery reduction still needs one subtraction.
+    let diff_words = diff(a.a, a.b);
+    let delta = if diff_words[5] >> 63 != 0 {
+        add_words(diff_words, TWICE_MODULUS)
+    } else {
+        diff_words
+    };
+    Fp2 { a: mul(add_words(a.a, a.b), delta), b: mul(add_words(a.a, a.a), a.b) }
+}
+
+fn scale(a: Fp2, b: Fp) -> Fp2 {
+    Fp2 { a: mul(a.a, b), b: mul(a.b, b) }
+}
+
+fn f2_inv(a: Fp2) -> Fp2 {
+    let d = inv(plus(fp_sq(a.a), fp_sq(a.b)));
+    Fp2 { a: mul(a.a, d), b: mul(neg(a.b), d) }
+}
+
+// (x+iy)^2 = a+ib. Solve x^2 = (a +/- sqrt(a^2+b^2))/2,
+// then y = b/(2x). A purely real input also has purely imaginary roots.
+fn f2_sqrt(a: Fp2) -> Option<Fp2> {
+    if a.b == ZERO {
+        match sqrt(a.a) {
+            Some(x) => {
+                return Some(Fp2 { a: x, b: ZERO });
+            }
+            None => {}
+        }
+        return match sqrt(neg(a.a)) {
+            Some(y) => Some(Fp2 { a: ZERO, b: y }),
+            None => None,
+        };
+    }
+    let norm = match sqrt(plus(fp_sq(a.a), fp_sq(a.b))) {
+        Some(x) => x,
+        None => {
+            return None;
+        }
+    };
+    // t is nonzero since b is nonzero. Euler's criterion gives
+    // t*u² = +1 or -1. The second case gives the imaginary coordinate
+    // first. The sign on the other coordinate ensures 2*x*y = b.
+    let t = mul(plus(a.a, norm), HALF);
+    let u = inverse_sqrt_power(t);
+    let r = mul(t, u);
+    let other = mul(mul(a.b, HALF), u);
+    let root = if fp_sq(r) == t { Fp2 { a: r, b: other } } else { Fp2 { a: neg(other), b: r } };
+    if f2_sq(root) == a { Some(root) } else { None }
+}
+
+fn read_fp(bytes: &[u8], at: usize, flags: bool) -> Option<Fp> {
+    if at > bytes.len() || bytes.len() - at < 48 {
+        return None;
+    }
+    let mut v = ZERO;
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        let byte = if i == 0 && flags { bytes[at + i] & 31 } else { bytes[at + i] };
+        let k = 47 - i;
+        v[k / 8] |= (byte as u64) <<% ((8 * (k % 8)) as u32);
+        i += 1;
+    }
+    if ge(v, MODULUS) { None } else { Some(mul(v, R2)) }
+}
+
+// In a square the 15 off-diagonal products occur twice. Accumulate one
+// triangle, double it, add the six diagonal squares, then reduce once.
+fn fp_sq(a: Fp) -> Fp {
+    let mut t = [0u64; 12];
+    let mut i: usize = 0;
+    while i < 5
+        decreases 5 - i
+    {
+        let mut carry = 0u64;
+        let mut j = i + 1;
+        while j < 6
+            decreases 6 - j
+        {
+            let v = multiply_add(a[i], a[j], t[i + j], carry);
+            t[i + j] = v.low;
+            carry = v.high;
+            j += 1;
+        }
+        t[i + 6] = carry;
+        i += 1;
+    }
+    let mut top = 0u64;
+    i = 0;
+    while i < 12
+        decreases 12 - i
+    {
+        let w = t[i];
+        t[i] = (w <<% 1) | top;
+        top = w >> 63;
+        i += 1;
+    }
+    let mut carry = 0u64;
+    i = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let low = multiply_add(a[i], a[i], t[2 * i], carry);
+        t[2 * i] = low.low;
+        let high = t[2 * i + 1] +% low.high;
+        carry = if high < low.high { 1 } else { 0 };
+        t[2 * i + 1] = high;
+        i += 1;
+    }
+    let modulus = MODULUS;
+    let mut extra = 0u64;
+    i = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        let q = t[i] *% MONT_INV;
+        let mut c = 0u64;
+        let mut j: usize = 0;
+        while j < 6
+            decreases 6 - j
+        {
+            let v = multiply_add(q, modulus[j], t[i + j], c);
+            t[i + j] = v.low;
+            c = v.high;
+            j += 1;
+        }
+        let hi = t[i + 6] +% c;
+        let next = hi +% extra;
+        extra = (if hi < c { 1u64 } else { 0u64 }) | (if next < hi { 1u64 } else { 0u64 });
+        t[i + 6] = next;
+        i += 1;
+    }
+    // a < 2p and 4p < R imply (a²+m*p)/R < 2p < R.
+    reduce_once([t[6], t[7], t[8], t[9], t[10], t[11]])
+}
+
+fn conjugate_fp2(x: Fp2) -> Fp2 {
+    Fp2 { a: x.a, b: neg(x.b) }
+}
+
+// Jacobian coordinates X/Z², Y/Z³. Z=0 represents infinity internally.
+fn g2_infinity() -> G2 {
+    G2 { x: f2_zero(), y: f2_one(), z: f2_zero() }
+}
+
+fn g2_double(p: G2) -> G2 {
+    let xx = f2_sq(p.x);
+    let yy = f2_sq(p.y);
+    let yyyy = f2_sq(yy);
+    let s0 = f2_sub(f2_sub(f2_sq(f2_sum_unreduced(p.x, yy)), xx), yyyy);
+    let s = f2_add(s0, s0);
+    let m = f2_add(f2_add(xx, xx), xx);
+    let x = f2_sub(f2_sq(m), f2_add(s, s));
+    let two = f2_add(yyyy, yyyy);
+    let four = f2_add(two, two);
+    let y = f2_sub(f2_mul(m, f2_sub(s, x)), f2_add(four, four));
+    let yz = f2_mul(p.y, p.z);
+    G2 { x: x, y: y, z: f2_add(yz, yz) }
+}
+
+fn g2_add(p: G2, q: G2) -> G2 {
+    if p.z == f2_zero() {
+        return q;
+    }
+    if q.z == f2_zero() {
+        return p;
+    }
+    let zz1 = f2_sq(p.z);
+    let zz2 = f2_sq(q.z);
+    let u1 = f2_mul(p.x, zz2);
+    let u2 = f2_mul(q.x, zz1);
+    let s1 = f2_mul(p.y, f2_mul(q.z, zz2));
+    let s2 = f2_mul(q.y, f2_mul(p.z, zz1));
+    if u1 == u2 {
+        return if s1 == s2 { g2_double(p) } else { g2_infinity() };
+    }
+    let h = f2_sub(u2, u1);
+    let i = f2_sq(f2_sum_unreduced(h, h));
+    let j = f2_mul(h, i);
+    let delta = f2_sub(s2, s1);
+    let r = f2_add(delta, delta);
+    let v = f2_mul(u1, i);
+    let x = f2_sub(f2_sub(f2_sq(r), j), f2_add(v, v));
+    let y1j = f2_mul(s1, j);
+    let y = f2_sub(f2_mul(r, f2_sub(v, x)), f2_add(y1j, y1j));
+    let z = f2_mul(f2_sub(f2_sub(f2_sq(f2_sum_unreduced(p.z, q.z)), zz1), zz2), h);
+    G2 { x: x, y: y, z: z }
+}
+
+fn g2_scalar(p: G2, scalar: &[u8]) -> G2 {
+    let mut r = g2_infinity();
+    let mut i: usize = 0;
+    let n = scalar.len() * 8;
+    while i < n
+        decreases n - i
+    {
+        r = g2_double(r);
+        if exp_bit(&scalar, i) {
+            r = g2_add(r, p);
+        }
+        i += 1;
+    }
+    r
+}
+
+fn g2_neg(p: G2) -> G2 {
+    G2 { x: p.x, y: f2_neg(p.y), z: p.z }
+}
+
+// RFC 9380, Appendix G.3. Conjugate each Jacobian coordinate
+// and apply the twist factors to the numerators X and Y.
+fn psi(p: G2) -> G2 {
+    let cy = Fp2 { a: PSI_Y_RE, b: PSI_Y_IM };
+    G2 {
+        x: Fp2 { a: mul(p.x.b, PSI_X_IM), b: mul(p.x.a, PSI_X_IM) },
+        y: f2_mul(conjugate_fp2(p.y), cy),
+        z: conjugate_fp2(p.z),
+    }
+}
+
+fn g2_times_x(p: G2) -> G2 {
+    let magnitude: [u8; 8] = [0xd2, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+    g2_neg(g2_scalar(p, &magnitude))
+}
+
+fn g2_affine(p: G2) -> G2 {
+    let zi = f2_inv(p.z);
+    let zz = f2_sq(zi);
+    G2 { x: f2_mul(p.x, zz), y: f2_mul(p.y, f2_mul(zi, zz)), z: f2_one() }
+}
+
+fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
+    if (bytes[0] & 192) != 128 {
+        return None;
+    }
+    let b = match read_fp(&bytes, 0, true) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let a = match read_fp(&bytes, 48, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let x = Fp2 { a: a, b: b };
+    let y0 = match f2_sqrt(f2_add(f2_mul(f2_sq(x), x), Fp2 { a: FOUR, b: FOUR })) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let sign = if y0.b != ZERO { big(y0.b) } else { big(y0.a) };
+    let y = if sign != ((bytes[0] & 32) != 0) { f2_neg(y0) } else { y0 };
+    let p = G2 { x: x, y: y, z: f2_one() };
+    // Compare psi(P) (affine) with [x]P (Jacobian) without inversion.
+    // The compressed nonidentity encoding and curve equation were checked above.
+    let image = psi(p);
+    let multiple = g2_times_x(p);
+    if multiple.z == f2_zero() {
+        return None;
+    }
+    let z2 = f2_sq(multiple.z);
+    if f2_mul(image.x, z2) != multiple.x {
+        return None;
+    }
+    if f2_mul(image.y, f2_mul(z2, multiple.z)) != multiple.y {
+        return None;
+    }
+    Some(p)
+}
+
+// ---------------------------------------------------------------------------------------
+// Compression and aggregation.
+
+fn fp_store(x: Fp, out: &mut [u8; 96], at: usize)
+    requires at <= 48
+{
+    let v = raw(x);
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        let k = 47 - i;
+        out[at + i] = (v[k / 8] >> ((8 * (k % 8)) as u32)) as% u8;
+        i += 1;
+    }
+}
+
+/// ZCash compressed form of a non-identity point: x.c1 then x.c0, big-endian, with the
+/// compression flag and the sign of y (the lexicographically larger root) in the first byte.
+fn compress(p: G2) -> [u8; 96] {
+    let a = g2_affine(p);
+    let mut out = [0u8; 96];
+    fp_store(a.x.b, &mut out, 0);
+    fp_store(a.x.a, &mut out, 48);
+    let sign = if a.y.b != ZERO { big(a.y.b) } else { big(a.y.a) };
+    out[0] = out[0] | 128 | (if sign { 32u8 } else { 0u8 });
+    out
+}
+
+pub fn aggregate(shares: &[u8], count: usize) -> Option<[u8; 96]> {
+    if count == 0 || count > 31 || shares.len() < count * 96 {
+        return None;
+    }
+    let mut sum = g2_infinity();
+    let mut bad = false;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let mut one = [0u8; 96];
+        let mut k: usize = 0;
+        while k < 96
+            decreases 96 - k
+        {
+            one[k] = shares[i * 96 + k];
+            k += 1;
+        }
+        match decompress_signature(&one) {
+            Some(p) => {
+                sum = g2_add(sum, p);
+            }
+            None => {
+                bad = true;
+            }
+        }
+        i += 1;
+    }
+    if bad || sum.z == f2_zero() {
+        return None;
+    }
+    Some(compress(sum))
+}
+
+// ---------------------------------------------------------------------------------------
+// Compact Norito encoding of iroha_sumeragi::Qc and iroha_sumeragi::TimeoutCert: every
+// field carries a 7-bit-group length prefix, words are little-endian, sequence counts are
+// fixed u64, Hash32 and signatures are single-field records of raw arrays.
+
+pub fn empty_frame() -> Frame {
+    Frame { bytes: [0u8; 4096], len: 40, failed: false }
+}
+
+fn put_byte(f: &mut Frame, b: u8) {
+    if f.len < 4096 {
+        f.bytes[f.len] = b;
+        f.len += 1;
+    } else {
+        f.failed = true;
+    }
+}
+
+fn varint_size(value: usize) -> usize {
+    if value < 128 { 1 } else if value < 16384 { 2 } else { 3 }
+}
+
+fn put_len(f: &mut Frame, value: usize) {
+    let mut v = value;
+    let mut more = true;
+    let mut guard: usize = 0;
+    while more && guard < 10
+        decreases 10 - guard
+    {
+        let low = (v & 127) as u8;
+        v = v >> 7;
+        if v == 0 {
+            put_byte(&mut f, low);
+            more = false;
+        } else {
+            put_byte(&mut f, low | 128);
+        }
+        guard += 1;
+    }
+}
+
+fn put_le(f: &mut Frame, value: u64, width: usize) {
+    let mut i: usize = 0;
+    while i < width && i < 8
+        decreases 8 - i
+    {
+        put_byte(&mut f, (value >> ((8 * i) as u32)) as% u8);
+        i += 1;
+    }
+}
+
+fn put_word_field(f: &mut Frame, value: u64, width: usize) {
+    put_len(&mut f, width);
+    put_le(&mut f, value, width);
+}
+
+fn put_raw(f: &mut Frame, data: &[u8]) {
+    let mut i: usize = 0;
+    while i < data.len()
+        decreases data.len() - i
+    {
+        put_byte(&mut f, data[i]);
+        i += 1;
+    }
+}
+
+fn put_hash_field(f: &mut Frame, h: &[u8; 32]) {
+    put_len(&mut f, 33);
+    put_len(&mut f, 32);
+    put_raw(&mut f, &h);
+}
+
+fn put_sig_field(f: &mut Frame, s: &[u8; 96]) {
+    put_len(&mut f, 97);
+    put_len(&mut f, 96);
+    put_raw(&mut f, &s);
+}
+
+fn put_epoch_field(f: &mut Frame, ctx: Context) {
+    put_len(&mut f, 43);
+    put_word_field(&mut f, ctx.epoch, 8);
+    put_hash_field(&mut f, &ctx.epoch_context);
+}
+
+fn bitmap_field_size(bytes: usize) -> usize {
+    let inner = 8 + bytes;
+    let field = varint_size(inner) + inner;
+    varint_size(field) + field
+}
+
+fn put_bitmap_field(f: &mut Frame, bits: u64, bytes: usize) {
+    let inner = 8 + bytes;
+    put_len(&mut f, varint_size(inner) + inner);
+    put_len(&mut f, inner);
+    put_le(&mut f, bytes as u64, 8);
+    put_le(&mut f, bits, bytes);
+}
+
+fn qc_record_size(bitmap_bytes: usize) -> usize {
+    5 + 34 + 44 + 9 + 9 + 34 + 34 + bitmap_field_size(bitmap_bytes) + 98
+}
+
+/// The fields of one Qc record (the payload of a Qc frame or of a TC's high_pqc).
+fn put_qc_record(f: &mut Frame, c: Cert) {
+    put_word_field(&mut f, if c.commit { 1 } else { 0 }, 4);
+    put_hash_field(&mut f, &c.ctx.instance);
+    put_epoch_field(&mut f, c.ctx);
+    put_word_field(&mut f, c.ctx.height, 8);
+    put_word_field(&mut f, c.view, 8);
+    put_hash_field(&mut f, &c.block_hash);
+    put_hash_field(&mut f, &c.outcome);
+    put_bitmap_field(&mut f, c.bits, c.bitmap_bytes);
+    put_sig_field(&mut f, &c.agg);
+}
+
+fn seal(f: &mut Frame, name: &[u8]) -> bool {
+    if f.failed {
+        return false;
+    }
+    let schema = sha256::schema_hash(&name);
+    let used = f.len;
+    let sealed = frame::seal_frame(&mut f.bytes, &schema, Layout::Compact, 1, used);
+    match sealed {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+pub fn qc_frame(c: Cert, out: &mut Frame) -> bool {
+    out.len = 40;
+    out.failed = false;
+    put_qc_record(&mut out, c);
+    let name = b"iroha_sumeragi::Qc";
+    seal(&mut out, &name)
+}
+
+// ---------------------------------------------------------------------------------------
+// Signed subjects.
+
+fn copied96(s: &[u8; 96]) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut k: usize = 0;
+    while k < 96
+        decreases 96 - k
+    {
+        out[k] = s[k];
+        k += 1;
+    }
+    out
+}
+
+pub fn vote_valid(c: Cert, key: &[u8; 48], sig: &[u8; 96]) -> bool {
+    let subject = Qc {
+        kind: if c.commit { VoteKind::Commit } else { VoteKind::Prepare },
+        context: c.ctx,
+        view: c.view,
+    };
+    let cert = Certificate {
+        subject: subject,
+        block_hash: c.block_hash,
+        execution_result: c.outcome,
+        bitmap: [0u8; 4],
+        bitmap_bytes: 0,
+        signature: copied96(&sig),
+    };
+    let digest = qc_wire::vote_digest(&cert);
+    bls_min_pk::verify_aggregate(&key, 48, &digest, &sig)
+}
+
+fn be64(value: u64) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out[i] = (value >> ((8 * (7 - i)) as u32)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+/// SHA-256 of `tmo_preimage(height, view, hq)` (§3.3).
+fn timeout_digest(ctx: Context, view: u64, present: bool, hq: u64) -> [u8; 32] {
+    let tag = b"sumeragi/sig";
+    let kind = [4u8];
+    let epoch = be64(ctx.epoch);
+    let height = be64(ctx.height);
+    let timed_out = be64(view);
+    let marker = [if present { 1u8 } else { 0u8 }];
+    let mut h = sha2::new();
+    sha2::update(&mut h, &tag);
+    sha2::update(&mut h, &kind);
+    sha2::update(&mut h, &ctx.instance);
+    sha2::update(&mut h, &epoch);
+    sha2::update(&mut h, &ctx.epoch_context);
+    sha2::update(&mut h, &height);
+    sha2::update(&mut h, &timed_out);
+    sha2::update(&mut h, &marker);
+    if present {
+        let reported = be64(hq);
+        sha2::update(&mut h, &reported);
+    }
+    sha2::finalize(&h)
+}
+
+pub fn timeout_valid(
+    ctx: Context,
+    view: u64,
+    present: bool,
+    hq: u64,
+    key: &[u8; 48],
+    sig: &[u8; 96],
+) -> bool {
+    let digest = timeout_digest(ctx, view, present, hq);
+    bls_min_pk::verify_aggregate(&key, 48, &digest, &sig)
+}
+
+// ---------------------------------------------------------------------------------------
+// Formation rules.
+
+pub fn qc_takes(valid: usize, q: usize) -> bool {
+    valid < q
+}
+
+pub fn tc_precedes(
+    a_present: bool,
+    a_hq: u64,
+    a_signer: u32,
+    b_present: bool,
+    b_hq: u64,
+    b_signer: u32,
+) -> bool {
+    if a_present != b_present {
+        a_present
+    } else if a_present && a_hq != b_hq {
+        a_hq > b_hq
+    } else {
+        a_signer < b_signer
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// TimeoutCert encoding.
+
+fn put_tc(
+    f: &mut Frame,
+    ctx: Context,
+    view: u64,
+    q: usize,
+    signer: &[u32; 31],
+    present: &[bool; 31],
+    hq: &[u64; 31],
+    agg: &[u8; 96],
+    high_some: bool,
+    high: Cert,
+) {
+    put_hash_field(&mut f, &ctx.instance);
+    put_epoch_field(&mut f, ctx);
+    put_word_field(&mut f, ctx.height, 8);
+    put_word_field(&mut f, view, 8);
+    let mut content: usize = 8;
+    let mut i: usize = 0;
+    while i < q && i < 31
+        decreases 31 - i
+    {
+        let item: usize = 5 + (if present[i] { 11usize } else { 2usize });
+        content += varint_size(item) + item;
+        i += 1;
+    }
+    put_len(&mut f, content);
+    put_le(&mut f, q as u64, 8);
+    i = 0;
+    while i < q && i < 31
+        decreases 31 - i
+    {
+        let item: usize = 5 + (if present[i] { 11usize } else { 2usize });
+        put_len(&mut f, item);
+        put_word_field(&mut f, signer[i] as u64, 4);
+        if present[i] {
+            put_len(&mut f, 10);
+            put_byte(&mut f, 1);
+            put_word_field(&mut f, hq[i], 8);
+        } else {
+            put_len(&mut f, 1);
+            put_byte(&mut f, 0);
+        }
+        i += 1;
+    }
+    put_sig_field(&mut f, &agg);
+    if high_some {
+        let size = qc_record_size(high.bitmap_bytes);
+        put_len(&mut f, 1 + varint_size(size) + size);
+        put_byte(&mut f, 1);
+        put_len(&mut f, size);
+        put_qc_record(&mut f, high);
+    } else {
+        put_len(&mut f, 1);
+        put_byte(&mut f, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Formation from recorded votes (the formation driver's records; FORMAT in
+// conformance/formation/README.md).
+
+fn byte_of(w: &[u64], at: usize, i: usize) -> u8 {
+    (w[at + i / 8] >> ((8 * (i % 8)) as u32)) as% u8
+}
+
+fn bytes32(w: &[u64], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = byte_of(&w, at, i);
+        i += 1;
+    }
+    out
+}
+
+fn bytes48(w: &[u64], at: usize) -> [u8; 48] {
+    let mut out = [0u8; 48];
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        out[i] = byte_of(&w, at, i);
+        i += 1;
+    }
+    out
+}
+
+fn bytes96(w: &[u64], at: usize) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = byte_of(&w, at, i);
+        i += 1;
+    }
+    out
+}
+
+fn copy96(dst: &mut [u8; 2976], slot: usize, src: &[u8; 96]) {
+    let mut k: usize = 0;
+    while k < 96
+        decreases 96 - k
+    {
+        dst[slot * 96 + k] = src[k];
+        k += 1;
+    }
+}
+
+fn no_cert(ctx: Context) -> Cert {
+    Cert {
+        commit: false,
+        ctx: ctx,
+        view: 0,
+        block_hash: [0u8; 32],
+        outcome: [0u8; 32],
+        bits: 0,
+        bitmap_bytes: 0,
+        agg: [0u8; 96],
+    }
+}
+
+/// The roster as qc_wire reads it: be32(n), then be16(48) and the key of each seat.
+fn roster_of(w: &[u64], n: usize) -> [u8; 1554] {
+    let mut roster = [0u8; 1554];
+    roster[3] = n as u8;
+    let mut seat: usize = 0;
+    while seat < n && seat < 31
+        decreases 31 - seat
+    {
+        let at = 4 + 50 * seat;
+        roster[at + 1] = 48;
+        let key = bytes48(&w, 13 + 6 * seat);
+        let mut k: usize = 0;
+        while k < 48
+            decreases 48 - k
+        {
+            roster[at + 2 + k] = key[k];
+            k += 1;
+        }
+        seat += 1;
+    }
+    roster
+}
+
+fn form_qc_case(
+    w: &[u64],
+    len: usize,
+    n: usize,
+    ctx: Context,
+    view: u64,
+    out: &mut Frame,
+) -> Formed {
+    let mut r = Formed { kind: 0, valid: 0, verified: false };
+    let p = 13 + 6 * n;
+    if len < p + 10 {
+        return r;
+    }
+    let mut c = no_cert(ctx);
+    c.commit = w[p] == 1;
+    c.view = view;
+    c.block_hash = bytes32(&w, p + 1);
+    c.outcome = bytes32(&w, p + 5);
+    c.bitmap_bytes = (n + 7) / 8;
+    let count = w[p + 9] as usize;
+    if count > 64 || len < p + 10 + 13 * count {
+        return r;
+    }
+    let q = sumeragi::quorum(n);
+    let mut by_seat = [0u8; 2976];
+    let mut valid: usize = 0;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let at = p + 10 + 13 * i;
+        let seat = w[at];
+        if qc_takes(valid, q) && seat < n as u64 && ((c.bits >> (seat as u32)) & 1) == 0 {
+            let sig = bytes96(&w, at + 1);
+            let key = bytes48(&w, 13 + 6 * (seat as usize));
+            if vote_valid(c, &key, &sig) {
+                c.bits = c.bits | (1u64 << (seat as u32));
+                copy96(&mut by_seat, seat as usize, &sig);
+                valid += 1;
+            }
+        }
+        i += 1;
+    }
+    r.valid = valid;
+    if valid != q {
+        return r;
+    }
+    let mut packed = [0u8; 2976];
+    let mut k: usize = 0;
+    let mut seat: usize = 0;
+    while seat < n
+        decreases n - seat
+    {
+        if ((c.bits >> (seat as u32)) & 1) == 1 {
+            let mut b: usize = 0;
+            while b < 96
+                decreases 96 - b
+            {
+                packed[k * 96 + b] = by_seat[seat * 96 + b];
+                b += 1;
+            }
+            k += 1;
+        }
+        seat += 1;
+    }
+    match aggregate(&packed, k) {
+        Some(sum) => {
+            c.agg = sum;
+        }
+        None => {
+            return r;
+        }
+    }
+    let encoded = qc_frame(c, &mut out);
+    if !encoded {
+        return r;
+    }
+    r.kind = 1;
+    let roster = roster_of(&w, n);
+    let key_bytes = 4 + 50 * n;
+    let decoded = qc_wire::decode_frame(&out.bytes, out.len);
+    match decoded {
+        Some(cert) => {
+            r.verified = if c.commit {
+                qc_wire::verify_commit(&cert, ctx, &roster, key_bytes, &c.block_hash, &c.outcome)
+            } else {
+                qc_wire::verify_prepare(
+                    &cert,
+                    ctx,
+                    view,
+                    &roster,
+                    key_bytes,
+                    &c.block_hash,
+                    &c.outcome,
+                )
+            };
+        }
+        None => {}
+    }
+    r
+}
+
+fn form_tc_case(
+    w: &[u64],
+    len: usize,
+    n: usize,
+    ctx: Context,
+    view: u64,
+    out: &mut Frame,
+) -> Formed {
+    let mut r = Formed { kind: 0, valid: 0, verified: false };
+    let p = 13 + 6 * n;
+    if len < p + 1 {
+        return r;
+    }
+    let count = w[p] as usize;
+    if count > 64 {
+        return r;
+    }
+    let mut offs = [0usize; 64];
+    let mut at = p + 1;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        if at + 14 > len {
+            return r;
+        }
+        offs[i] = at;
+        let present = w[at + 13] == 1;
+        at += if present { 38 } else { 14 };
+        if at > len {
+            return r;
+        }
+        i += 1;
+    }
+    let mut v_off = [0usize; 31];
+    let mut v_signer = [0u32; 31];
+    let mut v_present = [false; 31];
+    let mut v_hq = [0u64; 31];
+    let mut nv: usize = 0;
+    let mut seen: u64 = 0;
+    i = 0;
+    while i < count
+        decreases count - i
+    {
+        let o = offs[i];
+        let seat = w[o];
+        let present = w[o + 13] == 1;
+        let hq = if present { w[o + 15] } else { 0 };
+        if seat < n as u64 && ((seen >> (seat as u32)) & 1) == 0 && nv < 31 {
+            let sig = bytes96(&w, o + 1);
+            let key = bytes48(&w, 13 + 6 * (seat as usize));
+            if timeout_valid(ctx, view, present, hq, &key, &sig) {
+                v_off[nv] = o;
+                v_signer[nv] = seat as u32;
+                v_present[nv] = present;
+                v_hq[nv] = hq;
+                seen = seen | (1u64 << (seat as u32));
+                nv += 1;
+            }
+        }
+        i += 1;
+    }
+    r.valid = nv;
+    let q = sumeragi::quorum(n);
+    if nv < q {
+        return r;
+    }
+    // The q timeouts that precede all others (highest hq, then lower index).
+    let mut chosen = [false; 31];
+    let mut first: usize = 0;
+    let mut k: usize = 0;
+    while k < q
+        decreases q - k
+    {
+        let mut best: usize = 31;
+        let mut j: usize = 0;
+        while j < nv
+            decreases nv - j
+        {
+            if !chosen[j]
+                && (best == 31
+                    || tc_precedes(
+                        v_present[j],
+                        v_hq[j],
+                        v_signer[j],
+                        v_present[best],
+                        v_hq[best],
+                        v_signer[best],
+                    )) {
+                best = j;
+            }
+            j += 1;
+        }
+        if best < 31 {
+            chosen[best] = true;
+            if k == 0 {
+                first = best;
+            }
+        }
+        k += 1;
+    }
+    // Entries and shares in signer order.
+    let mut e_signer = [0u32; 31];
+    let mut e_present = [false; 31];
+    let mut e_hq = [0u64; 31];
+    let mut packed = [0u8; 2976];
+    let mut e: usize = 0;
+    let mut seat: u32 = 0;
+    while (seat as usize) < n
+        decreases n - (seat as usize)
+    {
+        let mut j: usize = 0;
+        while j < nv
+            decreases nv - j
+        {
+            if chosen[j] && v_signer[j] == seat && e < 31 {
+                e_signer[e] = seat;
+                e_present[e] = v_present[j];
+                e_hq[e] = v_hq[j];
+                let sig = bytes96(&w, v_off[j] + 1);
+                copy96(&mut packed, e, &sig);
+                e += 1;
+            }
+            j += 1;
+        }
+        seat += 1;
+    }
+    let agg = match aggregate(&packed, e) {
+        Some(sum) => sum,
+        None => {
+            return r;
+        }
+    };
+    let mut high = no_cert(ctx);
+    let high_some = v_present[first];
+    if high_some {
+        let o = v_off[first] + 14;
+        high.commit = w[o] == 1;
+        high.view = w[o + 1];
+        high.block_hash = bytes32(&w, o + 2);
+        high.outcome = bytes32(&w, o + 6);
+        high.bitmap_bytes = w[o + 10] as usize;
+        high.bits = w[o + 11];
+        high.agg = bytes96(&w, o + 12);
+    }
+    out.len = 40;
+    out.failed = false;
+    put_tc(&mut out, ctx, view, e, &e_signer, &e_present, &e_hq, &agg, high_some, high);
+    let name = b"iroha_sumeragi::TimeoutCert";
+    let sealed = seal(&mut out, &name);
+    if !sealed {
+        return r;
+    }
+    r.kind = 2;
+    let roster = roster_of(&w, n);
+    let key_bytes = 4 + 50 * n;
+    let checked = qc_wire::verify_timeout_frame(&out.bytes, out.len, ctx, view, &roster, key_bytes);
+    r.verified = match checked {
+        Some(_) => true,
+        None => false,
+    };
+    r
+}
+
+pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed {
+    let r = Formed { kind: 0, valid: 0, verified: false };
+    if len < 13 || len > w.len() {
+        return r;
+    }
+    let n64 = w[1];
+    if n64 < 4 || n64 > 31 {
+        return r;
+    }
+    let n = n64 as usize;
+    if len < 13 + 6 * n {
+        return r;
+    }
+    let ctx = Context {
+        instance: bytes32(&w, 5),
+        epoch: w[2],
+        epoch_context: bytes32(&w, 9),
+        height: w[3],
+    };
+    if w[0] == 1 {
+        form_qc_case(&w, len, n, ctx, w[4], &mut out)
+    } else if w[0] == 2 {
+        form_tc_case(&w, len, n, ctx, w[4], &mut out)
+    } else {
+        r
+    }
+}
+
+// A Prepare vote signature by seat 3 of the 4-seat formation corpus (conformance/formation).
+fn sample_share() -> [u8; 96] {
+    [
+        132u8,
+        29u8,
+        239u8,
+        164u8,
+        43u8,
+        212u8,
+        51u8,
+        186u8,
+        113u8,
+        151u8,
+        164u8,
+        151u8,
+        37u8,
+        167u8,
+        25u8,
+        21u8,
+        139u8,
+        201u8,
+        37u8,
+        224u8,
+        33u8,
+        186u8,
+        203u8,
+        134u8,
+        197u8,
+        90u8,
+        205u8,
+        32u8,
+        39u8,
+        109u8,
+        109u8,
+        56u8,
+        150u8,
+        213u8,
+        212u8,
+        177u8,
+        30u8,
+        80u8,
+        16u8,
+        147u8,
+        107u8,
+        122u8,
+        135u8,
+        229u8,
+        53u8,
+        168u8,
+        152u8,
+        198u8,
+        2u8,
+        47u8,
+        171u8,
+        248u8,
+        58u8,
+        86u8,
+        199u8,
+        255u8,
+        199u8,
+        29u8,
+        207u8,
+        209u8,
+        70u8,
+        213u8,
+        9u8,
+        224u8,
+        124u8,
+        169u8,
+        179u8,
+        174u8,
+        57u8,
+        32u8,
+        5u8,
+        164u8,
+        199u8,
+        242u8,
+        92u8,
+        38u8,
+        245u8,
+        66u8,
+        17u8,
+        248u8,
+        230u8,
+        104u8,
+        236u8,
+        213u8,
+        58u8,
+        37u8,
+        249u8,
+        177u8,
+        99u8,
+        28u8,
+        252u8,
+        14u8,
+        151u8,
+        251u8,
+        130u8,
+        119u8,
+    ]
+}
+
+// The interpreter stops a test after 10,000,000 steps, fewer than one G2 decompression with its
+// subgroup check takes, so the native tests here cover only refusals decided before any point is
+// decompressed. Sums of a quorum of shares are compared with Rust byte for byte by
+// `conformance/formation`; the refusal of an identity sum has no test (TODO: a native check once
+// tests can run outside the interpreter's step limit).
+
+#[test]
+fn aggregation_refuses_bad_counts_and_flags() {
+    let share = sample_share();
+    let none = aggregate(&share, 0);
+    let refused_empty = match none {
+        Some(_) => false,
+        None => true,
+    };
+    let short = aggregate(&share, 2);
+    let refused_short = match short {
+        Some(_) => false,
+        None => true,
+    };
+    let many = [0u8; 3072];
+    let too_many = aggregate(&many, 32);
+    let refused_many = match too_many {
+        Some(_) => false,
+        None => true,
+    };
+    let mut flipped = share;
+    flipped[0] = flipped[0] ^ 64;
+    let bad = aggregate(&flipped, 1);
+    let refused_flag = match bad {
+        Some(_) => false,
+        None => true,
+    };
+    assert refused_empty && refused_short && refused_many && refused_flag;
+}
+
+#[test]
+fn formation_takes_exactly_q_and_orders_timeouts() {
+    let below = qc_takes(2, 3);
+    let at = qc_takes(3, 3);
+    assert below && !at;
+    // A carried PrepareQC precedes none; a higher hq precedes; equal hq goes by lower index.
+    let carried = tc_precedes(true, 0, 5, false, 0, 1);
+    let absent = tc_precedes(false, 0, 1, true, 0, 5);
+    let higher = tc_precedes(true, 4, 6, true, 3, 0);
+    let lower_index = tc_precedes(true, 4, 1, true, 4, 2);
+    let higher_index = tc_precedes(true, 4, 2, true, 4, 1);
+    let both_absent = tc_precedes(false, 9, 1, false, 0, 2);
+    assert carried && !absent && higher && lower_index && !higher_index && both_absent;
+}

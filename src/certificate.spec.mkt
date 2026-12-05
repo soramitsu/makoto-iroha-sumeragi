@@ -1,0 +1,87 @@
+use sumeragi::Context;
+
+/// A canonical compact Norito frame (`iroha_sumeragi::Qc` or `iroha_sumeragi::TimeoutCert`):
+/// the 40-byte header, then the payload, in the first `len` bytes.
+#[derive(Copy)]
+pub struct Frame {
+    pub bytes: [u8; 4096],
+    pub len: usize,
+    pub failed: bool,
+}
+
+/// The signed subject and signers of a QC (or of the PrepareQC a TC carries).
+#[derive(Copy)]
+pub struct Cert {
+    pub commit: bool,
+    pub ctx: Context,
+    pub view: u64,
+    pub block_hash: [u8; 32],
+    pub outcome: [u8; 32],
+    /// Signer seats, little-bit order.
+    pub bits: u64,
+    pub bitmap_bytes: usize,
+    pub agg: [u8; 96],
+}
+
+/// One formation: `kind` 1 for a QC, 2 for a TC, 0 when none formed; the number of arriving
+/// votes or timeouts that verified (up to the quorum for a QC); whether the formed frame passed
+/// the existing `qc_wire` verification under the roster.
+#[derive(Copy)]
+pub struct Formed {
+    pub kind: u64,
+    pub valid: usize,
+    pub verified: bool,
+}
+
+pub fn empty_frame() -> Frame;
+
+/// Formation (§3.4): the sum of canonical, in-subgroup, non-identity compressed G2 shares
+/// (`count` packed 96-byte values), compressed; `None` for no share, more than 31, an
+/// inadmissible share or an identity sum (Rust `consensus::aggregate`).
+pub fn aggregate(shares: &[u8], count: usize) -> Option<[u8; 96]>
+    ensures match result {
+        Some(_) => 1 <= count && count <= 31,
+        None => true,
+    };
+
+/// The canonical compact Qc frame of `c` (Rust `norito::encode_canonical(&qc)`).
+pub fn qc_frame(c: Cert, out: &mut Frame) -> bool;
+
+/// A vote by `key` on `c`'s subject: `qc_wire::vote_digest`, then a one-key
+/// `bls_min_pk::verify_aggregate`.
+pub fn vote_valid(c: Cert, key: &[u8; 48], sig: &[u8; 96]) -> bool;
+
+/// A timeout vote by `key` on `tmo_preimage(height, view, hq)` (`present` false for no hq).
+pub fn timeout_valid(
+    ctx: Context,
+    view: u64,
+    present: bool,
+    hq: u64,
+    key: &[u8; 48],
+    sig: &[u8; 96],
+) -> bool;
+
+/// Exact signer sets (§3.4): an aggregator takes a vote only while it holds fewer than q, so a
+/// QC is formed from exactly q votes, never a superset.
+pub fn qc_takes(valid: usize, q: usize) -> bool
+    ensures result == (valid < q);
+
+/// TC selection (§3.4, §6.7 rule 4): a timeout precedes another when it carries a PrepareQC and
+/// the other does not, or a higher hq, or at equal hq a lower signer index.
+pub fn tc_precedes(
+    a_present: bool,
+    a_hq: u64,
+    a_signer: u32,
+    b_present: bool,
+    b_hq: u64,
+    b_signer: u32,
+) -> bool
+    ensures result
+        == ((a_present && !b_present)
+            || (a_present && b_present && a_hq > b_hq)
+            || (a_present == b_present && (!a_present || a_hq == b_hq) && a_signer < b_signer));
+
+/// Verify every arriving vote or timeout, form the certificate from the first q valid votes
+/// (QC) or the q valid timeouts that precede the rest (TC), encode it, and verify the frame
+/// with `qc_wire`.
+pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed;
