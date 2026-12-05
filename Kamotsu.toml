@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["sumeragi", "qc_wire", "da_manifest"]
+modules = ["sumeragi", "qc_wire", "da_manifest", "reducer"]
 
 [dependencies]
 arrayvec = { path = "../arrayvec" }

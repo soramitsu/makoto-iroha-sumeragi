@@ -1,0 +1,5867 @@
+// Implementation of the sans-I/O Sumeragi reducer. The structure follows the Rust core
+// `crates/iroha_sumeragi/src/machine` so that each decision can be compared one to one.
+
+const MAXW: usize = 32768;
+const FUEL: u32 = 100000;
+
+// Action codes (the `A` line code of the trace format).
+const A_PERSIST: u64 = 0;
+const A_STORE: u64 = 1;
+const A_SEND: u64 = 2;
+const A_BROADCAST: u64 = 3;
+const A_BUILD_CW: u64 = 4;
+const A_DRIVE_CONTROL: u64 = 5;
+const A_RECEIVE_CONTROL: u64 = 6;
+const A_BUILD_PAYLOAD: u64 = 7;
+const A_AUTHOR: u64 = 8;
+const A_RECOVER_ADMISSION: u64 = 9;
+const A_ACQUIRE: u64 = 10;
+const A_RECEIVE_CHUNK: u64 = 11;
+const A_DISSEMINATE: u64 = 12;
+const A_EXECUTE: u64 = 13;
+const A_DISCARD: u64 = 14;
+const A_COMMIT: u64 = 15;
+const A_FETCH: u64 = 16;
+const A_SERVE_PAYLOAD: u64 = 17;
+const A_SERVE_BLOCKS: u64 = 18;
+const A_REJECTED: u64 = 19;
+const A_FAULT: u64 = 21;
+const A_HALT: u64 = 22;
+/// Reducer-only marker: an input or path outside the implemented scope, or a violated rule.
+const A_UNSUPPORTED: u64 = 99;
+
+// Unsupported-marker reasons.
+const U_EVIDENCE: u64 = 1;
+const U_SYNC: u64 = 2;
+const U_FUEL: u64 = 3;
+const U_CAPACITY: u64 = 4;
+const U_PERSIST: u64 = 5;
+const U_RECORD: u64 = 6;
+const U_EPOCH: u64 = 7;
+const U_INPUT: u64 = 8;
+const U_DEFECT: u64 = 9;
+
+// Exec states.
+const X_PENDING: u8 = 0;
+const X_VALID: u8 = 1;
+const X_INVALID: u8 = 2;
+const X_RETRY: u8 = 3;
+
+// Build states.
+const B_IDLE: u8 = 0;
+const B_SCHEDULED: u8 = 1;
+const B_REQUESTED: u8 = 2;
+const B_IDLE_WAIT: u8 = 3;
+
+// Certificate arrival paths (Rust `Via` and `PqcVia`).
+const V_FORMED: u64 = 0;
+const V_QC: u64 = 1;
+const V_PARENT: u64 = 2;
+const V_STATUS: u64 = 3;
+const P_WIRE: u64 = 0;
+const P_TIMEOUT: u64 = 1;
+const P_TC: u64 = 2;
+const P_FORMED: u64 = 3;
+
+// Dispatcher operations.
+const OP_POOL_INSERT: u8 = 1;
+const OP_RAISE_STAGE: u8 = 2;
+const OP_TRY_PREPARE: u8 = 3;
+const OP_TRY_COMMIT: u8 = 4;
+const OP_CAST_VOTE: u8 = 5;
+const OP_TRY_FORM_QC: u8 = 6;
+const OP_ON_QC: u8 = 7;
+const OP_COMMIT_HEIGHT: u8 = 8;
+const OP_ENTER_HEIGHT: u8 = 9;
+const OP_RESTORE_ROUND: u8 = 10;
+const OP_PROPOSE: u8 = 11;
+const OP_PROPOSE_BLOCK: u8 = 12;
+const OP_SEND_PROPOSAL: u8 = 13;
+const OP_ACCEPT_PROPOSAL: u8 = 14;
+const OP_MAYBE_EXECUTE: u8 = 15;
+const OP_ON_OUTCOME: u8 = 16;
+const OP_SIGN_TIMEOUT: u8 = 17;
+const OP_ADVANCE_TO: u8 = 18;
+const OP_TIMEOUT_INSERT: u8 = 19;
+const OP_TRY_FORM_TC: u8 = 20;
+const OP_ON_VERIFIED_TC: u8 = 21;
+const OP_TRY_REPROPOSE: u8 = 22;
+const OP_RESEND_RECORDED: u8 = 23;
+const OP_ON_TC: u8 = 24;
+const OP_ON_TIMEOUT: u8 = 25;
+const OP_ON_VOTE: u8 = 26;
+const OP_RETRY_CERTIFICATES: u8 = 27;
+const OP_ON_PROPOSAL: u8 = 28;
+
+fn sadd(a: u64, b: u64) -> u64 {
+    if a > u64::MAX - b { u64::MAX } else { a + b }
+}
+
+fn ssub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+fn smul(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    if a > u64::MAX / b { u64::MAX } else { a * b }
+}
+
+fn min64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn max64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn f_of(n: usize) -> usize {
+    if n == 0 { 0 } else { (n - 1) / 3 }
+}
+
+fn q_of(n: usize) -> usize {
+    n - f_of(n)
+}
+
+fn bit(m: u32) -> u64 {
+    if m < 64 { 1u64 << m } else { 0 }
+}
+
+// ---------------------------------------------------------------------------------------
+// Rule specifications (contracts in reducer.spec.mkt).
+
+pub fn quorum_reached(n: usize, count: usize) -> bool {
+    count >= q_of(n)
+}
+
+pub fn first_seats(present: u64, q: usize) -> u64 {
+    let mut out: u64 = 0;
+    let mut taken: usize = 0;
+    let mut m: u32 = 0;
+    while m < 64 && taken < q
+        decreases 64 - m
+    {
+        if present & bit(m) != 0 {
+            out = out | bit(m);
+            taken += 1;
+        }
+        m += 1;
+    }
+    out
+}
+
+pub fn seat_count(bits: u64) -> usize {
+    let mut count: usize = 0;
+    let mut m: u32 = 0;
+    while m < 64
+        decreases 64 - m
+    {
+        if bits & bit(m) != 0 {
+            count += 1;
+        }
+        m += 1;
+    }
+    count
+}
+
+pub fn may_prepare(current: bool, body: bool, valid: bool, conflicting: bool) -> bool {
+    current && body && valid && !conflicting
+}
+
+pub fn reservation_allows(
+    reserved: bool,
+    reserved_view: u64,
+    reserved_block: u64,
+    reserved_value: u64,
+    view: u64,
+    block: u64,
+    value: u64,
+) -> bool {
+    !reserved
+        || reserved_view < view
+        || (reserved_view == view && reserved_block == block && reserved_value == value)
+}
+
+pub fn raises_lock(locked: bool, lock_view: u64, view: u64) -> bool {
+    !locked || view > lock_view
+}
+
+pub fn tc_rule_holds(view: u64, carries: bool, locked_block: u64, block: u64) -> bool {
+    view == 0 || !carries || locked_block == block
+}
+
+pub fn joins_view(w: u64, current: u64, timed_out: bool, timeout_view: u64) -> bool {
+    w >= current && (!timed_out || timeout_view < w)
+}
+
+pub fn view_timeout(t_base: u64, t_max_eff: u64, level: u32) -> u64 {
+    // floor(t_base * 3^k / 2^k), k = level, while below the cap. The numerator is exact
+    // while it fits 64 bits; a larger numerator is treated as reaching the cap.
+    let mut num: u64 = t_base;
+    let mut den: u64 = 1;
+    let mut k: u32 = 0;
+    while k < level
+        decreases level - k
+    {
+        if num / den >= t_max_eff || num > u64::MAX / 3 || den > u64::MAX / 2 {
+            return t_max_eff;
+        }
+        num = num * 3;
+        den = den * 2;
+        k += 1;
+    }
+    let value = num / den;
+    if value < t_max_eff { value } else { t_max_eff }
+}
+
+pub fn covers_prepare(persisted: Record, view: u64, block: u64, value: u64) -> bool {
+    persisted.some
+        && persisted.prep_some
+        && persisted.prep_view == view
+        && persisted.prep_bh == block
+        && persisted.prep_res == value
+}
+
+pub fn covers_timeout(persisted: Record, view: u64) -> bool {
+    persisted.some && persisted.tmo_some && persisted.tmo_view == view
+}
+
+pub fn covers_proposal(persisted: Record, view: u64, block: u64) -> bool {
+    persisted.some
+        && persisted.prop_some
+        && persisted.prop_view == view
+        && persisted.prop_bh == block
+}
+
+pub fn covers_commit(persisted: Record, view: u64, block: u64) -> bool {
+    persisted.some
+        && persisted.lock.some
+        && persisted.lock.view == view
+        && persisted.lock.bh == block
+}
+
+// ---------------------------------------------------------------------------------------
+// Empty values.
+
+fn no_qc() -> Qc {
+    Qc { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signers: 0 }
+}
+
+fn no_tc() -> Tc {
+    Tc {
+        some: false,
+        height: 0,
+        view: 0,
+        k: 0,
+        signer: [0u32; 32],
+        hq_some: [false; 32],
+        hq: [0u64; 32],
+        high: no_qc(),
+    }
+}
+
+fn no_header() -> Header {
+    Header {
+        some: false,
+        bh: 0,
+        height: 0,
+        view: 0,
+        proposer: 0,
+        parent: 0,
+        parent_res: 0,
+        payload: 0,
+        len: 0,
+        cw: 0,
+        avail: 0,
+        nskip: 0,
+        skip: [0u32; 32],
+        epoch: 0,
+    }
+}
+
+fn no_prop() -> Prop {
+    Prop {
+        some: false,
+        height: 0,
+        view: 0,
+        bh: 0,
+        ad: 0,
+        ad_known: false,
+        justify: no_tc(),
+        parent: no_qc(),
+        header: no_header(),
+    }
+}
+
+fn no_vote() -> Vote {
+    Vote { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signer: 0 }
+}
+
+fn no_tmo() -> Tmo {
+    Tmo { some: false, height: 0, view: 0, high: no_qc(), signer: 0 }
+}
+
+fn no_record() -> Record {
+    Record {
+        some: false,
+        height: 0,
+        parent: no_qc(),
+        prop_some: false,
+        prop_view: 0,
+        prop_bh: 0,
+        prop_justify: no_tc(),
+        prop_sig: false,
+        prep_some: false,
+        prep_view: 0,
+        prep_bh: 0,
+        prep_res: 0,
+        prep_sig: false,
+        tmo_some: false,
+        tmo_view: 0,
+        tmo_high: no_qc(),
+        lock: no_qc(),
+        high_tc: no_tc(),
+    }
+}
+
+fn no_keys() -> Keys {
+    Keys { n: 0, k: [0u32; 64] }
+}
+
+fn call(op: u8) -> Call {
+    Call {
+        op: op,
+        a: 0,
+        b: 0,
+        flag: false,
+        qc: no_qc(),
+        tc: no_tc(),
+        prop: no_prop(),
+        vote: no_vote(),
+        tmo: no_tmo(),
+    }
+}
+
+fn same_tc(a: Tc, b: Tc) -> bool {
+    if a.some != b.some {
+        return false;
+    }
+    if !a.some {
+        return true;
+    }
+    if a.height != b.height || a.view != b.view || a.k != b.k || a.high != b.high {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.k && i < 32
+        decreases 32 - i
+    {
+        if a.signer[i] != b.signer[i] || a.hq_some[i] != b.hq_some[i] || a.hq[i] != b.hq[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn keys_push(keys: &mut Keys, m: u32) {
+    if keys.n < 64 {
+        keys.k[keys.n] = m;
+        keys.n += 1;
+    }
+}
+
+fn keys_has(keys: Keys, m: u32) -> bool {
+    let mut i: usize = 0;
+    while i < keys.n && i < 64
+        decreases 64 - i
+    {
+        if keys.k[i] == m {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------
+// Input words.
+
+fn rd(ev: &[u64], c: &mut Cur) -> u64 {
+    if c.pos < c.len && c.pos < ev.len() {
+        let v = ev[c.pos];
+        c.pos += 1;
+        v
+    } else {
+        c.bad = true;
+        0
+    }
+}
+
+fn rd_bool(ev: &[u64], c: &mut Cur) -> bool {
+    let v = rd(&ev, &mut c);
+    if v > 1 {
+        c.bad = true;
+    }
+    v == 1
+}
+
+fn rd_u32(ev: &[u64], c: &mut Cur) -> u32 {
+    let v = rd(&ev, &mut c);
+    if v > 0xffff_ffff {
+        c.bad = true;
+        return 0;
+    }
+    v as u32
+}
+
+fn rd_qc(ev: &[u64], c: &mut Cur) -> Qc {
+    let mut q = no_qc();
+    q.some = rd_bool(&ev, &mut c);
+    if q.some {
+        q.commit = rd_bool(&ev, &mut c);
+        q.height = rd(&ev, &mut c);
+        q.view = rd(&ev, &mut c);
+        q.bh = rd(&ev, &mut c);
+        q.res = rd(&ev, &mut c);
+        q.signers = rd(&ev, &mut c);
+    }
+    q
+}
+
+fn rd_tc(ev: &[u64], c: &mut Cur) -> Tc {
+    let mut t = no_tc();
+    t.some = rd_bool(&ev, &mut c);
+    if !t.some {
+        return t;
+    }
+    t.height = rd(&ev, &mut c);
+    t.view = rd(&ev, &mut c);
+    let k = rd(&ev, &mut c);
+    if k > 32 {
+        c.bad = true;
+        return t;
+    }
+    t.k = k as usize;
+    let mut i: usize = 0;
+    while i < t.k && i < 32
+        decreases 32 - i
+    {
+        t.signer[i] = rd_u32(&ev, &mut c);
+        t.hq_some[i] = rd_bool(&ev, &mut c);
+        t.hq[i] = rd(&ev, &mut c);
+        i += 1;
+    }
+    t.high = rd_qc(&ev, &mut c);
+    t
+}
+
+fn rd_header_fields(ev: &[u64], c: &mut Cur, h: &mut Header) {
+    h.some = true;
+    h.height = rd(&ev, &mut c);
+    h.view = rd(&ev, &mut c);
+    h.proposer = rd_u32(&ev, &mut c);
+    h.parent = rd(&ev, &mut c);
+    h.parent_res = rd(&ev, &mut c);
+    h.payload = rd(&ev, &mut c);
+    h.len = rd(&ev, &mut c);
+    h.cw = rd(&ev, &mut c);
+    h.avail = rd(&ev, &mut c);
+    let n = rd(&ev, &mut c);
+    if n > 32 {
+        c.bad = true;
+        return;
+    }
+    h.nskip = n as usize;
+    let mut i: usize = 0;
+    while i < h.nskip && i < 32
+        decreases 32 - i
+    {
+        h.skip[i] = rd_u32(&ev, &mut c);
+        i += 1;
+    }
+    h.epoch = rd(&ev, &mut c);
+}
+
+fn rd_header(ev: &[u64], c: &mut Cur) -> Header {
+    let mut h = no_header();
+    h.bh = rd(&ev, &mut c);
+    rd_header_fields(&ev, &mut c, &mut h);
+    h
+}
+
+fn rd_prop(ev: &[u64], c: &mut Cur) -> Prop {
+    let mut p = no_prop();
+    p.some = true;
+    p.height = rd(&ev, &mut c);
+    p.view = rd(&ev, &mut c);
+    p.bh = rd(&ev, &mut c);
+    p.ad = rd(&ev, &mut c);
+    p.ad_known = true;
+    p.justify = rd_tc(&ev, &mut c);
+    p.parent = rd_qc(&ev, &mut c);
+    p.header = rd_header(&ev, &mut c);
+    p
+}
+
+fn rd_record(ev: &[u64], c: &mut Cur) -> Record {
+    let mut r = no_record();
+    r.some = true;
+    r.height = rd(&ev, &mut c);
+    r.parent = rd_qc(&ev, &mut c);
+    r.prop_some = rd_bool(&ev, &mut c);
+    if r.prop_some {
+        r.prop_view = rd(&ev, &mut c);
+        r.prop_bh = rd(&ev, &mut c);
+        r.prop_justify = rd_tc(&ev, &mut c);
+    }
+    r.prop_sig = rd_bool(&ev, &mut c);
+    r.prep_some = rd_bool(&ev, &mut c);
+    if r.prep_some {
+        r.prep_view = rd(&ev, &mut c);
+        r.prep_bh = rd(&ev, &mut c);
+        r.prep_res = rd(&ev, &mut c);
+    }
+    r.prep_sig = rd_bool(&ev, &mut c);
+    r.tmo_some = rd_bool(&ev, &mut c);
+    if r.tmo_some {
+        r.tmo_view = rd(&ev, &mut c);
+        r.tmo_high = rd_qc(&ev, &mut c);
+    }
+    r.lock = rd_qc(&ev, &mut c);
+    r.high_tc = rd_tc(&ev, &mut c);
+    r
+}
+
+// ---------------------------------------------------------------------------------------
+// Output words.
+
+fn put(o: &mut Out, w: u64) {
+    if o.len < MAXW {
+        o.w[o.len] = w;
+        o.len += 1;
+    } else {
+        o.full = true;
+    }
+}
+
+fn begin(o: &mut Out, code: u64) {
+    o.start = o.len;
+    put(&mut o, 0);
+    put(&mut o, code);
+}
+
+fn finish(o: &mut Out) {
+    if !o.full && o.start < o.len {
+        let count = o.len - o.start - 1;
+        o.w[o.start] = count as u64;
+    }
+}
+
+fn unsupported(o: &mut Out, reason: u64, detail: u64) {
+    begin(&mut o, A_UNSUPPORTED);
+    put(&mut o, reason);
+    put(&mut o, detail);
+    finish(&mut o);
+}
+
+fn put_bool(o: &mut Out, b: bool) {
+    put(&mut o, if b { 1 } else { 0 });
+}
+
+fn put_qc(o: &mut Out, q: Qc) {
+    if !q.some {
+        put(&mut o, 0);
+        return;
+    }
+    put(&mut o, 1);
+    put_bool(&mut o, q.commit);
+    put(&mut o, q.height);
+    put(&mut o, q.view);
+    put(&mut o, q.bh);
+    put(&mut o, q.res);
+    put(&mut o, q.signers);
+}
+
+fn put_tc(o: &mut Out, t: Tc) {
+    if !t.some {
+        put(&mut o, 0);
+        return;
+    }
+    put(&mut o, 1);
+    put(&mut o, t.height);
+    put(&mut o, t.view);
+    put(&mut o, t.k as u64);
+    let mut i: usize = 0;
+    while i < t.k && i < 32
+        decreases 32 - i
+    {
+        put(&mut o, t.signer[i] as u64);
+        put_bool(&mut o, t.hq_some[i]);
+        put(&mut o, t.hq[i]);
+        i += 1;
+    }
+    put_qc(&mut o, t.high);
+}
+
+fn put_header_fields(o: &mut Out, h: Header) {
+    put(&mut o, h.height);
+    put(&mut o, h.view);
+    put(&mut o, h.proposer as u64);
+    put(&mut o, h.parent);
+    put(&mut o, h.parent_res);
+    put(&mut o, h.payload);
+    put(&mut o, h.len);
+    put(&mut o, h.cw);
+    put(&mut o, h.avail);
+    put(&mut o, h.nskip as u64);
+    let mut i: usize = 0;
+    while i < h.nskip && i < 32
+        decreases 32 - i
+    {
+        put(&mut o, h.skip[i] as u64);
+        i += 1;
+    }
+    put(&mut o, h.epoch);
+}
+
+fn put_header(o: &mut Out, h: Header) {
+    put(&mut o, h.bh);
+    put_header_fields(&mut o, h);
+}
+
+fn put_keys(o: &mut Out, keys: Keys) {
+    put(&mut o, keys.n as u64);
+    let mut i: usize = 0;
+    while i < keys.n && i < 64
+        decreases 64 - i
+    {
+        put(&mut o, keys.k[i] as u64);
+        i += 1;
+    }
+}
+
+fn put_record(o: &mut Out, r: Record) {
+    put(&mut o, r.height);
+    put_qc(&mut o, r.parent);
+    if r.prop_some {
+        put(&mut o, 1);
+        put(&mut o, r.prop_view);
+        put(&mut o, r.prop_bh);
+        put_tc(&mut o, r.prop_justify);
+    } else {
+        put(&mut o, 0);
+    }
+    put_bool(&mut o, r.prop_sig);
+    if r.prep_some {
+        put(&mut o, 1);
+        put(&mut o, r.prep_view);
+        put(&mut o, r.prep_bh);
+        put(&mut o, r.prep_res);
+    } else {
+        put(&mut o, 0);
+    }
+    put_bool(&mut o, r.prep_sig);
+    if r.tmo_some {
+        put(&mut o, 1);
+        put(&mut o, r.tmo_view);
+        put_qc(&mut o, r.tmo_high);
+    } else {
+        put(&mut o, 0);
+    }
+    put_qc(&mut o, r.lock);
+    put_tc(&mut o, r.high_tc);
+}
+
+/// Message bodies (the word after Send/Broadcast recipients).
+fn msg_vote(o: &mut Out, v: Vote) {
+    put(&mut o, 1);
+    put_bool(&mut o, v.commit);
+    put(&mut o, v.height);
+    put(&mut o, v.view);
+    put(&mut o, v.bh);
+    put(&mut o, v.res);
+    put(&mut o, v.signer as u64);
+}
+
+fn msg_tmo(o: &mut Out, t: Tmo) {
+    put(&mut o, 3);
+    put(&mut o, t.height);
+    put(&mut o, t.view);
+    put_qc(&mut o, t.high);
+    put(&mut o, t.signer as u64);
+}
+
+fn msg_prop(o: &mut Out, p: Prop) {
+    put(&mut o, 0);
+    put(&mut o, p.height);
+    put(&mut o, p.view);
+    put(&mut o, p.bh);
+    put_tc(&mut o, p.justify);
+    put_qc(&mut o, p.parent);
+    put_header(&mut o, p.header);
+}
+
+// ---------------------------------------------------------------------------------------
+// Topology (Rust `topology.rs`). The epoch permutation is an input; the demoted set, the
+// first leader and every round order are computed here.
+
+fn modulo(value: u64, n: usize) -> usize {
+    let n64 = if n == 0 { 1u64 } else { n as u64 };
+    (value % n64) as usize
+}
+
+fn topo_empty() -> Topo {
+    Topo {
+        height: u64::MAX,
+        n: 1,
+        perm: [0u32; 32],
+        pos: [0usize; 32],
+        dem: [false; 32],
+        nd: [0u32; 32],
+        na: 1,
+        k0: 0,
+    }
+}
+
+fn topo_from(perm: [u32; 32], n: usize, height: u64, demoted: Keys) -> Topo {
+    let mut t = topo_empty();
+    if n == 0 || n > 32 {
+        return t;
+    }
+    t.height = height;
+    t.n = n;
+    t.perm = perm;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let m = perm[i] as usize;
+        if m < 32 {
+            t.pos[m] = i;
+        }
+        i += 1;
+    }
+    let f = f_of(n);
+    let mut kept: usize = 0;
+    let mut d: usize = 0;
+    while d < demoted.n && d < 64
+        decreases 64 - d
+    {
+        if kept == f {
+            d = 64;
+        } else {
+            let m = demoted.k[d] as usize;
+            if m < 32 && !t.dem[m] {
+                t.dem[m] = true;
+                kept += 1;
+            }
+            d += 1;
+        }
+    }
+    t.na = 0;
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        let m = perm[i] as usize;
+        if m < 32 && !t.dem[m] {
+            t.nd[t.na] = perm[i];
+            t.na += 1;
+        }
+        i += 1;
+    }
+    let anchor = modulo(height, n);
+    let mut first: u32 = perm[0];
+    let mut step: usize = 0;
+    while step < n
+        decreases n - step
+    {
+        let m = perm[(anchor + step) % n];
+        if (m as usize) < 32 && !t.dem[m as usize] {
+            first = m;
+            step = n;
+        } else {
+            step += 1;
+        }
+    }
+    i = 0;
+    while i < t.na
+        decreases 32 - i
+    {
+        if t.nd[i] == first {
+            t.k0 = i;
+        }
+        i += 1;
+    }
+    t
+}
+
+fn leader(t: Topo, view: u64) -> u32 {
+    let a = if t.na == 0 { 1usize } else { t.na };
+    t.nd[(t.k0 + modulo(view, a)) % a]
+}
+
+fn round_order(t: Topo, view: u64) -> Keys {
+    let mut order = no_keys();
+    let n = t.n;
+    let l = leader(t, view) as usize;
+    let start = if l < 32 { t.pos[l] } else { 0 };
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let m = t.perm[(start + i) % n];
+        if !t.dem[m as usize] {
+            keys_push(&mut order, m);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        let m = t.perm[(start + i) % n];
+        if t.dem[m as usize] {
+            keys_push(&mut order, m);
+        }
+        i += 1;
+    }
+    order
+}
+
+fn proxy_tail(t: Topo, view: u64) -> u32 {
+    let order = round_order(t, view);
+    let q = q_of(t.n);
+    if q == 0 { order.k[0] } else { order.k[q - 1] }
+}
+
+fn order_pos(t: Topo, view: u64, m: u32) -> usize {
+    let order = round_order(t, view);
+    let mut i: usize = 0;
+    while i < order.n && i < 64
+        decreases 64 - i
+    {
+        if order.k[i] == m {
+            return i;
+        }
+        i += 1;
+    }
+    64
+}
+
+fn in_set_a(t: Topo, view: u64, m: u32) -> bool {
+    order_pos(t, view, m) < q_of(t.n)
+}
+
+fn in_set_b(t: Topo, view: u64, m: u32) -> bool {
+    let p = order_pos(t, view, m);
+    p >= q_of(t.n) && p < t.n
+}
+
+fn any_in_set_b(t: Topo, view: u64, signers: u64) -> bool {
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        if signers & bit(m) != 0 && in_set_b(t, view, m) {
+            return true;
+        }
+        m += 1;
+    }
+    false
+}
+
+fn any_outside_set_a(t: Topo, view: u64, signers: u64) -> bool {
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        if signers & bit(m) != 0 && !in_set_a(t, view, m) {
+            return true;
+        }
+        m += 1;
+    }
+    false
+}
+
+fn skipped_leaders(t: Topo, origin_view: u64) -> Keys {
+    let mut out = no_keys();
+    let count = if origin_view < t.na as u64 { origin_view as usize } else { t.na };
+    let mut x: usize = 0;
+    while x < count
+        decreases count - x
+    {
+        keys_push(&mut out, leader(t, x as u64));
+        x += 1;
+    }
+    out
+}
+
+/// `initial_stage`: stage 1 when the parent CommitQC carries a signer outside set A.
+fn initial_stage(parent: Topo, qc: Qc) -> u8 {
+    if !qc.some {
+        return 0;
+    }
+    if any_outside_set_a(parent, qc.view, qc.signers) { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------------------
+// Pacemaker (Rust `pacemaker.rs`).
+
+fn level_cap(t_base: u64, cap: u64) -> u32 {
+    if t_base == 0 {
+        return 0;
+    }
+    let mut num: u64 = t_base;
+    let mut den: u64 = 1;
+    let mut count: u32 = 0;
+    while count < 200
+        decreases 200 - count
+    {
+        if num / den >= cap {
+            return count;
+        }
+        count += 1;
+        if num > u64::MAX / 3 || den > u64::MAX / 2 {
+            return count;
+        }
+        num = num * 3;
+        den = den * 2;
+    }
+    count
+}
+
+fn ceil_log2(x: u64) -> u64 {
+    let mut v = ssub(x, 1);
+    let mut width: u64 = 0;
+    while v > 0
+        decreases v
+    {
+        v = v / 2;
+        width += 1;
+    }
+    width
+}
+
+fn t_req_nominal(l: Local, p: Params, n: usize) -> u64 {
+    let f = f_of(n) as u64;
+    let fetch = smul(ceil_log2(sadd(f, 1)), l.fetch_retry);
+    let sigma = sadd(l.rebroadcast, 500);
+    let inner = sadd(sadd(sadd(sadd(sadd(sigma, l.build_timeout), 1500), fetch), p.a_max), p.e_max);
+    sadd(smul(inner, 2), 200)
+}
+
+fn effective_t_max(l: Local, p: Params, n: usize) -> u64 {
+    min64(max64(l.t_max, t_req_nominal(l, p, n)), 1u64 << 40)
+}
+
+fn pm_new(l: Local, t_max_eff: u64) -> Pm {
+    let eff = min64(t_max_eff, 1u64 << 40);
+    Pm {
+        t_base: l.t_base,
+        t_max_eff: eff,
+        level_cap: level_cap(l.t_base, eff),
+        start_cap: l.start_cap,
+        decay_after: l.decay_after,
+        start_level: 0,
+        fast_streak: 0,
+        exec_some: false,
+        exec_ms: 0,
+        lat_some: false,
+        lat: 0,
+        qc_lat: 250,
+    }
+}
+
+fn pm_level(pm: Pm, view: u64) -> u32 {
+    let sum = sadd(pm.start_level as u64, view);
+    let cap = pm.level_cap as u64;
+    (if sum < cap { sum } else { cap }) as u32
+}
+
+fn pm_view_timeout(pm: Pm, view: u64) -> u64 {
+    view_timeout(pm.t_base, pm.t_max_eff, pm_level(pm, view))
+}
+
+fn pm_t_retx(pm: Pm, view: u64) -> u64 {
+    let upper = pm_view_timeout(pm, view) / 2 / 2;
+    max64(min64(smul(pm.qc_lat, 3), upper), 50)
+}
+
+fn ewma(prev: u64, sample: u64) -> u64 {
+    if sample >= prev { prev + (sample - prev) / 8 } else { prev - (prev - sample) / 8 }
+}
+
+fn retransmit_spacing(k: u32, t_retx: u64, cap: u64) -> u64 {
+    let shift = if k > 0 { k - 1 } else { 0 };
+    if shift >= 64 {
+        return cap;
+    }
+    let value = t_retx <<% shift;
+    let back = value >> shift;
+    let spaced = if back == t_retx { value } else { u64::MAX };
+    min64(spaced, cap)
+}
+
+fn exec_retry_delay(attempt: u32, cap: u64) -> u64 {
+    let k = if attempt < u32::MAX { attempt + 1 } else { attempt };
+    retransmit_spacing(k, 100, cap)
+}
+
+fn pm_record_qc_latency(pm: &mut Pm, sample: u64) {
+    let capped = min64(sample, smul(pm.qc_lat, 2));
+    pm.qc_lat = ewma(pm.qc_lat, capped);
+}
+
+fn pm_record_commit_latency(pm: &mut Pm, sample: u64) {
+    if pm.lat_some {
+        pm.lat = ewma(pm.lat, sample);
+    } else {
+        pm.lat = sample;
+        pm.lat_some = true;
+    }
+}
+
+fn pm_record_exec(pm: &mut Pm, ms: u64) {
+    if pm.exec_some {
+        pm.exec_ms = max64(pm.exec_ms, ms);
+    } else {
+        pm.exec_ms = ms;
+        pm.exec_some = true;
+    }
+}
+
+fn pm_on_commit(pm: &mut Pm, commit_view: u64, view_ms_some: bool, view_ms: u64) {
+    let half = view_timeout(pm.t_base, pm.t_max_eff, pm.start_level) / 2;
+    let slow_exec = pm.exec_some && pm.exec_ms > half;
+    let slow_view = view_ms_some && view_ms > half;
+    pm.exec_some = false;
+    if slow_exec || slow_view {
+        let raised = if pm.start_level < u32::MAX { pm.start_level + 1 } else { pm.start_level };
+        pm.start_level = if raised < pm.start_cap { raised } else { pm.start_cap };
+        pm.fast_streak = 0;
+        return;
+    }
+    if commit_view == 0 {
+        if pm.fast_streak < u32::MAX {
+            pm.fast_streak += 1;
+        }
+        if pm.fast_streak >= pm.decay_after {
+            pm.fast_streak = 0;
+            if pm.start_level > 0 {
+                pm.start_level -= 1;
+            }
+        }
+    }
+}
+
+fn anchor(s: &Core) -> u64 {
+    let allowance = if s.view == 0 {
+        sadd(s.params.payload_retry, s.local.build_timeout)
+    } else {
+        s.local.build_timeout
+    };
+    let entered = sadd(s.t_enter, allowance);
+    if s.t_prop_some { min64(entered, s.t_prop) } else { entered }
+}
+
+// ---------------------------------------------------------------------------------------
+// Configurations, roles and recipients.
+
+fn config_ready(s: &Core, h: u64) -> bool {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.cf_used[i] && s.cf_h[i] == h {
+            return s.cf_ready[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+fn config_known(s: &Core, h: u64) -> bool {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.cf_used[i] && s.cf_h[i] == h {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn config_insert(s: &mut Core, o: &mut Out, h: u64, ready: bool) {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.cf_used[i] && s.cf_h[i] == h {
+            s.cf_ready[i] = ready;
+            return;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if !s.cf_used[i] {
+            s.cf_used[i] = true;
+            s.cf_h[i] = h;
+            s.cf_ready[i] = ready;
+            return;
+        }
+        i += 1;
+    }
+    unsupported(&mut o, U_CAPACITY, 1);
+}
+
+fn config_retain_from(s: &mut Core, floor: u64) {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.cf_used[i] && s.cf_h[i] < floor {
+            s.cf_used[i] = false;
+        }
+        i += 1;
+    }
+}
+
+fn epoch_contains(s: &Core, h: u64) -> bool {
+    s.epoch_first <= h && h <= s.epoch_last && s.epoch_first < s.epoch_last
+}
+
+fn is_local(s: &Core, m: u32) -> bool {
+    s.member && s.member_index == m
+}
+
+fn signer_ok(s: &Core) -> bool {
+    s.me_some && s.me_signs && !s.awaiting
+}
+
+fn my_index_is(s: &Core, m: u32) -> bool {
+    s.me_some && s.me_index == m
+}
+
+fn same_height(s: &Core, h0: u64) -> bool {
+    s.height == h0 && !s.awaiting && !s.halted
+}
+
+fn has_pqc_of_view(s: &Core) -> bool {
+    s.high_pqc.some && s.high_pqc.view == s.view
+}
+
+fn members_except_me(s: &Core) -> Keys {
+    let mut out = no_keys();
+    let mut m: u32 = 0;
+    while (m as usize) < s.n && m < 32
+        decreases 32 - m
+    {
+        if !is_local(&s, m) {
+            keys_push(&mut out, m);
+        }
+        m += 1;
+    }
+    out
+}
+
+fn recipients_of(s: &Core, view: u64) -> Keys {
+    let order = round_order(s.topo, view);
+    let mut out = no_keys();
+    let mut i: usize = 0;
+    while i < order.n && i < 64
+        decreases 64 - i
+    {
+        if !is_local(&s, order.k[i]) {
+            keys_push(&mut out, order.k[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn signer_keys(s: &Core, q: Qc) -> Keys {
+    let mut out = no_keys();
+    if !config_ready(&s, q.height) {
+        return out;
+    }
+    let mut m: u32 = 0;
+    while (m as usize) < s.n && m < 32
+        decreases 32 - m
+    {
+        if q.signers & bit(m) != 0 {
+            keys_push(&mut out, m);
+        }
+        m += 1;
+    }
+    out
+}
+
+fn local_fault(o: &mut Out, kind: u64, a: u64, b: u64) {
+    begin(&mut o, A_FAULT);
+    put(&mut o, kind);
+    if kind == 2 {
+        put(&mut o, a);
+        put(&mut o, b);
+    } else if kind == 3 || kind == 5 || kind == 6 || kind == 7 {
+        put(&mut o, a);
+    }
+    finish(&mut o);
+}
+
+fn halt(s: &mut Core, o: &mut Out, code: u64, h: u64) {
+    if !s.halted {
+        s.halted = true;
+        begin(&mut o, A_HALT);
+        put(&mut o, code);
+        put(&mut o, h);
+        finish(&mut o);
+    }
+}
+
+fn persist(s: &mut Core, o: &mut Out) {
+    if s.safety.some {
+        s.safety.lock = s.high_pqc;
+        s.safety.high_tc = s.high_tc;
+        let r = s.safety;
+        s.persisted = r;
+        begin(&mut o, A_PERSIST);
+        put_record(&mut o, r);
+        finish(&mut o);
+    }
+}
+
+fn send_vote(s: &Core, o: &mut Out, to: u32, v: Vote) {
+    if is_local(&s, to) {
+        return;
+    }
+    check_vote_covered(&s, &mut o, v);
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    msg_vote(&mut o, v);
+    finish(&mut o);
+}
+
+fn broadcast_vote(s: &Core, o: &mut Out, to: Keys, v: Vote) {
+    if to.n == 0 {
+        return;
+    }
+    check_vote_covered(&s, &mut o, v);
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    msg_vote(&mut o, v);
+    finish(&mut o);
+}
+
+fn check_vote_covered(s: &Core, o: &mut Out, v: Vote) {
+    let own = s.me_some && v.signer == s.me_index;
+    let covered = if v.commit {
+        covers_commit(s.persisted, v.view, v.bh)
+    } else {
+        covers_prepare(s.persisted, v.view, v.bh, v.res)
+    };
+    if own && !covered {
+        unsupported(&mut o, U_PERSIST, v.view);
+    }
+}
+
+fn send_qc(s: &Core, o: &mut Out, to: u32, q: Qc) {
+    if is_local(&s, to) {
+        return;
+    }
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    put(&mut o, 2);
+    put_qc(&mut o, q);
+    finish(&mut o);
+}
+
+fn broadcast_qc(o: &mut Out, to: Keys, q: Qc) {
+    if to.n == 0 {
+        return;
+    }
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    put(&mut o, 2);
+    put_qc(&mut o, q);
+    finish(&mut o);
+}
+
+fn broadcast_tmo(s: &Core, o: &mut Out, to: Keys, t: Tmo) {
+    if to.n == 0 {
+        return;
+    }
+    if !covers_timeout(s.persisted, t.view) {
+        unsupported(&mut o, U_PERSIST, t.view);
+    }
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    msg_tmo(&mut o, t);
+    finish(&mut o);
+}
+
+fn send_tc(s: &Core, o: &mut Out, to: u32, t: Tc) {
+    if is_local(&s, to) {
+        return;
+    }
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    put(&mut o, 4);
+    put_tc(&mut o, t);
+    finish(&mut o);
+}
+
+fn check_prop_covered(s: &Core, o: &mut Out, p: Prop) {
+    if !covers_proposal(s.persisted, p.view, p.bh) {
+        unsupported(&mut o, U_PERSIST, p.view);
+    }
+}
+
+fn send_prop(s: &Core, o: &mut Out, to: u32, p: Prop) {
+    if is_local(&s, to) {
+        return;
+    }
+    check_prop_covered(&s, &mut o, p);
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    msg_prop(&mut o, p);
+    finish(&mut o);
+}
+
+fn broadcast_prop(s: &Core, o: &mut Out, to: Keys, p: Prop) {
+    if to.n == 0 {
+        return;
+    }
+    check_prop_covered(&s, &mut o, p);
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    msg_prop(&mut o, p);
+    finish(&mut o);
+}
+
+fn disseminate(o: &mut Out, peers: Keys, bh: u64) {
+    begin(&mut o, A_DISSEMINATE);
+    put_keys(&mut o, peers);
+    put(&mut o, bh);
+    finish(&mut o);
+}
+
+// ---------------------------------------------------------------------------------------
+// Status messages (Rust `intake.rs`).
+
+fn pool_any_in_view(s: &Core, view: u64) -> bool {
+    let mut slot: usize = 0;
+    while slot < 8
+        decreases 8 - slot
+    {
+        if s.pl_used[slot] && s.pl_view[slot] == view {
+            let mut m: usize = 0;
+            while m < 32
+                decreases 32 - m
+            {
+                if s.pv_some[slot * 32 + m] {
+                    return true;
+                }
+                m += 1;
+            }
+        }
+        slot += 1;
+    }
+    false
+}
+
+fn proposal_evidence(s: &Core) -> bool {
+    if s.manifest_hint || pool_any_in_view(&s, s.view) || has_pqc_of_view(&s) {
+        return true;
+    }
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        if s.pe_known[m] && s.pe_h[m] == s.height && s.pe_v[m] == s.view && s.pe_ph_some[m] {
+            return true;
+        }
+        m += 1;
+    }
+    false
+}
+
+fn wants_proposal(s: &Core) -> bool {
+    if s.awaiting || s.halted || s.held.some {
+        return false;
+    }
+    if my_index_is(&s, leader(s.topo, s.view)) {
+        return false;
+    }
+    s.late_entry || proposal_evidence(&s)
+}
+
+/// The Status message body, with an optional echo (nonce, key).
+fn put_status(s: &Core, o: &mut Out, echo: bool, echo_nonce: u64) {
+    let current = !s.awaiting;
+    put(&mut o, 5);
+    put(&mut o, sadd(s.tip.height, 1));
+    put(&mut o, if current { s.view } else { 0 });
+    put_qc(&mut o, s.tip.qc);
+    put_qc(&mut o, if current { s.high_pqc } else { no_qc() });
+    put_tc(&mut o, if current { s.high_tc } else { no_tc() });
+    if current && s.held.some {
+        put(&mut o, 1);
+        put(&mut o, s.held.bh);
+    } else {
+        put(&mut o, 0);
+    }
+    put_bool(&mut o, wants_proposal(&s));
+    if s.unanchored {
+        put(&mut o, 1);
+        put(&mut o, s.nonce);
+    } else {
+        put(&mut o, 0);
+    }
+    if echo {
+        put(&mut o, 1);
+        put(&mut o, echo_nonce);
+        put(&mut o, s.member_index as u64);
+    } else {
+        put(&mut o, 0);
+    }
+}
+
+fn send_status(s: &Core, o: &mut Out, to: u32) {
+    if is_local(&s, to) {
+        return;
+    }
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    put_status(&s, &mut o, false, 0);
+    finish(&mut o);
+}
+
+fn broadcast_status_to(s: &Core, o: &mut Out, to: Keys) {
+    if to.n == 0 {
+        return;
+    }
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    put_status(&s, &mut o, false, 0);
+    finish(&mut o);
+}
+
+fn peer_touch(s: &mut Core, m: u32) {
+    if m < 32 {
+        let i = m as usize;
+        s.pe_known[i] = true;
+    }
+}
+
+fn reply_status(s: &mut Core, o: &mut Out, to: u32) {
+    if to >= 32 {
+        return;
+    }
+    let i = to as usize;
+    let now = s.now;
+    peer_touch(&mut s, to);
+    if s.pe_replied_some[i] && now < sadd(s.pe_replied_at[i], s.local.rebroadcast) {
+        return;
+    }
+    s.pe_replied_some[i] = true;
+    s.pe_replied_at[i] = now;
+    send_status(&s, &mut o, to);
+}
+
+// ---------------------------------------------------------------------------------------
+// Blocks, executions and wants.
+
+fn find_block(s: &Core, bh: u64) -> usize {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.bl_used[i] && s.bl_bh[i] == bh {
+            return i;
+        }
+        i += 1;
+    }
+    16
+}
+
+fn has_block(s: &Core, bh: u64) -> bool {
+    find_block(&s, bh) < 16
+}
+
+fn block_header(s: &Core, i: usize) -> Header {
+    let mut h = no_header();
+    if i >= 16 {
+        return h;
+    }
+    h.some = true;
+    h.bh = s.bl_bh[i];
+    h.height = s.bl_height[i];
+    h.view = s.bl_view[i];
+    h.proposer = s.bl_proposer[i];
+    h.parent = s.bl_parent[i];
+    h.parent_res = s.bl_parent_res[i];
+    h.payload = s.bl_payload[i];
+    h.len = s.bl_len[i];
+    h.cw = s.bl_cw[i];
+    h.avail = s.bl_avail[i];
+    h.nskip = s.bl_nskip[i];
+    let mut k: usize = 0;
+    while k < h.nskip && k < 32
+        decreases 32 - k
+    {
+        h.skip[k] = s.bl_skip[i * 32 + k];
+        k += 1;
+    }
+    h.epoch = s.bl_epoch[i];
+    h
+}
+
+/// `put_body`: store a body once, emitting StoreBody, and drop its want.
+fn put_body(s: &mut Core, o: &mut Out, h: Header) {
+    if has_block(&s, h.bh) {
+        return;
+    }
+    begin(&mut o, A_STORE);
+    put(&mut o, h.bh);
+    finish(&mut o);
+    want_remove(&mut s, h.bh);
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if !s.bl_used[i] {
+            s.bl_used[i] = true;
+            s.bl_bh[i] = h.bh;
+            s.bl_height[i] = h.height;
+            s.bl_view[i] = h.view;
+            s.bl_proposer[i] = h.proposer;
+            s.bl_parent[i] = h.parent;
+            s.bl_parent_res[i] = h.parent_res;
+            s.bl_payload[i] = h.payload;
+            s.bl_len[i] = h.len;
+            s.bl_cw[i] = h.cw;
+            s.bl_avail[i] = h.avail;
+            s.bl_nskip[i] = h.nskip;
+            let mut k: usize = 0;
+            while k < 32
+                decreases 32 - k
+            {
+                s.bl_skip[i * 32 + k] = h.skip[k];
+                k += 1;
+            }
+            s.bl_epoch[i] = h.epoch;
+            return;
+        }
+        i += 1;
+    }
+    unsupported(&mut o, U_CAPACITY, 2);
+}
+
+fn needed(s: &Core, bh: u64, keep_tc_block: bool) -> bool {
+    let mut i: usize = 0;
+    while i < s.pa_len && i < 16
+        decreases 16 - i
+    {
+        if s.pa_bh[(s.pa_start + i) % 16] == bh {
+            return true;
+        }
+        i += 1;
+    }
+    if s.awaiting {
+        return false;
+    }
+    if s.held.some && s.held.bh == bh {
+        return true;
+    }
+    if s.resend_some && s.resend_bh == bh {
+        return true;
+    }
+    if s.high_pqc.some && s.high_pqc.bh == bh {
+        return true;
+    }
+    (keep_tc_block || s.repropose)
+        && s.high_tc.some
+        && s.high_tc.high.some
+        && s.high_tc.high.bh == bh
+}
+
+fn prune_bodies(s: &mut Core) {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.bl_used[i] && !needed(&s, s.bl_bh[i], true) {
+            s.bl_used[i] = false;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.wa_used[i] && !needed(&s, s.wa_bh[i], false) {
+            s.wa_used[i] = false;
+        }
+        i += 1;
+    }
+}
+
+fn find_exec(s: &Core, bh: u64) -> usize {
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.ex_used[i] && s.ex_bh[i] == bh {
+            return i;
+        }
+        i += 1;
+    }
+    16
+}
+
+fn exec_slot(s: &mut Core, o: &mut Out, bh: u64) -> usize {
+    let found = find_exec(&s, bh);
+    if found < 16 {
+        return found;
+    }
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if !s.ex_used[i] {
+            s.ex_used[i] = true;
+            s.ex_bh[i] = bh;
+            return i;
+        }
+        i += 1;
+    }
+    unsupported(&mut o, U_CAPACITY, 3);
+    16
+}
+
+fn exec_valid_result(s: &Core, bh: u64) -> u64 {
+    let i = find_exec(&s, bh);
+    if i < 16 { s.ex_res[i] } else { 0 }
+}
+
+fn exec_state_is(s: &Core, bh: u64, state: u8) -> bool {
+    let i = find_exec(&s, bh);
+    i < 16 && s.ex_state[i] == state
+}
+
+fn record_pending_exec(s: &mut Core, bh: u64) {
+    let i = find_exec(&s, bh);
+    if i < 16 && s.ex_state[i] == X_PENDING {
+        let elapsed = ssub(s.now, s.ex_since[i]);
+        pm_record_exec(&mut s.pm, elapsed);
+    }
+}
+
+/// Certified results for a block: the held proposal's TC-justified expectation and the
+/// lock's result (Rust `certified_results`).
+fn certified_count(s: &Core, bh: u64) -> usize {
+    let mut count: usize = 0;
+    if s.held.some && s.held.bh == bh && s.held_expected_some {
+        count += 1;
+    }
+    if s.high_pqc.some && s.high_pqc.bh == bh {
+        count += 1;
+    }
+    count
+}
+
+fn certified_conflicts(s: &Core, bh: u64, value: u64) -> bool {
+    if s.held.some && s.held.bh == bh && s.held_expected_some && s.held_expected != value {
+        return true;
+    }
+    s.high_pqc.some && s.high_pqc.bh == bh && s.high_pqc.res != value
+}
+
+fn request_exec(s: &mut Core, o: &mut Out, bh: u64, attempt: u32) {
+    if !has_block(&s, bh) {
+        let i = find_exec(&s, bh);
+        if i < 16 {
+            s.ex_used[i] = false;
+        }
+        return;
+    }
+    let req = s.next_req;
+    s.next_req = sadd(s.next_req, 1);
+    let slot = exec_slot(&mut s, &mut o, bh);
+    if slot >= 16 {
+        return;
+    }
+    s.ex_state[slot] = X_PENDING;
+    s.ex_since[slot] = s.now;
+    s.ex_req[slot] = req;
+    s.ex_attempt[slot] = attempt;
+    let certified = certified_count(&s, bh) > 0;
+    begin(&mut o, A_EXECUTE);
+    put(&mut o, bh);
+    put(&mut o, req);
+    put_bool(&mut o, certified);
+    finish(&mut o);
+}
+
+/// `discard_exec`: keep only the listed executions; announce the kept set in hash order.
+fn discard_exec(s: &mut Core, o: &mut Out, keep: Keys2) {
+    let k = sort_dedup(keep);
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.ex_used[i] && !keys2_has(k, s.ex_bh[i]) {
+            let bh = s.ex_bh[i];
+            record_pending_exec(&mut s, bh);
+            s.ex_used[i] = false;
+        }
+        i += 1;
+    }
+    begin(&mut o, A_DISCARD);
+    put(&mut o, s.height);
+    put(&mut o, k.n as u64);
+    i = 0;
+    while i < k.n && i < 8
+        decreases 8 - i
+    {
+        put(&mut o, k.v[i]);
+        i += 1;
+    }
+    finish(&mut o);
+}
+
+fn find_want(s: &Core, bh: u64) -> usize {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.wa_used[i] && s.wa_bh[i] == bh {
+            return i;
+        }
+        i += 1;
+    }
+    8
+}
+
+fn want_remove(s: &mut Core, bh: u64) {
+    let i = find_want(&s, bh);
+    if i < 8 {
+        s.wa_used[i] = false;
+    }
+}
+
+fn want_count(s: &Core) -> usize {
+    let mut count: usize = 0;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.wa_used[i] {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn want_has_source(s: &Core, w: usize, m: u32) -> bool {
+    let mut i: usize = 0;
+    while i < s.wa_nsrc[w] && i < 40
+        decreases 40 - i
+    {
+        if s.wa_src[w * 40 + i] == m {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn want_add_source(s: &mut Core, w: usize, m: u32) {
+    let limit = s.n + 8;
+    if !want_has_source(&s, w, m) && s.wa_nsrc[w] < limit && s.wa_nsrc[w] < 40 {
+        let at = w * 40 + s.wa_nsrc[w];
+        s.wa_src[at] = m;
+        s.wa_nsrc[w] += 1;
+    }
+}
+
+fn want(s: &mut Core, o: &mut Out, bh: u64, height: u64, sources: Keys) {
+    if has_block(&s, bh) {
+        return;
+    }
+    let existing = find_want(&s, bh);
+    if existing < 8 {
+        let mut i: usize = 0;
+        while i < sources.n && i < 64
+            decreases 64 - i
+        {
+            want_add_source(&mut s, existing, sources.k[i]);
+            i += 1;
+        }
+        return;
+    }
+    if want_count(&s) >= 5 {
+        return;
+    }
+    let mut w: usize = 0;
+    while w < 8 && s.wa_used[w]
+        decreases 8 - w
+    {
+        w += 1;
+    }
+    if w >= 8 {
+        return;
+    }
+    s.wa_used[w] = true;
+    s.wa_bh[w] = bh;
+    s.wa_h[w] = height;
+    s.wa_nsrc[w] = 0;
+    s.wa_cursor[w] = 0;
+    s.wa_attempt[w] = 0;
+    s.wa_next[w] = s.now;
+    let mut i: usize = 0;
+    while i < sources.n && i < 64
+        decreases 64 - i
+    {
+        let m = sources.k[i];
+        if !is_local(&s, m) {
+            want_add_source(&mut s, w, m);
+        }
+        i += 1;
+    }
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        let p = m as usize;
+        if s.pe_known[p] && s.pe_ph_some[p] && s.pe_ph[p] == bh && !is_local(&s, m) {
+            want_add_source(&mut s, w, m);
+        }
+        m += 1;
+    }
+    fetch(&mut s, &mut o, bh);
+}
+
+fn fetch(s: &mut Core, o: &mut Out, bh: u64) {
+    let w = find_want(&s, bh);
+    if w >= 8 {
+        return;
+    }
+    let len = s.wa_nsrc[w];
+    let shift = s.wa_attempt[w] as u64 + 1;
+    let wide: usize = if shift >= 63 { len } else { (1u64 << (shift as u32)) as usize };
+    let count = if wide < len { wide } else { len };
+    let cursor = s.wa_cursor[w];
+    let mut peers = no_keys();
+    let modulus = if len == 0 { 1usize } else { len };
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let at = (cursor + i) % modulus;
+        if at < len {
+            keys_push(&mut peers, s.wa_src[w * 40 + at]);
+        }
+        i += 1;
+    }
+    s.wa_cursor[w] = if len == 0 { 0 } else { (cursor + count) % len };
+    if s.wa_attempt[w] < u32::MAX {
+        s.wa_attempt[w] += 1;
+    }
+    s.wa_next[w] = sadd(s.now, s.local.fetch_retry);
+    let height = s.wa_h[w];
+    if !config_ready(&s, height) || !epoch_contains(&s, height) {
+        return;
+    }
+    begin(&mut o, A_FETCH);
+    put(&mut o, height);
+    put(&mut o, bh);
+    put_keys(&mut o, peers);
+    finish(&mut o);
+}
+
+// ---------------------------------------------------------------------------------------
+// Vote pools (Rust `votes.rs::Pools`): slots per (view, kind), seats per slot.
+
+fn pool_find(s: &Core, view: u64, commit: bool) -> usize {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.pl_used[i] && s.pl_view[i] == view && s.pl_commit[i] == commit {
+            return i;
+        }
+        i += 1;
+    }
+    8
+}
+
+fn pool_get(s: &Core, view: u64, commit: bool, signer: u32) -> Vote {
+    let mut v = no_vote();
+    let slot = pool_find(&s, view, commit);
+    if slot >= 8 || signer >= 32 {
+        return v;
+    }
+    let at = slot * 32 + signer as usize;
+    if s.pv_some[at] {
+        v.some = true;
+        v.commit = commit;
+        v.height = s.height;
+        v.view = view;
+        v.bh = s.pv_bh[at];
+        v.res = s.pv_res[at];
+        v.signer = signer;
+    }
+    v
+}
+
+fn pool_put(s: &mut Core, o: &mut Out, v: Vote) {
+    if v.signer as usize >= s.n || v.signer >= 32 {
+        return;
+    }
+    let mut slot = pool_find(&s, v.view, v.commit);
+    if slot >= 8 {
+        let mut i: usize = 0;
+        while i < 8 && s.pl_used[i]
+            decreases 8 - i
+        {
+            i += 1;
+        }
+        if i >= 8 {
+            unsupported(&mut o, U_CAPACITY, 4);
+            return;
+        }
+        slot = i;
+        s.pl_used[slot] = true;
+        s.pl_view[slot] = v.view;
+        s.pl_commit[slot] = v.commit;
+        let mut m: usize = 0;
+        while m < 32
+            decreases 32 - m
+        {
+            s.pv_some[slot * 32 + m] = false;
+            m += 1;
+        }
+    }
+    let at = slot * 32 + v.signer as usize;
+    s.pv_some[at] = true;
+    s.pv_bh[at] = v.bh;
+    s.pv_res[at] = v.res;
+}
+
+fn pool_matching(s: &Core, view: u64, commit: bool, bh: u64, res: u64) -> u64 {
+    let slot = pool_find(&s, view, commit);
+    let mut bits: u64 = 0;
+    if slot >= 8 {
+        return bits;
+    }
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        let at = slot * 32 + m as usize;
+        if s.pv_some[at] && s.pv_bh[at] == bh && s.pv_res[at] == res {
+            bits = bits | bit(m);
+        }
+        m += 1;
+    }
+    bits
+}
+
+fn pool_signers_in_view(s: &Core, view: u64, except_some: bool, except: u32) -> usize {
+    let mut seen: u64 = 0;
+    let mut slot: usize = 0;
+    while slot < 8
+        decreases 8 - slot
+    {
+        if s.pl_used[slot] && s.pl_view[slot] == view {
+            let mut m: u32 = 0;
+            while m < 32
+                decreases 32 - m
+            {
+                if s.pv_some[slot * 32 + m as usize] && !(except_some && except == m) {
+                    seen = seen | bit(m);
+                }
+                m += 1;
+            }
+        }
+        slot += 1;
+    }
+    seat_count(seen)
+}
+
+fn pool_retain_views(s: &mut Core, lo: u64, hi: u64) {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.pl_used[i] && (s.pl_view[i] < lo || s.pl_view[i] > hi) {
+            s.pl_used[i] = false;
+        }
+        i += 1;
+    }
+}
+
+fn pool_clear(s: &mut Core) {
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        s.pl_used[i] = false;
+        i += 1;
+    }
+}
+
+fn answered_insert(s: &mut Core, view: u64, signer: u32) -> bool {
+    let mut i: usize = 0;
+    while i < s.ans_n && i < 128
+        decreases 128 - i
+    {
+        if s.ans_view[i] == view && s.ans_signer[i] == signer {
+            return false;
+        }
+        i += 1;
+    }
+    if s.ans_n < 128 {
+        s.ans_view[s.ans_n] = view;
+        s.ans_signer[s.ans_n] = signer;
+        s.ans_n += 1;
+    }
+    true
+}
+
+fn answered_retain_from(s: &mut Core, lo: u64) {
+    let mut kept: usize = 0;
+    let mut i: usize = 0;
+    while i < s.ans_n && i < 128
+        decreases 128 - i
+    {
+        if s.ans_view[i] >= lo {
+            s.ans_view[kept] = s.ans_view[i];
+            s.ans_signer[kept] = s.ans_signer[i];
+            kept += 1;
+        }
+        i += 1;
+    }
+    s.ans_n = kept;
+}
+
+// ---------------------------------------------------------------------------------------
+// Timeout slots.
+
+fn timeout_high(s: &Core, i: usize) -> Qc {
+    let mut q = no_qc();
+    if i < 32 && s.th_some[i] {
+        q.some = true;
+        q.commit = false;
+        q.height = s.th_height[i];
+        q.view = s.th_view[i];
+        q.bh = s.th_bh[i];
+        q.res = s.th_res[i];
+        q.signers = s.th_signers[i];
+    }
+    q
+}
+
+fn timeout_store(s: &mut Core, t: Tmo) {
+    let i = t.signer as usize;
+    if i >= 32 {
+        return;
+    }
+    s.to_some[i] = true;
+    s.to_view[i] = t.view;
+    s.th_some[i] = t.high.some;
+    s.th_height[i] = t.high.height;
+    s.th_view[i] = t.high.view;
+    s.th_bh[i] = t.high.bh;
+    s.th_res[i] = t.high.res;
+    s.th_signers[i] = t.high.signers;
+}
+
+fn timeouts_clear(s: &mut Core) {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        s.to_some[i] = false;
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Small sorted sets of hashes.
+
+fn keys2_has(k: Keys2, v: u64) -> bool {
+    let mut i: usize = 0;
+    while i < k.n && i < 8
+        decreases 8 - i
+    {
+        if k.v[i] == v {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn keys2_push(k: &mut Keys2, v: u64) {
+    if k.n < 8 {
+        k.v[k.n] = v;
+        k.n += 1;
+    }
+}
+
+fn sort_dedup(k: Keys2) -> Keys2 {
+    let mut out = Keys2 { n: 0, v: [0u64; 8] };
+    let mut last_some = false;
+    let mut last: u64 = 0;
+    let mut round: usize = 0;
+    while round < 8
+        decreases 8 - round
+    {
+        let mut best_some = false;
+        let mut best: u64 = 0;
+        let mut i: usize = 0;
+        while i < k.n && i < 8
+            decreases 8 - i
+        {
+            let v = k.v[i];
+            if (!last_some || v > last) && (!best_some || v < best) {
+                best_some = true;
+                best = v;
+            }
+            i += 1;
+        }
+        if best_some {
+            keys2_push(&mut out, best);
+            last_some = true;
+            last = best;
+            round += 1;
+        } else {
+            round = 8;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------
+// Leaf steps that never re-enter the dispatcher.
+
+fn verify_qc(s: &Core, q: Qc) -> bool {
+    // Signatures are verified by the trace's honest signers; the structural authority
+    // checks remain: an installed configuration, the epoch, and an exact signer set.
+    config_ready(&s, q.height) && epoch_contains(&s, q.height) && seat_count(q.signers) == q_of(s.n)
+}
+
+fn verify_tc(s: &Core, t: Tc) -> bool {
+    !s.awaiting && t.height == s.height && t.k == q_of(s.n)
+}
+
+fn reset_view(s: &mut Core) {
+    s.t_enter = s.now;
+    s.t_prop_some = false;
+    s.t_body_some = false;
+    s.asked = false;
+    s.manifest_hint = false;
+    s.stage = s.hint;
+    s.t_ready_some = false;
+    s.t_pqc_some = false;
+    s.t_lastvote_some = false;
+    s.rx_some[0] = false;
+    s.rx_some[1] = false;
+    s.build_kind = B_IDLE;
+    s.fb_some = false;
+    s.repropose = false;
+    s.resend_some = false;
+    s.padm_some = false;
+    s.prec_some = false;
+    s.psent_some = false;
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        s.repushed[m] = false;
+        s.req_pushed[m] = false;
+        m += 1;
+    }
+}
+
+fn leader_eligible(s: &Core) -> bool {
+    if !signer_ok(&s) {
+        return false;
+    }
+    let view = s.view;
+    let recorded = s.safety.some && s.safety.prop_some && s.safety.prop_view >= view;
+    leader(s.topo, view) == s.me_index && !(s.tv_some && s.tv >= view) && !recorded
+}
+
+fn record_vote(s: &mut Core, o: &mut Out, commit: bool, bh: u64, res: u64) -> Vote {
+    let mut v = no_vote();
+    if !commit {
+        let retained = s.safety.some
+            && s.safety.prep_some
+            && s.safety.prep_view == s.view
+            && s.safety.prep_bh == bh
+            && s.safety.prep_res == res
+            && s.safety.prep_sig;
+        if !retained {
+            if !exec_state_is(&s, bh, X_VALID) || exec_valid_result(&s, bh) != res {
+                return v;
+            }
+            if !s.safety.some {
+                return v;
+            }
+            s.safety.prep_sig = true;
+            persist(&mut s, &mut o);
+        }
+    }
+    v.some = true;
+    v.commit = commit;
+    v.height = s.height;
+    v.view = s.view;
+    v.bh = bh;
+    v.res = res;
+    v.signer = s.me_index;
+    if commit {
+        s.mine_commit = v;
+    } else {
+        s.mine_prep = v;
+    }
+    s.t_lastvote_some = true;
+    s.t_lastvote = s.now;
+    let t_retx = pm_t_retx(s.pm, s.view);
+    let slot: usize = if commit { 1 } else { 0 };
+    s.rx_some[slot] = true;
+    s.rx_next[slot] = sadd(s.now, retransmit_spacing(1, t_retx, s.local.rebroadcast));
+    s.rx_k[slot] = 1;
+    s.rx_sent[slot] = s.now;
+    v
+}
+
+fn route(s: &Core, o: &mut Out, v: Vote) {
+    if s.stage >= 2 {
+        let to = members_except_me(&s);
+        broadcast_vote(&s, &mut o, to, v);
+        return;
+    }
+    let tail = proxy_tail(s.topo, s.view);
+    if !my_index_is(&s, tail) {
+        send_vote(&s, &mut o, tail, v);
+    }
+}
+
+fn build_timeout(s: &Core, w: u64, high: Qc) -> Tmo {
+    Tmo { some: true, height: s.height, view: w, high: high, signer: s.me_index }
+}
+
+fn request_build(s: &mut Core, o: &mut Out) {
+    if !leader_eligible(&s) {
+        s.build_kind = B_IDLE;
+        return;
+    }
+    let budget = min64(s.params.e_max, s.pm.t_base / 2 / 2);
+    let req = s.next_req;
+    s.next_req = sadd(s.next_req, 1);
+    s.fb_some = true;
+    s.fb_h = s.height;
+    s.fb_v = s.view;
+    s.fb_parent = s.tip.bh;
+    s.fb_parent_res = s.tip.res;
+    s.fb_payload_some = false;
+    s.fb_adm = false;
+    s.fb_auth_some = false;
+    begin(&mut o, A_BUILD_PAYLOAD);
+    put(&mut o, req);
+    put(&mut o, s.height);
+    put(&mut o, s.view);
+    put(&mut o, s.params.max_block_bytes);
+    put(&mut o, min64(budget, 0xffff_ffff));
+    finish(&mut o);
+    s.build_kind = B_REQUESTED;
+    s.build_req = req;
+    s.build_at = sadd(s.now, s.local.build_timeout);
+    s.build_ready = false;
+}
+
+fn wait_for_work(s: &mut Core, o: &mut Out, req: u64, ready: bool, too_large: bool) {
+    s.fb_some = false;
+    if ready && !too_large {
+        request_build(&mut s, &mut o);
+    } else {
+        s.build_kind = B_IDLE_WAIT;
+        s.build_req = req;
+        s.build_at = sadd(s.now, s.params.payload_retry);
+    }
+}
+
+fn request_proposal_admission(s: &mut Core, o: &mut Out, bh: u64) {
+    if s.prec_some && s.prec_bh == bh && s.prec_view == s.view {
+        return;
+    }
+    let req = s.next_req;
+    s.next_req = sadd(s.next_req, 1);
+    s.prec_some = true;
+    s.prec_req = req;
+    s.prec_bh = bh;
+    s.prec_view = s.view;
+    begin(&mut o, A_RECOVER_ADMISSION);
+    put(&mut o, req);
+    put(&mut o, bh);
+    finish(&mut o);
+}
+
+fn flush_pending_apply(s: &mut Core, o: &mut Out) {
+    let mut guard: usize = 0;
+    while s.pa_len > 0 && guard < 16
+        decreases 16 - guard
+    {
+        guard += 1;
+        let front = s.pa_start % 16;
+        let i = find_block(&s, s.pa_bh[front]);
+        if i >= 16 {
+            return;
+        }
+        if s.bl_height[i] != s.pa_h[front]
+            || s.bl_parent[i] != s.pa_parent[front]
+            || s.bl_parent_res[i] != s.pa_parent_res[front] {
+            halt(&mut s, &mut o, 1, 0);
+            return;
+        }
+        let q = Qc {
+            some: true,
+            commit: true,
+            height: s.pa_h[front],
+            view: s.pa_view[front],
+            bh: s.pa_bh[front],
+            res: s.pa_res[front],
+            signers: s.pa_signers[front],
+        };
+        s.pa_start = (s.pa_start + 1) % 16;
+        s.pa_len -= 1;
+        s.bl_used[i] = false;
+        begin(&mut o, A_COMMIT);
+        put(&mut o, q.bh);
+        put_qc(&mut o, q);
+        finish(&mut o);
+    }
+}
+
+fn install_commit(s: &mut Core, o: &mut Out, c: Qc) {
+    let bh = c.bh;
+    let ei = find_exec(&s, bh);
+    let mut exec_ok = false;
+    let mut exec_req_some = false;
+    let mut exec_req: u64 = 0;
+    if ei < 16 && s.ex_state[ei] == X_VALID {
+        exec_ok = s.ex_res[ei] == c.res;
+    } else if ei < 16 && s.ex_state[ei] == X_PENDING {
+        exec_req_some = true;
+        exec_req = s.ex_req[ei];
+    }
+    let sources = signer_keys(&s, c);
+    let prior = s.tip;
+    s.tip = Tip {
+        height: c.height,
+        bh: bh,
+        res: c.res,
+        qc: c,
+        exec_ok: exec_ok,
+        exec_req_some: exec_req_some,
+        exec_req: exec_req,
+        prev_some: true,
+        prev_bh: prior.bh,
+        prev_res: prior.res,
+        prev_qc: prior.qc,
+    };
+    if s.pa_len >= 16 {
+        unsupported(&mut o, U_CAPACITY, 5);
+        return;
+    }
+    let at = (s.pa_start + s.pa_len) % 16;
+    s.pa_h[at] = c.height;
+    s.pa_bh[at] = bh;
+    s.pa_view[at] = c.view;
+    s.pa_res[at] = c.res;
+    s.pa_signers[at] = c.signers;
+    s.pa_parent[at] = prior.bh;
+    s.pa_parent_res[at] = prior.res;
+    s.pa_len += 1;
+    if !has_block(&s, bh) {
+        let h = s.tip.height;
+        want(&mut s, &mut o, bh, h, sources);
+    }
+    flush_pending_apply(&mut s, &mut o);
+}
+
+fn remember_header(s: &mut Core, o: &mut Out, h: Header) {
+    let window = (s.window as usize) + 2;
+    if window > 136 {
+        unsupported(&mut o, U_CAPACITY, 6);
+        return;
+    }
+    if s.rh_len == window {
+        s.rh_start = (s.rh_start + 1) % 136;
+        s.rh_len -= 1;
+    }
+    let at = (s.rh_start + s.rh_len) % 136;
+    s.rh_h[at] = h.height;
+    s.rh_nskip[at] = h.nskip;
+    let mut k: usize = 0;
+    while k < 32
+        decreases 32 - k
+    {
+        s.rh_skip[at * 32 + k] = h.skip[k];
+        k += 1;
+    }
+    s.rh_len += 1;
+}
+
+/// `demoted_set_by`: up to f leaders skipped most recently inside the demotion window.
+fn demoted_set(s: &Core, height: u64) -> Keys {
+    let mut out = no_keys();
+    let lo = max64(ssub(ssub(height, 1), s.window), sadd(s.genesis, 1));
+    if height < 2 {
+        return out;
+    }
+    let hi = height - 2;
+    if lo > hi {
+        return out;
+    }
+    let mut last_some = [false; 32];
+    let mut last = [0u64; 32];
+    let mut i: usize = 0;
+    while i < s.rh_len && i < 136
+        decreases 136 - i
+    {
+        let at = (s.rh_start + i) % 136;
+        let h = s.rh_h[at];
+        if h >= lo && h <= hi {
+            let mut k: usize = 0;
+            while k < s.rh_nskip[at] && k < 32
+                decreases 32 - k
+            {
+                let m = s.rh_skip[at * 32 + k] as usize;
+                if m < s.n && m < 32 {
+                    if !last_some[m] || last[m] < h {
+                        last[m] = h;
+                    }
+                    last_some[m] = true;
+                }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    let f = f_of(s.n);
+    let mut taken: usize = 0;
+    while taken < f
+        decreases f - taken
+    {
+        let mut best: usize = 32;
+        let mut m: usize = 0;
+        while m < 32
+            decreases 32 - m
+        {
+            if last_some[m] && (best == 32 || last[m] > last[best]) {
+                best = m;
+            }
+            m += 1;
+        }
+        if best == 32 {
+            taken = f;
+        } else {
+            keys_push(&mut out, best as u32);
+            last_some[best] = false;
+            taken += 1;
+        }
+    }
+    out
+}
+
+fn topology_of(s: &Core, height: u64) -> Topo {
+    let demoted = demoted_set(&s, height);
+    topo_from(s.perm, s.n, height, demoted)
+}
+
+fn update_t_max(s: &mut Core, o: &mut Out) {
+    let eff = effective_t_max(s.local, s.params, s.n);
+    if eff != s.pm.t_max_eff {
+        let capped = min64(eff, 1u64 << 40);
+        s.pm.t_max_eff = capped;
+        s.pm.level_cap = level_cap(s.pm.t_base, capped);
+    }
+    let t_req = t_req_nominal(s.local, s.params, s.n);
+    if t_req > s.local.t_max && t_req != s.reported_t_req {
+        s.reported_t_req = t_req;
+        local_fault(&mut o, 7, t_req, 0);
+    }
+}
+
+fn fresh_record(s: &Core) -> Record {
+    let mut r = no_record();
+    r.some = true;
+    r.height = s.height;
+    r.parent = s.tip.qc;
+    r
+}
+
+fn select_keys(s: &mut Core) {
+    if !s.member {
+        s.me_some = false;
+        s.safety = no_record();
+        return;
+    }
+    let signs = !s.unanchored && s.height >= s.abstain_below;
+    s.me_some = true;
+    s.me_index = s.member_index;
+    s.me_signs = signs;
+    s.safety = if signs { fresh_record(&s) } else { no_record() };
+}
+
+fn record_matches_tip(s: &Core, r: Record) -> bool {
+    if r.height != s.height || !epoch_contains(&s, r.height) {
+        return false;
+    }
+    if r.parent.some {
+        s.tip.height != s.genesis
+            && r.parent.commit
+            && r.parent.height == s.tip.height
+            && r.parent.bh == s.tip.bh
+            && r.parent.res == s.tip.res
+            && config_ready(&s, r.parent.height)
+            && epoch_contains(&s, r.parent.height)
+    } else {
+        s.tip.height == s.genesis
+    }
+}
+
+/// `take_restore`: the record to resume at the entered height, if any.
+fn take_restore(s: &mut Core, o: &mut Out) -> bool {
+    let h = s.height;
+    if s.restore.some && s.restore.height < h {
+        s.restore = no_record();
+    }
+    if s.restore.some && s.restore.height == h && !record_matches_tip(&s, s.restore) {
+        halt(&mut s, &mut o, 1, 0);
+        return false;
+    }
+    if !signer_ok(&s) {
+        return false;
+    }
+    if s.restore.some && s.restore.height == h {
+        s.taken = s.restore;
+        s.restore = no_record();
+        return true;
+    }
+    false
+}
+
+fn resume_view(r: Record) -> u64 {
+    let mut v: u64 = 0;
+    if r.prop_some {
+        v = max64(v, r.prop_view);
+    }
+    if r.prep_some {
+        v = max64(v, r.prep_view);
+    }
+    if r.tmo_some {
+        v = max64(v, r.tmo_view);
+    }
+    if r.lock.some {
+        v = max64(v, r.lock.view);
+    }
+    if r.high_tc.some {
+        v = max64(v, sadd(r.high_tc.view, 1));
+    }
+    v
+}
+
+fn on_manifest(s: &mut Core, o: &mut Out, mhash: u64, h: Header, valid: bool) {
+    let l = leader(s.topo, s.view);
+    if !s.manifest_hint
+        && !s.awaiting
+        && !s.halted
+        && !s.held.some
+        && !my_index_is(&s, l)
+        && h.height == s.height
+        && h.view == s.view
+        && h.proposer == l
+        && h.parent == s.tip.bh
+        && h.parent_res == s.tip.res
+        && valid {
+        s.manifest_hint = true;
+    }
+    let w = find_want(&s, h.bh);
+    if w >= 8 {
+        return;
+    }
+    if h.height != s.wa_h[w] {
+        return;
+    }
+    let height = s.wa_h[w];
+    if !config_ready(&s, height) || !epoch_contains(&s, height) {
+        return;
+    }
+    begin(&mut o, A_ACQUIRE);
+    put(&mut o, height);
+    put(&mut o, h.bh);
+    put(&mut o, mhash);
+    finish(&mut o);
+}
+
+/// Formation of a TimeoutCert from q timeouts of one view (Rust `crypto::form_tc`): the q
+/// timeouts with the highest reported PrepareQC views (seat order breaks ties) carry the
+/// first one's QC, and the entries are listed in seat order.
+fn form_tc(s: &Core, view: u64) -> Tc {
+    let mut t = no_tc();
+    let q = q_of(s.n);
+    let mut chosen: u64 = 0;
+    let mut first_some = false;
+    let mut first: usize = 0;
+    let mut taken: usize = 0;
+    while taken < q
+        decreases q - taken
+    {
+        let mut best: usize = 32;
+        let mut m: usize = 0;
+        while m < s.n && m < 32
+            decreases 32 - m
+        {
+            if s.to_some[m] && s.to_view[m] == view && chosen & bit(m as u32) == 0 {
+                if best == 32 {
+                    best = m;
+                } else {
+                    let a = s.th_some[m];
+                    let b = s.th_some[best];
+                    let higher = (a && !b) || (a && b && s.th_view[m] > s.th_view[best]);
+                    if higher {
+                        best = m;
+                    }
+                }
+            }
+            m += 1;
+        }
+        if best == 32 {
+            return no_tc();
+        }
+        if !first_some {
+            first_some = true;
+            first = best;
+        }
+        chosen = chosen | bit(best as u32);
+        taken += 1;
+    }
+    t.some = true;
+    t.height = s.height;
+    t.view = view;
+    t.high = timeout_high(&s, first);
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        if chosen & bit(m as u32) != 0 && t.k < 32 {
+            t.signer[t.k] = m as u32;
+            t.hq_some[t.k] = s.th_some[m];
+            t.hq[t.k] = if s.th_some[m] { s.th_view[m] } else { 0 };
+            t.k += 1;
+        }
+        m += 1;
+    }
+    t
+}
+
+/// `justify_defect` and the structural part of `parent_defect` / `header_defect` for an
+/// honest-signature proposal at the current height. Returns true for a defect.
+fn proposal_defect(s: &Core, p: Prop) -> bool {
+    if p.view == 0 && p.justify.some {
+        return true;
+    }
+    if p.view > 0 && !p.justify.some {
+        return true;
+    }
+    false
+}
+
+fn justify_defect(s: &Core, p: Prop) -> bool {
+    if proposal_defect(&s, p) {
+        return true;
+    }
+    if !p.justify.some {
+        return false;
+    }
+    p.justify.height != s.height || sadd(p.justify.view, 1) != p.view || !verify_tc(&s, p.justify)
+}
+
+/// Steps 5 and 6 of Rust `on_proposal` (`parent_defect`, then `header_defect`): the parent
+/// CommitQC, the header context, then either the TC rule (a re-proposal justified by a TC that
+/// carries a PrepareQC) or the fresh-block rules (origin view, proposer, skipped leaders).
+fn parent_header_defect(s: &Core, p: Prop) -> bool {
+    if s.height == sadd(s.genesis, 1) {
+        if p.parent.some {
+            return true;
+        }
+    } else {
+        let q = p.parent;
+        if !q.some {
+            return true;
+        }
+        let verified = q == s.tip.qc || verify_qc(&s, q);
+        if !q.commit
+            || q.height != ssub(s.height, 1)
+            || q.bh != s.tip.bh
+            || q.res != s.tip.res
+            || !verified {
+            return true;
+        }
+    }
+    let h = p.header;
+    if h.height != s.height
+        || h.epoch != s.epoch
+        || h.parent != s.tip.bh
+        || h.parent_res != s.tip.res
+        || h.len > s.params.max_block_bytes
+        || h.len == 0
+        || h.bh != p.bh {
+        return true;
+    }
+    if p.view > 0 && p.justify.some && p.justify.high.some {
+        // Re-proposal: exactly the block of the TC's highest PrepareQC.
+        return !tc_rule_holds(p.view, true, p.justify.high.bh, p.bh);
+    }
+    if h.view != p.view || h.proposer != leader(s.topo, p.view) {
+        return true;
+    }
+    let skipped = skipped_leaders(s.topo, p.view);
+    if skipped.n != h.nskip {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < h.nskip && i < 32
+        decreases 32 - i
+    {
+        if skipped.k[i] != h.skip[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn same_attachments(held: Prop, p: Prop) -> bool {
+    if held.ad_known && p.ad_known {
+        return held.ad == p.ad;
+    }
+    same_tc(held.justify, p.justify) && held.parent == p.parent
+}
+
+// ---------------------------------------------------------------------------------------
+// The dispatcher: every handler that can re-enter another handler.
+
+fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
+    decreases fuel
+{
+    if fuel == 0 {
+        unsupported(&mut o, U_FUEL, c.op as u64);
+        return;
+    }
+    let f = fuel - 1;
+    match c.op {
+        1 => {
+            // pool_insert
+            let x = c.vote;
+            let held = pool_get(&s, x.view, x.commit, x.signer);
+            if held.some {
+                return;
+            }
+            pool_put(&mut s, &mut o, x);
+            let h0 = s.height;
+            let tail = proxy_tail(s.topo, s.view);
+            let me_some = s.me_some;
+            let me = s.me_index;
+            let others = pool_signers_in_view(&s, s.view, me_some, me);
+            if x.view == s.view && s.stage < 2 && !(me_some && me == tail) && others > f_of(s.n) {
+                let mut r = call(OP_RAISE_STAGE);
+                r.a = 2;
+                run(&mut s, &mut o, r, f);
+                if !same_height(&s, h0) {
+                    return;
+                }
+            }
+            let mut t = call(OP_TRY_FORM_QC);
+            t.vote = x;
+            run(&mut s, &mut o, t, f);
+        }
+        2 => {
+            // raise_stage
+            let stage = c.a as u8;
+            if stage <= s.stage || s.awaiting {
+                return;
+            }
+            s.stage = stage;
+            let t_retx = pm_t_retx(s.pm, s.view);
+            let spacing = retransmit_spacing(1, t_retx, s.local.rebroadcast);
+            let prep = if has_pqc_of_view(&s) { no_vote() } else { s.mine_prep };
+            let commit = s.mine_commit;
+            if prep.some {
+                route(&s, &mut o, prep);
+                if s.rx_some[0] {
+                    s.rx_next[0] = sadd(s.now, spacing);
+                    s.rx_k[0] = 1;
+                }
+            }
+            if commit.some {
+                route(&s, &mut o, commit);
+                if s.rx_some[1] {
+                    s.rx_next[1] = sadd(s.now, spacing);
+                    s.rx_k[1] = 1;
+                }
+            }
+            let h0 = s.height;
+            run(&mut s, &mut o, call(OP_TRY_PREPARE), f);
+            if same_height(&s, h0) {
+                run(&mut s, &mut o, call(OP_TRY_COMMIT), f);
+            }
+        }
+        3 => {
+            // try_prepare
+            if !signer_ok(&s) {
+                return;
+            }
+            let view = s.view;
+            if s.tv_some && s.tv >= view {
+                return;
+            }
+            if !s.safety.some || s.mine_prep.some {
+                return;
+            }
+            let current = s.held.some && s.held.view == view;
+            if !current {
+                return;
+            }
+            let bh = s.held.bh;
+            let body = has_block(&s, bh);
+            let valid = exec_state_is(&s, bh, X_VALID);
+            let res = exec_valid_result(&s, bh);
+            let conflicting = certified_conflicts(&s, bh, res);
+            let r = s.safety;
+            let allowed = reservation_allows(
+                r.prep_some,
+                r.prep_view,
+                r.prep_bh,
+                r.prep_res,
+                view,
+                bh,
+                res,
+            );
+            if !may_prepare(current, body, valid, conflicting) || !allowed {
+                return;
+            }
+            if !s.t_ready_some {
+                s.t_ready_some = true;
+                s.t_ready = s.now;
+            }
+            if !in_set_a(s.topo, view, s.me_index) && s.stage < 1 {
+                return;
+            }
+            if !s.safety.prep_some || s.safety.prep_view != view {
+                s.safety.prep_sig = false;
+            }
+            s.safety.prep_some = true;
+            s.safety.prep_view = view;
+            s.safety.prep_bh = bh;
+            s.safety.prep_res = res;
+            persist(&mut s, &mut o);
+            let mut v = call(OP_CAST_VOTE);
+            v.flag = false;
+            v.a = bh;
+            v.b = res;
+            run(&mut s, &mut o, v, f);
+        }
+        4 => {
+            // try_commit
+            if !signer_ok(&s) {
+                return;
+            }
+            let view = s.view;
+            if s.tv_some && s.tv >= view {
+                return;
+            }
+            if s.mine_commit.some || !s.safety.some {
+                return;
+            }
+            if !(s.high_pqc.some && s.high_pqc.view == view) {
+                return;
+            }
+            let bh = s.high_pqc.bh;
+            let res = s.high_pqc.res;
+            if !in_set_a(s.topo, view, s.me_index) && s.stage < 1 {
+                return;
+            }
+            persist(&mut s, &mut o);
+            let mut v = call(OP_CAST_VOTE);
+            v.flag = true;
+            v.a = bh;
+            v.b = res;
+            run(&mut s, &mut o, v, f);
+        }
+        5 => {
+            // cast_vote
+            let v = record_vote(&mut s, &mut o, c.flag, c.a, c.b);
+            if v.some {
+                route(&s, &mut o, v);
+                let mut p = call(OP_POOL_INSERT);
+                p.vote = v;
+                run(&mut s, &mut o, p, f);
+            }
+        }
+        6 => {
+            // try_form_qc
+            let x = c.vote;
+            if !x.commit && s.high_pqc.some && s.high_pqc.view >= x.view {
+                return;
+            }
+            let bits = pool_matching(&s, x.view, x.commit, x.bh, x.res);
+            if !quorum_reached(s.n, seat_count(bits)) {
+                return;
+            }
+            let q = Qc {
+                some: true,
+                commit: x.commit,
+                height: x.height,
+                view: x.view,
+                bh: x.bh,
+                res: x.res,
+                signers: first_seats(bits, q_of(s.n)),
+            };
+            if x.commit {
+                let mut k = call(OP_COMMIT_HEIGHT);
+                k.qc = q;
+                k.a = V_FORMED;
+                run(&mut s, &mut o, k, f);
+            } else {
+                let mut k = call(OP_ON_QC);
+                k.qc = q;
+                k.a = P_FORMED;
+                run(&mut s, &mut o, k, f);
+            }
+        }
+        7 => {
+            // on_qc
+            let q = c.qc;
+            let via = c.a;
+            if q.commit {
+                let mut k = call(OP_COMMIT_HEIGHT);
+                k.qc = q;
+                k.a = if via == P_FORMED { V_FORMED } else { V_QC };
+                run(&mut s, &mut o, k, f);
+                return;
+            }
+            if s.awaiting || q.height != s.height {
+                return;
+            }
+            if via == P_WIRE {
+                if s.high_pqc.some && s.high_pqc.view >= q.view {
+                    return;
+                }
+                if !verify_qc(&s, q) {
+                    return;
+                }
+            }
+            let view = q.view;
+            let bh = q.bh;
+            let sources = signer_keys(&s, q);
+            let set_b_signed = view >= s.view && any_in_set_b(s.topo, view, q.signers);
+            let tail = proxy_tail(s.topo, view);
+            let announce = via == P_FORMED && my_index_is(&s, tail);
+            if raises_lock(s.high_pqc.some, s.high_pqc.view, view) {
+                s.high_pqc = q;
+                prune_bodies(&mut s);
+            }
+            let is_lock = s.high_pqc == q;
+            if via != P_TC && view > s.view {
+                let mut k = call(OP_ADVANCE_TO);
+                k.a = view;
+                k.flag = false;
+                run(&mut s, &mut o, k, f);
+            }
+            if is_lock && !has_block(&s, bh) {
+                let h = s.height;
+                want(&mut s, &mut o, bh, h, sources);
+            }
+            if via == P_TC {
+                return;
+            }
+            if announce {
+                let to = recipients_of(&s, view);
+                broadcast_qc(&mut o, to, q);
+            }
+            if view == s.view {
+                if !s.t_pqc_some {
+                    s.t_pqc_some = true;
+                    s.t_pqc = s.now;
+                }
+                if s.rx_some[0] {
+                    s.rx_some[0] = false;
+                    let sample = ssub(s.now, s.rx_sent[0]);
+                    pm_record_qc_latency(&mut s.pm, sample);
+                }
+                let h0 = s.height;
+                if set_b_signed {
+                    let mut k = call(OP_RAISE_STAGE);
+                    k.a = 1;
+                    run(&mut s, &mut o, k, f);
+                    if !same_height(&s, h0) {
+                        return;
+                    }
+                }
+                run(&mut s, &mut o, call(OP_TRY_COMMIT), f);
+            }
+        }
+        8 => {
+            // commit_height
+            let q = c.qc;
+            let via = c.a;
+            if s.awaiting || !q.commit || q.height != s.height {
+                return;
+            }
+            if via != V_FORMED && !verify_qc(&s, q) {
+                return;
+            }
+            if via == V_FORMED && my_index_is(&s, proxy_tail(s.topo, q.view)) {
+                let to = recipients_of(&s, q.view);
+                broadcast_qc(&mut o, to, q);
+            }
+            let view = q.view;
+            let view_ms_some = s.t_body_some && view == s.view && s.held.some && s.held.bh == q.bh;
+            let view_ms = ssub(s.now, s.t_body);
+            if view == s.view {
+                if s.rx_some[1] {
+                    let sample = ssub(s.now, s.rx_sent[1]);
+                    pm_record_qc_latency(&mut s.pm, sample);
+                }
+                if s.t_prop_some {
+                    let sample = ssub(s.now, s.t_prop);
+                    pm_record_commit_latency(&mut s.pm, sample);
+                }
+            }
+            let late = via == V_STATUS;
+            install_commit(&mut s, &mut o, q);
+            let tip_bh = s.tip.bh;
+            record_pending_exec(&mut s, tip_bh);
+            let mut keep = Keys2 { n: 0, v: [0u64; 8] };
+            keys2_push(&mut keep, tip_bh);
+            discard_exec(&mut s, &mut o, keep);
+            pm_on_commit(&mut s.pm, view, view_ms_some, view_ms);
+            s.rx_some[0] = false;
+            s.rx_some[1] = false;
+            s.build_kind = B_IDLE;
+            s.fb_some = false;
+            control_clear(&mut s);
+            if s.halted {
+                return;
+            }
+            let next = sadd(s.height, 1);
+            if config_ready(&s, next) {
+                let mut k = call(OP_ENTER_HEIGHT);
+                k.a = next;
+                k.flag = late;
+                run(&mut s, &mut o, k, f);
+            } else {
+                s.awaiting = true;
+                prune_bodies(&mut s);
+            }
+        }
+        9 => {
+            // enter_height
+            let new_h = c.a;
+            if !config_ready(&s, new_h) {
+                s.awaiting = true;
+                return;
+            }
+            if !epoch_contains(&s, new_h)
+                || (s.epoch_first > s.genesis && s.applied < ssub(s.epoch_first, 1)) {
+                s.awaiting = true;
+                return;
+            }
+            let parent_known = s.topo.height == s.tip.height;
+            let parent_ready = parent_known || config_ready(&s, s.tip.height);
+            let parent = if parent_known { s.topo } else { topology_of(&s, s.tip.height) };
+            s.hint = if parent_ready { initial_stage(parent, s.tip.qc) } else { 0 };
+            s.awaiting = false;
+            s.height = new_h;
+            s.view = 0;
+            reset_view(&mut s);
+            s.late_entry = c.flag;
+            s.tv_some = false;
+            s.held = no_prop();
+            s.held_expected_some = false;
+            s.mine_prop = no_prop();
+            s.mine_prep = no_vote();
+            s.mine_commit = no_vote();
+            s.mine_tmo = no_tmo();
+            control_clear(&mut s);
+            s.ans_n = 0;
+            pool_clear(&mut s);
+            timeouts_clear(&mut s);
+            s.high_pqc = no_qc();
+            s.high_tc = no_tc();
+            let mut i: usize = 0;
+            while i < 16
+                decreases 16 - i
+            {
+                s.ex_used[i] = false;
+                i += 1;
+            }
+            s.topo = topology_of(&s, new_h);
+            update_t_max(&mut s, &mut o);
+            let floor = ssub(s.tip.height, 1);
+            config_retain_from(&mut s, floor);
+            prune_probe(&mut s);
+            select_keys(&mut s);
+            prune_bodies(&mut s);
+            let restored = take_restore(&mut s, &mut o);
+            if s.halted {
+                return;
+            }
+            if restored {
+                run(&mut s, &mut o, call(OP_RESTORE_ROUND), f);
+            } else {
+                run(&mut s, &mut o, call(OP_PROPOSE), f);
+            }
+        }
+        10 => {
+            // restore_round
+            let r = s.taken;
+            if !record_matches_tip(&s, r) {
+                halt(&mut s, &mut o, 1, 0);
+                return;
+            }
+            if !signer_ok(&s) {
+                return;
+            }
+            let view = resume_view(r);
+            s.high_pqc = r.lock;
+            s.high_tc = r.high_tc;
+            s.tv_some = r.tmo_some;
+            s.tv = r.tmo_view;
+            if view > s.view {
+                s.view = view;
+            }
+            s.stage = s.hint;
+            if r.lock.some && r.lock.view == view {
+                s.t_pqc_some = true;
+                s.t_pqc = s.now;
+                if any_in_set_b(s.topo, view, r.lock.signers) && s.stage < 1 {
+                    s.stage = 1;
+                }
+            }
+            let timeout = if r.tmo_some {
+                build_timeout(&s, r.tmo_view, r.tmo_high)
+            } else {
+                no_tmo()
+            };
+            let prepare_due = r.prep_some && r.prep_view == view;
+            let proposal_due = r.prop_some && r.prop_view == view;
+            s.safety = r;
+            s.mine_tmo = timeout;
+            let mut prepare = no_vote();
+            if prepare_due {
+                if r.prep_sig {
+                    prepare = record_vote(&mut s, &mut o, false, r.prep_bh, r.prep_res);
+                } else {
+                    let h = s.height;
+                    want(&mut s, &mut o, r.prep_bh, h, no_keys());
+                }
+            }
+            if s.high_pqc.some {
+                let lock = s.high_pqc;
+                let sources = signer_keys(&s, lock);
+                let h = s.height;
+                want(&mut s, &mut o, lock.bh, h, sources);
+            }
+            let h0 = s.height;
+            if proposal_due {
+                s.resend_some = true;
+                s.resend_bh = r.prop_bh;
+                let h = s.height;
+                want(&mut s, &mut o, r.prop_bh, h, no_keys());
+            } else {
+                run(&mut s, &mut o, call(OP_PROPOSE), f);
+            }
+            if prepare.some && same_height(&s, h0) {
+                let mut k = call(OP_POOL_INSERT);
+                k.vote = prepare;
+                run(&mut s, &mut o, k, f);
+            }
+            if timeout.some && same_height(&s, h0) {
+                let mut k = call(OP_TIMEOUT_INSERT);
+                k.tmo = timeout;
+                run(&mut s, &mut o, k, f);
+            }
+            if same_height(&s, h0) {
+                run(&mut s, &mut o, call(OP_TRY_COMMIT), f);
+            }
+        }
+        11 => {
+            // propose
+            if !leader_eligible(&s) {
+                return;
+            }
+            if s.view == 0 {
+                let pace = ssub(s.params.block_time, if s.pm.lat_some { s.pm.lat } else { 0 });
+                s.build_kind = B_SCHEDULED;
+                s.build_at = sadd(s.t_enter, pace);
+                return;
+            }
+            let tc = s.high_tc;
+            if !(tc.some && sadd(tc.view, 1) == s.view) {
+                return;
+            }
+            if tc.high.some {
+                let i = find_block(&s, tc.high.bh);
+                if i < 16 {
+                    let mut k = call(OP_PROPOSE_BLOCK);
+                    k.prop.header = block_header(&s, i);
+                    k.tc = tc;
+                    run(&mut s, &mut o, k, f);
+                } else {
+                    s.repropose = true;
+                    let sources = signer_keys(&s, tc.high);
+                    let h = s.height;
+                    want(&mut s, &mut o, tc.high.bh, h, sources);
+                }
+            } else {
+                request_build(&mut s, &mut o);
+            }
+        }
+        12 => {
+            // propose_block
+            if !leader_eligible(&s) {
+                return;
+            }
+            let block = c.prop.header;
+            let justify = c.tc;
+            s.build_kind = B_IDLE;
+            s.fb_some = false;
+            s.repropose = false;
+            let bh = block.bh;
+            put_body(&mut s, &mut o, block);
+            if s.safety.some {
+                let r = s.safety;
+                let same = r.prop_some
+                    && r.prop_view == s.view
+                    && r.prop_bh == bh
+                    && same_tc(r.prop_justify, justify);
+                if !same {
+                    s.safety.prop_sig = false;
+                }
+                s.safety.prop_some = true;
+                s.safety.prop_view = s.view;
+                s.safety.prop_bh = bh;
+                s.safety.prop_justify = justify;
+            }
+            persist(&mut s, &mut o);
+            let mut k = call(OP_SEND_PROPOSAL);
+            k.prop.header = block;
+            k.tc = justify;
+            run(&mut s, &mut o, k, f);
+        }
+        13 => {
+            // send_proposal
+            let block = c.prop.header;
+            let justify = c.tc;
+            let parent = if s.safety.some { s.safety.parent } else { no_qc() };
+            let bh = block.bh;
+            let r = s.safety;
+            let retained = r.some
+                && r.prop_some
+                && r.prop_view == s.view
+                && r.prop_bh == bh
+                && same_tc(r.prop_justify, justify)
+                && r.prop_sig;
+            if !retained {
+                let certified = certified_count(&s, bh) > 0
+                    || (justify.some
+                        && justify.high.some
+                        && !justify.high.commit
+                        && justify.high.height == s.height
+                        && justify.high.bh == bh);
+                let admitted = s.padm_some && s.padm_bh == bh;
+                if !certified && !admitted {
+                    request_proposal_admission(&mut s, &mut o, bh);
+                    s.resend_some = true;
+                    s.resend_bh = bh;
+                    return;
+                }
+                if s.safety.some {
+                    s.safety.prop_sig = true;
+                }
+                persist(&mut s, &mut o);
+            }
+            s.prec_some = false;
+            s.padm_some = false;
+            s.resend_some = false;
+            let mut p = no_prop();
+            p.some = true;
+            p.height = s.height;
+            p.view = s.view;
+            p.bh = bh;
+            p.ad_known = false;
+            p.justify = justify;
+            p.parent = parent;
+            p.header = block;
+            let to = recipients_of(&s, s.view);
+            broadcast_prop(&s, &mut o, to, p);
+            disseminate(&mut o, to, bh);
+            s.mine_prop = p;
+            s.psent_some = true;
+            s.psent_at = s.now;
+            if !s.held.some {
+                let mut k = call(OP_ACCEPT_PROPOSAL);
+                k.flag = false;
+                k.prop = p;
+                run(&mut s, &mut o, k, f);
+            }
+        }
+        14 => {
+            // accept_proposal
+            let p = c.prop;
+            let carries = p.justify.some && p.justify.high.some && p.view > 0;
+            let mut sources = no_keys();
+            let need = !has_block(&s, p.bh);
+            if need {
+                keys_push(&mut sources, leader(s.topo, p.view));
+                if c.flag {
+                    keys_push(&mut sources, c.a as u32);
+                }
+                if carries {
+                    let more = signer_keys(&s, p.justify.high);
+                    let mut i: usize = 0;
+                    while i < more.n && i < 64
+                        decreases 64 - i
+                    {
+                        keys_push(&mut sources, more.k[i]);
+                        i += 1;
+                    }
+                }
+            }
+            s.held = p;
+            s.held_expected_some = carries;
+            s.held_expected = p.justify.high.res;
+            s.t_prop_some = true;
+            s.t_prop = s.now;
+            if need {
+                let h = s.height;
+                want(&mut s, &mut o, p.bh, h, sources);
+            }
+            run(&mut s, &mut o, call(OP_MAYBE_EXECUTE), f);
+        }
+        15 => {
+            // maybe_execute
+            if !s.held.some {
+                return;
+            }
+            let bh = s.held.bh;
+            if !has_block(&s, bh) {
+                return;
+            }
+            if !s.t_body_some {
+                s.t_body_some = true;
+                s.t_body = s.now;
+            }
+            let parent_ready = sadd(s.applied, 1) >= s.height || s.tip.exec_ok;
+            if !parent_ready {
+                return;
+            }
+            let i = find_exec(&s, bh);
+            if i >= 16 {
+                request_exec(&mut s, &mut o, bh, 0);
+            } else if s.ex_state[i] == X_VALID || s.ex_state[i] == X_INVALID {
+                let mut k = call(OP_ON_OUTCOME);
+                k.a = bh;
+                run(&mut s, &mut o, k, f);
+            }
+        }
+        16 => {
+            // on_outcome
+            let bh = c.a;
+            if !(s.held.some && s.held.bh == bh && s.held.view == s.view) {
+                return;
+            }
+            let i = find_exec(&s, bh);
+            if i >= 16 {
+                return;
+            }
+            let h = s.height;
+            let v = s.view;
+            if s.ex_state[i] == X_INVALID {
+                if certified_count(&s, bh) == 0 {
+                    begin(&mut o, A_REJECTED);
+                    put(&mut o, h);
+                    put(&mut o, v);
+                    put(&mut o, bh);
+                    finish(&mut o);
+                    let mut k = call(OP_SIGN_TIMEOUT);
+                    k.a = v;
+                    run(&mut s, &mut o, k, f);
+                } else {
+                    local_fault(&mut o, 2, h, v);
+                }
+            } else if s.ex_state[i] == X_VALID {
+                let res = s.ex_res[i];
+                if certified_conflicts(&s, bh, res) {
+                    local_fault(&mut o, 2, h, v);
+                } else {
+                    run(&mut s, &mut o, call(OP_TRY_PREPARE), f);
+                }
+            }
+        }
+        17 => {
+            // sign_timeout
+            if !signer_ok(&s) {
+                return;
+            }
+            let w = c.a;
+            let reserved = s.safety.some && s.safety.tmo_some && s.safety.tmo_view == w;
+            let retry = reserved && !(s.mine_tmo.some && s.mine_tmo.view == w);
+            if w < s.view || (s.tv_some && (s.tv > w || (s.tv == w && !retry))) {
+                return;
+            }
+            if w > s.view {
+                let mut k = call(OP_ADVANCE_TO);
+                k.a = w;
+                k.flag = false;
+                run(&mut s, &mut o, k, f);
+            }
+            s.tv_some = true;
+            s.tv = w;
+            let carried = if reserved { s.safety.tmo_high } else { s.high_pqc };
+            if s.safety.some {
+                s.safety.tmo_some = true;
+                s.safety.tmo_view = w;
+                s.safety.tmo_high = carried;
+            }
+            persist(&mut s, &mut o);
+            let t = build_timeout(&s, w, carried);
+            s.mine_tmo = t;
+            let to = members_except_me(&s);
+            broadcast_tmo(&s, &mut o, to, t);
+            let mut k = call(OP_TIMEOUT_INSERT);
+            k.tmo = t;
+            run(&mut s, &mut o, k, f);
+        }
+        18 => {
+            // advance_to
+            let w = c.a;
+            if w <= s.view || s.awaiting {
+                return;
+            }
+            s.view = w;
+            reset_view(&mut s);
+            s.held = no_prop();
+            s.held_expected_some = false;
+            s.late_entry = false;
+            s.mine_prop = no_prop();
+            s.mine_prep = no_vote();
+            s.mine_commit = no_vote();
+            let lo = ssub(w, 1);
+            answered_retain_from(&mut s, lo);
+            pool_retain_views(&mut s, lo, sadd(w, 1));
+            let mut keep = Keys2 { n: 0, v: [0u64; 8] };
+            if s.high_pqc.some {
+                keys2_push(&mut keep, s.high_pqc.bh);
+            }
+            if s.high_tc.some && s.high_tc.high.some {
+                keys2_push(&mut keep, s.high_tc.high.bh);
+            }
+            discard_exec(&mut s, &mut o, keep);
+            prune_bodies(&mut s);
+            if c.flag {
+                run(&mut s, &mut o, call(OP_PROPOSE), f);
+            }
+        }
+        19 => {
+            // timeout_insert
+            let t = c.tmo;
+            let i = t.signer as usize;
+            if i >= s.n || i >= 32 {
+                return;
+            }
+            if s.to_some[i] && s.to_view[i] > t.view {
+                return;
+            }
+            timeout_store(&mut s, t);
+            let h0 = s.height;
+            let mut k = call(OP_TRY_FORM_TC);
+            k.a = t.view;
+            run(&mut s, &mut o, k, f);
+            if !same_height(&s, h0) {
+                return;
+            }
+            let rank = f_of(s.n);
+            let mut views = [0u64; 32];
+            let mut count: usize = 0;
+            let mut m: usize = 0;
+            while m < 32
+                decreases 32 - m
+            {
+                if s.to_some[m] {
+                    views[count] = s.to_view[m];
+                    count += 1;
+                }
+                m += 1;
+            }
+            if count > rank {
+                // The (rank+1)-th highest view.
+                let mut a: usize = 0;
+                while a < count
+                    decreases count - a
+                {
+                    let mut b: usize = a + 1;
+                    while b < count
+                        decreases count - b
+                    {
+                        if views[b] > views[a] {
+                            let tmp = views[a];
+                            views[a] = views[b];
+                            views[b] = tmp;
+                        }
+                        b += 1;
+                    }
+                    a += 1;
+                }
+                let w_star = views[rank];
+                if joins_view(w_star, s.view, s.tv_some, s.tv) {
+                    let mut k2 = call(OP_SIGN_TIMEOUT);
+                    k2.a = w_star;
+                    run(&mut s, &mut o, k2, f);
+                }
+            }
+        }
+        20 => {
+            // try_form_tc
+            let view = c.a;
+            if s.high_tc.some && s.high_tc.view >= view {
+                return;
+            }
+            let mut count: usize = 0;
+            let mut m: usize = 0;
+            while m < s.n && m < 32
+                decreases 32 - m
+            {
+                if s.to_some[m] && s.to_view[m] == view {
+                    count += 1;
+                }
+                m += 1;
+            }
+            if !quorum_reached(s.n, count) {
+                return;
+            }
+            let tc = form_tc(&s, view);
+            if !tc.some {
+                return;
+            }
+            let mut k = call(OP_ON_VERIFIED_TC);
+            k.tc = tc;
+            k.flag = false;
+            run(&mut s, &mut o, k, f);
+        }
+        21 => {
+            // on_verified_tc
+            let tc = c.tc;
+            if !s.high_tc.some || tc.view > s.high_tc.view {
+                s.high_tc = tc;
+            }
+            if tc.high.some {
+                let mut k = call(OP_ON_QC);
+                k.qc = tc.high;
+                k.a = P_TC;
+                run(&mut s, &mut o, k, f);
+            }
+            if tc.view == u64::MAX {
+                return;
+            }
+            let next = tc.view + 1;
+            if tc.view >= s.view && !s.awaiting {
+                let l = leader(s.topo, next);
+                if !my_index_is(&s, l) && !c.flag {
+                    send_tc(&s, &mut o, l, tc);
+                }
+                let mut k = call(OP_ADVANCE_TO);
+                k.a = next;
+                k.flag = true;
+                run(&mut s, &mut o, k, f);
+            }
+        }
+        22 => {
+            // try_repropose
+            let tc = s.high_tc;
+            if !tc.some || !tc.high.some {
+                return;
+            }
+            let i = find_block(&s, tc.high.bh);
+            if i >= 16 {
+                return;
+            }
+            if sadd(tc.view, 1) == s.view {
+                let mut k = call(OP_PROPOSE_BLOCK);
+                k.prop.header = block_header(&s, i);
+                k.tc = tc;
+                run(&mut s, &mut o, k, f);
+            }
+        }
+        23 => {
+            // resend_recorded_proposal
+            if !s.resend_some {
+                return;
+            }
+            let bh = s.resend_bh;
+            if !signer_ok(&s) {
+                return;
+            }
+            let r = s.safety;
+            if !(r.some && r.prop_some && r.prop_view == s.view && r.prop_bh == bh) {
+                return;
+            }
+            let i = find_block(&s, bh);
+            if i >= 16 {
+                return;
+            }
+            let mut k = call(OP_SEND_PROPOSAL);
+            k.prop.header = block_header(&s, i);
+            k.tc = r.prop_justify;
+            run(&mut s, &mut o, k, f);
+        }
+        24 => {
+            // on_tc
+            let tc = c.tc;
+            if s.awaiting || tc.height != s.height {
+                return;
+            }
+            if s.high_tc.some && s.high_tc.view >= tc.view {
+                return;
+            }
+            if !verify_tc(&s, tc) {
+                return;
+            }
+            let mut k = call(OP_ON_VERIFIED_TC);
+            k.tc = tc;
+            k.flag = false;
+            run(&mut s, &mut o, k, f);
+        }
+        25 => {
+            // on_timeout
+            let t = c.tmo;
+            if t.height != s.height {
+                return;
+            }
+            let i = t.signer as usize;
+            if i >= s.n || i >= 32 {
+                return;
+            }
+            let old_some = s.to_some[i];
+            let old_view = s.to_view[i];
+            let old_hq_some = s.th_some[i];
+            let old_hq = s.th_view[i];
+            let same_hq = old_hq_some == t.high.some && (!old_hq_some || old_hq == t.high.view);
+            if old_some && (old_view > t.view || (old_view == t.view && same_hq)) {
+                return;
+            }
+            if t.high.some && s.high_pqc != t.high && !verify_qc(&s, t.high) {
+                return;
+            }
+            if old_some && old_view == t.view {
+                unsupported(&mut o, U_EVIDENCE, 2);
+                return;
+            }
+            let h0 = s.height;
+            if t.high.some {
+                let mut k = call(OP_ON_QC);
+                k.qc = t.high;
+                k.a = P_TIMEOUT;
+                run(&mut s, &mut o, k, f);
+                if !same_height(&s, h0) {
+                    return;
+                }
+            }
+            let mut k = call(OP_TIMEOUT_INSERT);
+            k.tmo = t;
+            run(&mut s, &mut o, k, f);
+        }
+        26 => {
+            // on_vote
+            let x = c.vote;
+            let view = s.view;
+            let in_window = x.view <= sadd(view, 1) && sadd(x.view, 1) >= view;
+            if x.height != s.height || !in_window || x.signer as usize >= s.n {
+                return;
+            }
+            if !x.commit {
+                let tail = proxy_tail(s.topo, x.view);
+                if my_index_is(&s, tail)
+                    && !my_index_is(&s, x.signer)
+                    && s.high_pqc.some
+                    && s.high_pqc.view == x.view {
+                    let fresh = answered_insert(&mut s, x.view, x.signer);
+                    if fresh {
+                        let q = s.high_pqc;
+                        send_qc(&s, &mut o, x.signer, q);
+                    }
+                }
+            }
+            let held = pool_get(&s, x.view, x.commit, x.signer);
+            if held.some && held.bh == x.bh && held.res == x.res {
+                return;
+            }
+            if held.some {
+                unsupported(&mut o, U_EVIDENCE, 1);
+                return;
+            }
+            let mut k = call(OP_POOL_INSERT);
+            k.vote = x;
+            run(&mut s, &mut o, k, f);
+        }
+        27 => {
+            // retry_certificates
+            let height = s.height;
+            let q = q_of(s.n);
+            let mut cand_view = [0u64; 8];
+            let mut cand_commit = [false; 8];
+            let mut cand_bh = [0u64; 8];
+            let mut cand_res = [0u64; 8];
+            let mut ncand: usize = 0;
+            let mut done: [bool; 8] = [false; 8];
+            let mut round: usize = 0;
+            while round < 8
+                decreases 8 - round
+            {
+                // Next pool slot in (view, kind) order.
+                let mut best: usize = 8;
+                let mut i: usize = 0;
+                while i < 8
+                    decreases 8 - i
+                {
+                    if s.pl_used[i] && !done[i] {
+                        if best == 8 {
+                            best = i;
+                        } else {
+                            let earlier = s.pl_view[i] < s.pl_view[best]
+                                || (s.pl_view[i] == s.pl_view[best]
+                                    && !s.pl_commit[i]
+                                    && s.pl_commit[best]);
+                            if earlier {
+                                best = i;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                if best == 8 {
+                    round = 8;
+                } else {
+                    done[best] = true;
+                    round += 1;
+                    // Smallest value with at least q votes.
+                    let mut found = false;
+                    let mut fb: u64 = 0;
+                    let mut fr: u64 = 0;
+                    let mut m: usize = 0;
+                    while m < 32
+                        decreases 32 - m
+                    {
+                        let at = best * 32 + m;
+                        if s.pv_some[at] {
+                            let bh = s.pv_bh[at];
+                            let res = s.pv_res[at];
+                            let bits = pool_matching(
+                                &s,
+                                s.pl_view[best],
+                                s.pl_commit[best],
+                                bh,
+                                res,
+                            );
+                            let smaller = !found || bh < fb || (bh == fb && res < fr);
+                            if seat_count(bits) >= q && smaller {
+                                found = true;
+                                fb = bh;
+                                fr = res;
+                            }
+                        }
+                        m += 1;
+                    }
+                    if found && ncand < 8 {
+                        cand_view[ncand] = s.pl_view[best];
+                        cand_commit[ncand] = s.pl_commit[best];
+                        cand_bh[ncand] = fb;
+                        cand_res[ncand] = fr;
+                        ncand += 1;
+                    }
+                }
+            }
+            let mut j: usize = 0;
+            while j < ncand
+                decreases ncand - j
+            {
+                let mut v = no_vote();
+                v.some = true;
+                v.commit = cand_commit[j];
+                v.height = s.height;
+                v.view = cand_view[j];
+                v.bh = cand_bh[j];
+                v.res = cand_res[j];
+                let mut k = call(OP_TRY_FORM_QC);
+                k.vote = v;
+                run(&mut s, &mut o, k, f);
+                if !same_height(&s, height) {
+                    return;
+                }
+                j += 1;
+            }
+            // Timeout views in ascending order.
+            let mut last_some = false;
+            let mut last: u64 = 0;
+            let mut steps: usize = 0;
+            while steps < 32
+                decreases 32 - steps
+            {
+                let mut next_some = false;
+                let mut next: u64 = 0;
+                let mut m: usize = 0;
+                while m < 32
+                    decreases 32 - m
+                {
+                    if s.to_some[m] {
+                        let v = s.to_view[m];
+                        if (!last_some || v > last) && (!next_some || v < next) {
+                            next_some = true;
+                            next = v;
+                        }
+                    }
+                    m += 1;
+                }
+                if !next_some {
+                    steps = 32;
+                } else {
+                    last_some = true;
+                    last = next;
+                    let mut k = call(OP_TRY_FORM_TC);
+                    k.a = next;
+                    run(&mut s, &mut o, k, f);
+                    if !same_height(&s, height) {
+                        return;
+                    }
+                    steps += 1;
+                }
+            }
+        }
+        28 => {
+            // on_proposal
+            let p = c.prop;
+            let from = c.a as u32;
+            let w = p.view;
+            let bh = p.bh;
+            let exact = s.held.some
+                && s.held.view == w
+                && s.held.bh == bh
+                && same_attachments(s.held, p);
+            if s.held.some && s.held.view == w {
+                if s.held.bh == bh && same_attachments(s.held, p) {
+                    if exact {
+                        on_manifest(&mut s, &mut o, p.bh, p.header, true);
+                    }
+                } else {
+                    unsupported(&mut o, U_EVIDENCE, 0);
+                    if w == s.view {
+                        let mut k = call(OP_SIGN_TIMEOUT);
+                        k.a = s.view;
+                        run(&mut s, &mut o, k, f);
+                    }
+                }
+                return;
+            }
+            let h0 = s.height;
+            if justify_defect(&s, p) {
+                unsupported(&mut o, U_DEFECT, w);
+                if w == s.view {
+                    let mut k = call(OP_SIGN_TIMEOUT);
+                    k.a = w;
+                    run(&mut s, &mut o, k, f);
+                }
+                return;
+            }
+            if p.justify.some {
+                let mut k = call(OP_ON_VERIFIED_TC);
+                k.tc = p.justify;
+                k.flag = true;
+                run(&mut s, &mut o, k, f);
+            }
+            if !same_height(&s, h0) {
+                return;
+            }
+            if s.held.some && s.held.view == w {
+                if s.held.bh == bh && same_attachments(s.held, p) {
+                    on_manifest(&mut s, &mut o, p.bh, p.header, true);
+                } else {
+                    unsupported(&mut o, U_EVIDENCE, 0);
+                    if w == s.view {
+                        let mut k = call(OP_SIGN_TIMEOUT);
+                        k.a = s.view;
+                        run(&mut s, &mut o, k, f);
+                    }
+                }
+                return;
+            }
+            if w < s.view {
+                if find_want(&s, bh) < 8 {
+                    on_manifest(&mut s, &mut o, p.bh, p.header, true);
+                }
+                return;
+            }
+            if w > s.view {
+                return;
+            }
+            if parent_header_defect(&s, p) {
+                unsupported(&mut o, U_DEFECT, w);
+                if w == s.view {
+                    let mut k = call(OP_SIGN_TIMEOUT);
+                    k.a = w;
+                    run(&mut s, &mut o, k, f);
+                }
+                return;
+            }
+            let mut k = call(OP_ACCEPT_PROPOSAL);
+            k.flag = true;
+            k.a = from as u64;
+            k.prop = p;
+            run(&mut s, &mut o, k, f);
+            on_manifest(&mut s, &mut o, p.bh, p.header, true);
+        }
+        _ => {
+            unsupported(&mut o, U_INPUT, c.op as u64);
+        }
+    }
+}
+
+/// Re-enter the dispatcher with a full fuel budget.
+fn go(s: &mut Core, o: &mut Out, c: Call) {
+    run(&mut s, &mut o, c, FUEL);
+}
+
+fn go_op(s: &mut Core, o: &mut Out, op: u8) {
+    run(&mut s, &mut o, call(op), FUEL);
+}
+
+// ---------------------------------------------------------------------------------------
+// Control, probes and sync (Rust `control.rs`, `intake.rs`, `sync.rs`).
+
+fn control_clear(s: &mut Core) {
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        s.cr_some[m] = false;
+        m += 1;
+    }
+}
+
+fn prune_probe(s: &mut Core) {
+    if !s.unanchored {
+        let mut m: usize = 0;
+        while m < 32
+            decreases 32 - m
+        {
+            s.probe_some[m] = false;
+            m += 1;
+        }
+    }
+}
+
+fn drive_application_control(s: &mut Core, o: &mut Out) {
+    let ctx = !s.awaiting && s.tip.height == s.applied && s.height == sadd(s.tip.height, 1);
+    if !ctx || !signer_ok(&s) {
+        return;
+    }
+    let same = s.cd_some
+        && s.cd_h == s.height
+        && s.cd_parent == s.tip.bh
+        && s.cd_parent_res == s.tip.res;
+    if same && s.now < sadd(s.cd_at, s.local.rebroadcast) {
+        return;
+    }
+    if !same {
+        control_clear(&mut s);
+    }
+    s.cd_some = true;
+    s.cd_h = s.height;
+    s.cd_parent = s.tip.bh;
+    s.cd_parent_res = s.tip.res;
+    s.cd_at = s.now;
+    begin(&mut o, A_DRIVE_CONTROL);
+    put(&mut o, s.height);
+    put(&mut o, s.tip.bh);
+    put(&mut o, s.tip.res);
+    finish(&mut o);
+}
+
+fn request_proposal(s: &mut Core, o: &mut Out) {
+    if s.asked || !wants_proposal(&s) {
+        return;
+    }
+    let to = leader(s.topo, s.view);
+    s.asked = true;
+    send_status(&s, &mut o, to);
+}
+
+fn sync_add_source(s: &mut Core, m: u32) {
+    let mut i: usize = 0;
+    while i < s.sy_nsrc && i < 64
+        decreases 64 - i
+    {
+        if s.sy_src[i] == m {
+            return;
+        }
+        i += 1;
+    }
+    if s.sy_nsrc >= 64 {
+        let mut j: usize = 0;
+        while j + 1 < 64
+            decreases 64 - j
+        {
+            s.sy_src[j] = s.sy_src[j + 1];
+            j += 1;
+        }
+        s.sy_nsrc = 63;
+    }
+    s.sy_src[s.sy_nsrc] = m;
+    s.sy_nsrc += 1;
+}
+
+fn sync_target(s: &Core) -> u64 {
+    max64(s.sy_verified, s.sy_hint)
+}
+
+fn maybe_request_sync(s: &mut Core, o: &mut Out) {
+    let next = sadd(s.tip.height, 1);
+    if s.sy_refresh_some && s.sy_refresh != next {
+        s.sy_refresh_some = false;
+    }
+    if s.sy_out_some || sync_target(&s) < next {
+        if sync_target(&s) < next {
+            s.sy_verified = 0;
+            s.sy_hint = 0;
+        }
+        return;
+    }
+    let from_height = if s.sy_refresh_some { s.sy_refresh } else { next };
+    if from_height > sync_target(&s) {
+        return;
+    }
+    let mut candidates = no_keys();
+    let mut i: usize = 0;
+    while i < s.sy_nsrc && i < 64
+        decreases 64 - i
+    {
+        keys_push(&mut candidates, s.sy_src[i]);
+        i += 1;
+    }
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        let p = m as usize;
+        if s.pe_known[p] && s.pe_h[p] > next && p < s.n && !keys_has(candidates, m) {
+            keys_push(&mut candidates, m);
+        }
+        m += 1;
+    }
+    if candidates.n == 0 {
+        return;
+    }
+    let to = candidates.k[s.sy_rotate % candidates.n];
+    s.sy_rotate = s.sy_rotate + 1;
+    s.sy_out_some = true;
+    s.sy_out_peer = to;
+    s.sy_out_deadline = sadd(s.now, s.local.sync_retry);
+    unsupported(&mut o, U_SYNC, from_height);
+    if !is_local(&s, to) {
+        begin(&mut o, A_SEND);
+        put(&mut o, to as u64);
+        put(&mut o, 6);
+        put(&mut o, from_height);
+        put(&mut o, s.local.sync_batch);
+        put(&mut o, s.local.sync_max_bytes);
+        finish(&mut o);
+    }
+}
+
+fn sync_hint(s: &mut Core, o: &mut Out, q: Qc, from: u32) {
+    if !q.commit || q.height <= s.height || q.height <= s.tip.height {
+        return;
+    }
+    if q.height <= s.sy_verified {
+        sync_add_source(&mut s, from);
+        return;
+    }
+    if config_ready(&s, q.height) {
+        if verify_qc(&s, q) {
+            s.sy_verified = q.height;
+            sync_add_source(&mut s, from);
+        }
+    } else if (from as usize) < s.n {
+        if q.height > s.sy_hint {
+            s.sy_hint = q.height;
+            s.sy_nempty = 0;
+            let mut m: usize = 0;
+            while m < 32
+                decreases 32 - m
+            {
+                s.sy_empty[m] = false;
+                m += 1;
+            }
+        }
+        sync_add_source(&mut s, from);
+    }
+    maybe_request_sync(&mut s, &mut o);
+}
+
+fn sync_tick(s: &mut Core, o: &mut Out) {
+    if s.sy_out_some && s.now >= s.sy_out_deadline {
+        s.sy_out_some = false;
+        let peer = s.sy_out_peer as usize;
+        if s.sy_hint > s.sy_verified && peer < 32 {
+            if !s.sy_empty[peer] {
+                s.sy_empty[peer] = true;
+                s.sy_nempty += 1;
+            }
+            if s.sy_nempty >= 2 {
+                s.sy_hint = 0;
+                s.sy_nempty = 0;
+                let mut m: usize = 0;
+                while m < 32
+                    decreases 32 - m
+                {
+                    s.sy_empty[m] = false;
+                    m += 1;
+                }
+            }
+        }
+        maybe_request_sync(&mut s, &mut o);
+    }
+}
+
+fn monitor(s: &mut Core, o: &mut Out, q: Qc) {
+    if !q.commit || q.height <= s.genesis {
+        return;
+    }
+    let mut ours_bh: u64 = 0;
+    let mut ours_res: u64 = 0;
+    if q.height == s.tip.height {
+        ours_bh = s.tip.bh;
+        ours_res = s.tip.res;
+    } else if sadd(q.height, 1) == s.tip.height && s.tip.prev_some {
+        ours_bh = s.tip.prev_bh;
+        ours_res = s.tip.prev_res;
+    } else {
+        return;
+    }
+    if q.bh == ours_bh && q.res == ours_res {
+        return;
+    }
+    if !config_ready(&s, q.height) || !verify_qc(&s, q) {
+        return;
+    }
+    unsupported(&mut o, U_EVIDENCE, 4);
+    halt(&mut s, &mut o, 2, q.height);
+}
+
+fn finish_call(s: &mut Core, o: &mut Out) {
+    if !s.halted {
+        maybe_request_sync(&mut s, &mut o);
+    }
+    if !s.halted {
+        request_proposal(&mut s, &mut o);
+        drive_application_control(&mut s, &mut o);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Timers (Rust `timers.rs`).
+
+fn build_deadline(s: &Core) -> u64 {
+    if s.build_kind == B_IDLE {
+        return u64::MAX;
+    }
+    s.build_at
+}
+
+fn stage1_deadline(s: &Core) -> u64 {
+    if s.awaiting || s.stage >= 1 {
+        return u64::MAX;
+    }
+    let t_retx = pm_t_retx(s.pm, s.view);
+    let mut d = u64::MAX;
+    if s.t_ready_some && !has_pqc_of_view(&s) {
+        d = min64(d, sadd(s.t_ready, t_retx));
+    }
+    if s.t_pqc_some {
+        d = min64(d, sadd(s.t_pqc, t_retx));
+    }
+    d
+}
+
+fn stage2_deadline(s: &Core) -> u64 {
+    if s.awaiting || s.stage >= 2 {
+        return u64::MAX;
+    }
+    let t_retx = pm_t_retx(s.pm, s.view);
+    let mut last_some = false;
+    let mut last: u64 = 0;
+    if s.mine_commit.some {
+        last_some = s.t_lastvote_some;
+        last = s.t_lastvote;
+    } else if s.mine_prep.some {
+        last_some = s.t_lastvote_some && !has_pqc_of_view(&s);
+        last = s.t_lastvote;
+    } else {
+        let set_b = s.me_some && in_set_b(s.topo, s.view, s.me_index);
+        if s.t_ready_some && set_b && !has_pqc_of_view(&s) {
+            last_some = true;
+            last = sadd(s.t_ready, t_retx);
+        }
+    }
+    let backstop = sadd(anchor(&s), pm_view_timeout(s.pm, s.view) / 2);
+    if last_some { min64(backstop, sadd(last, smul(t_retx, 2))) } else { backstop }
+}
+
+fn view_deadline(s: &Core) -> u64 {
+    if !signer_ok(&s) || (s.tv_some && s.tv >= s.view) {
+        return u64::MAX;
+    }
+    sadd(anchor(&s), pm_view_timeout(s.pm, s.view))
+}
+
+fn unsettled(s: &Core) -> bool {
+    (s.tv_some && s.tv == s.view)
+        || s.view > 0
+        || s.awaiting
+        || s.sy_verified > s.height
+        || (s.late_entry && !s.held.some)
+        || s.stage >= 2
+}
+
+fn status_deadline(s: &Core) -> u64 {
+    let interval = if unsettled(&s) { s.local.rebroadcast } else { s.local.keepalive };
+    if s.last_status_some { sadd(s.last_status, interval) } else { 0 }
+}
+
+fn probe_deadline(s: &Core) -> u64 {
+    if !s.unanchored || !config_ready(&s, sadd(s.tip.height, 2)) {
+        return u64::MAX;
+    }
+    sadd(s.last_probe, s.local.rebroadcast)
+}
+
+pub fn next_wakeup(s: &Core) -> u64 {
+    if s.halted {
+        return u64::MAX;
+    }
+    let mut d = build_deadline(&s);
+    d = min64(d, stage1_deadline(&s));
+    d = min64(d, stage2_deadline(&s));
+    if s.rx_some[0] {
+        d = min64(d, s.rx_next[0]);
+    }
+    if s.rx_some[1] {
+        d = min64(d, s.rx_next[1]);
+    }
+    d = min64(d, view_deadline(&s));
+    d = min64(d, sadd(s.last_rebroadcast, s.local.rebroadcast));
+    d = min64(d, status_deadline(&s));
+    d = min64(d, probe_deadline(&s));
+    if s.sy_out_some {
+        d = min64(d, s.sy_out_deadline);
+    }
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.wa_used[i] {
+            d = min64(d, s.wa_next[i]);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.ex_used[i] && s.ex_state[i] == X_RETRY {
+            d = min64(d, s.ex_at[i]);
+        }
+        i += 1;
+    }
+    d
+}
+
+fn build_tick(s: &mut Core, o: &mut Out) {
+    if s.build_kind == B_SCHEDULED && s.now >= s.build_at {
+        request_build(&mut s, &mut o);
+    } else if s.build_kind == B_REQUESTED && s.build_at != u64::MAX && s.now >= s.build_at {
+        let req = s.build_req;
+        let ready = s.build_ready;
+        wait_for_work(&mut s, &mut o, req, ready, false);
+    } else if s.build_kind == B_IDLE_WAIT && s.now >= s.build_at {
+        request_build(&mut s, &mut o);
+    }
+}
+
+fn retransmit_tick(s: &mut Core, o: &mut Out) {
+    let t_retx = pm_t_retx(s.pm, s.view);
+    let cap = s.local.rebroadcast;
+    let mut slot: usize = 0;
+    while slot < 2
+        decreases 2 - slot
+    {
+        if s.rx_some[slot] && s.now >= s.rx_next[slot] {
+            let vote = if slot == 0 {
+                if has_pqc_of_view(&s) { no_vote() } else { s.mine_prep }
+            } else {
+                s.mine_commit
+            };
+            if !vote.some {
+                s.rx_some[slot] = false;
+            } else {
+                route(&s, &mut o, vote);
+                if s.rx_k[slot] < u32::MAX {
+                    s.rx_k[slot] += 1;
+                }
+                s.rx_next[slot] = sadd(s.now, retransmit_spacing(s.rx_k[slot], t_retx, cap));
+            }
+        }
+        slot += 1;
+    }
+}
+
+fn repush_proposal(s: &mut Core, o: &mut Out) {
+    if !s.mine_prop.some || !s.psent_some || !s.held.some {
+        return;
+    }
+    let bh = s.held.bh;
+    if !has_block(&s, bh) {
+        return;
+    }
+    let threshold = sadd(s.psent_at, s.local.rebroadcast);
+    let p = s.mine_prop;
+    let mut m: u32 = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        let i = m as usize;
+        let target = s.pe_known[i]
+            && s.pe_h[i] == s.height
+            && s.pe_v[i] == s.view
+            && s.pe_status_some[i]
+            && s.pe_status_at[i] >= threshold
+            && !(s.pe_ph_some[i] && s.pe_ph[i] == bh)
+            && i < s.n
+            && !s.repushed[i];
+        if target {
+            s.repushed[i] = true;
+            send_prop(&s, &mut o, m, p);
+            let mut one = no_keys();
+            keys_push(&mut one, m);
+            disseminate(&mut o, one, bh);
+        }
+        m += 1;
+    }
+}
+
+fn rebroadcast(s: &mut Core, o: &mut Out) {
+    s.last_rebroadcast = s.now;
+    if s.awaiting {
+        return;
+    }
+    let height = s.height;
+    go_op(&mut s, &mut o, OP_RETRY_CERTIFICATES);
+    if !same_height(&s, height) {
+        return;
+    }
+    if !s.mine_prop.some {
+        go_op(&mut s, &mut o, OP_RESEND_RECORDED);
+    }
+    go_op(&mut s, &mut o, OP_TRY_PREPARE);
+    if !same_height(&s, height) {
+        return;
+    }
+    go_op(&mut s, &mut o, OP_TRY_COMMIT);
+    if !same_height(&s, height) {
+        return;
+    }
+    let missing = !(s.mine_tmo.some && s.mine_tmo.view == s.view);
+    if s.tv_some && s.tv == s.view && missing {
+        let mut k = call(OP_SIGN_TIMEOUT);
+        k.a = s.view;
+        go(&mut s, &mut o, k);
+    }
+    if !same_height(&s, height) {
+        return;
+    }
+    let resent = s.mine_tmo;
+    if s.tv_some && s.tv == s.view && resent.some && resent.view == s.view {
+        let to = members_except_me(&s);
+        broadcast_tmo(&s, &mut o, to, resent);
+    }
+    repush_proposal(&mut s, &mut o);
+}
+
+fn broadcast_status(s: &mut Core, o: &mut Out) {
+    s.last_status_some = true;
+    s.last_status = s.now;
+    let to = members_except_me(&s);
+    broadcast_status_to(&s, &mut o, to);
+}
+
+fn probe_tick(s: &mut Core, o: &mut Out) {
+    s.last_probe = s.now;
+    if !config_ready(&s, sadd(s.tip.height, 2)) {
+        return;
+    }
+    let to = members_except_me(&s);
+    broadcast_status_to(&s, &mut o, to);
+}
+
+fn fetch_tick(s: &mut Core, o: &mut Out) {
+    // Due wants in hash order.
+    let mut due = Keys2 { n: 0, v: [0u64; 8] };
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if s.wa_used[i] && s.wa_next[i] <= s.now {
+            keys2_push(&mut due, s.wa_bh[i]);
+        }
+        i += 1;
+    }
+    let sorted = sort_dedup(due);
+    i = 0;
+    while i < sorted.n && i < 8
+        decreases 8 - i
+    {
+        fetch(&mut s, &mut o, sorted.v[i]);
+        i += 1;
+    }
+}
+
+fn exec_retry_tick(s: &mut Core, o: &mut Out) {
+    let mut due = Keys2 { n: 0, v: [0u64; 8] };
+    let mut i: usize = 0;
+    while i < 16
+        decreases 16 - i
+    {
+        if s.ex_used[i] && s.ex_state[i] == X_RETRY && s.ex_at[i] <= s.now {
+            keys2_push(&mut due, s.ex_bh[i]);
+        }
+        i += 1;
+    }
+    let sorted = sort_dedup(due);
+    i = 0;
+    while i < sorted.n && i < 8
+        decreases 8 - i
+    {
+        let bh = sorted.v[i];
+        let at = find_exec(&s, bh);
+        if at < 16 {
+            let attempt = s.ex_attempt[at];
+            request_exec(&mut s, &mut o, bh, attempt);
+        }
+        i += 1;
+    }
+}
+
+fn on_tick(s: &mut Core, o: &mut Out) {
+    let h0 = s.height;
+    build_tick(&mut s, &mut o);
+    // stage_tick
+    let h1 = s.height;
+    let mut stage_done = false;
+    if s.now >= stage1_deadline(&s) {
+        let mut k = call(OP_RAISE_STAGE);
+        k.a = 1;
+        go(&mut s, &mut o, k);
+        if !same_height(&s, h1) {
+            stage_done = true;
+        }
+    }
+    if !stage_done && s.now >= stage2_deadline(&s) {
+        let mut k = call(OP_RAISE_STAGE);
+        k.a = 2;
+        go(&mut s, &mut o, k);
+    }
+    if same_height(&s, h0) {
+        retransmit_tick(&mut s, &mut o);
+    }
+    if s.now >= view_deadline(&s) {
+        let mut k = call(OP_SIGN_TIMEOUT);
+        k.a = s.view;
+        go(&mut s, &mut o, k);
+    }
+    if s.now >= sadd(s.last_rebroadcast, s.local.rebroadcast) {
+        rebroadcast(&mut s, &mut o);
+    }
+    if s.now >= status_deadline(&s) {
+        broadcast_status(&mut s, &mut o);
+    }
+    if s.now >= probe_deadline(&s) {
+        probe_tick(&mut s, &mut o);
+    }
+    sync_tick(&mut s, &mut o);
+    fetch_tick(&mut s, &mut o);
+    exec_retry_tick(&mut s, &mut o);
+}
+
+// ---------------------------------------------------------------------------------------
+// Messages (Rust `intake.rs`).
+
+fn repush_on_request(s: &mut Core, o: &mut Out, from: u32, ph_some: bool, ph: u64) {
+    if !s.me_some || !s.mine_prop.some || from >= 32 {
+        return;
+    }
+    if leader(s.topo, s.view) != s.me_index
+        || s.mine_prop.view != s.view
+        || s.req_pushed[from as usize] {
+        return;
+    }
+    if !s.held.some {
+        return;
+    }
+    let bh = s.held.bh;
+    if (ph_some && ph == bh) || !keys_has(recipients_of(&s, s.view), from) {
+        return;
+    }
+    if !has_block(&s, bh) {
+        return;
+    }
+    s.req_pushed[from as usize] = true;
+    let p = s.mine_prop;
+    send_prop(&s, &mut o, from, p);
+    let mut one = no_keys();
+    keys_push(&mut one, from);
+    disseminate(&mut o, one, bh);
+}
+
+fn answer_probe(s: &mut Core, o: &mut Out, to: u32, nonce: u64) {
+    let h = sadd(s.tip.height, 1);
+    if !config_ready(&s, h) || !epoch_contains(&s, h) {
+        return;
+    }
+    if s.unanchored || h < s.abstain_below {
+        return;
+    }
+    if to >= 32 {
+        return;
+    }
+    let i = to as usize;
+    peer_touch(&mut s, to);
+    if s.pe_echoed_some[i] && s.now < sadd(s.pe_echoed_at[i], s.local.rebroadcast) {
+        return;
+    }
+    s.pe_echoed_some[i] = true;
+    s.pe_echoed_at[i] = s.now;
+    if is_local(&s, to) {
+        return;
+    }
+    begin(&mut o, A_SEND);
+    put(&mut o, to as u64);
+    put_status(&s, &mut o, true, nonce);
+    finish(&mut o);
+}
+
+fn on_status(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur, from: u32) {
+    let height = rd(&ev, &mut c);
+    let view = rd(&ev, &mut c);
+    let committed = rd_qc(&ev, &mut c);
+    let high_pqc = rd_qc(&ev, &mut c);
+    let high_tc = rd_tc(&ev, &mut c);
+    let ph_some = rd_bool(&ev, &mut c);
+    let ph = if ph_some { rd(&ev, &mut c) } else { 0 };
+    let want_p = rd_bool(&ev, &mut c);
+    let probe_some = rd_bool(&ev, &mut c);
+    let nonce = if probe_some { rd(&ev, &mut c) } else { 0 };
+    let echo_some = rd_bool(&ev, &mut c);
+    if echo_some {
+        let _echo_nonce = rd(&ev, &mut c);
+        let _echo_key = rd(&ev, &mut c);
+        if s.unanchored {
+            unsupported(&mut o, U_RECORD, 1);
+        }
+    }
+    if c.bad || from >= 32 {
+        return;
+    }
+    if want_p && height == s.height && view == s.view && !s.awaiting {
+        repush_on_request(&mut s, &mut o, from, ph_some, ph);
+    }
+    if probe_some {
+        answer_probe(&mut s, &mut o, from, nonce);
+    }
+    let i = from as usize;
+    let interval = s.local.rebroadcast / 2;
+    let now = s.now;
+    let known = s.pe_known[i];
+    let limited = known && s.pe_status_some[i] && now < sadd(s.pe_status_at[i], interval);
+    let fresh_commit = committed.some
+        && committed.commit
+        && committed.height >= s.height
+        && (!known || committed.height > s.pe_committed[i]);
+    if limited && !fresh_commit {
+        return;
+    }
+    if !known {
+        s.pe_known[i] = true;
+        s.pe_h[i] = 0;
+        s.pe_v[i] = 0;
+        s.pe_ph_some[i] = false;
+        s.pe_status_some[i] = false;
+        s.pe_replied_some[i] = false;
+        s.pe_echoed_some[i] = false;
+        s.pe_committed[i] = 0;
+    }
+    if committed.some {
+        s.pe_committed[i] = max64(s.pe_committed[i], committed.height);
+    }
+    if limited {
+        if committed.some && committed.commit {
+            if committed.height == s.height && !s.awaiting {
+                let mut k = call(OP_COMMIT_HEIGHT);
+                k.qc = committed;
+                k.a = V_STATUS;
+                go(&mut s, &mut o, k);
+            } else if committed.height > s.tip.height {
+                sync_hint(&mut s, &mut o, committed, from);
+            }
+        }
+        return;
+    }
+    s.pe_h[i] = height;
+    s.pe_v[i] = view;
+    s.pe_ph_some[i] = ph_some;
+    s.pe_ph[i] = ph;
+    s.pe_status_some[i] = true;
+    s.pe_status_at[i] = now;
+    if committed.some && committed.commit {
+        if committed.height == s.height && !s.awaiting {
+            let mut k = call(OP_COMMIT_HEIGHT);
+            k.qc = committed;
+            k.a = V_STATUS;
+            go(&mut s, &mut o, k);
+        } else if committed.height > s.tip.height {
+            sync_hint(&mut s, &mut o, committed, from);
+        } else {
+            monitor(&mut s, &mut o, committed);
+        }
+        if s.halted {
+            return;
+        }
+    }
+    if !s.awaiting && height == s.height {
+        if high_tc.some {
+            let mut k = call(OP_ON_TC);
+            k.tc = high_tc;
+            go(&mut s, &mut o, k);
+        }
+        if high_pqc.some && high_pqc.height == s.height {
+            let mut k = call(OP_ON_QC);
+            k.qc = high_pqc;
+            k.a = P_WIRE;
+            go(&mut s, &mut o, k);
+        }
+    }
+    if height < sadd(s.tip.height, 1) {
+        reply_status(&mut s, &mut o, from);
+    }
+    if ph_some {
+        let w = find_want(&s, ph);
+        if w < 8 && !want_has_source(&s, w, from) && s.wa_nsrc[w] < s.n + 8 {
+            want_add_source(&mut s, w, from);
+        }
+    }
+}
+
+fn rd_vote(ev: &[u64], c: &mut Cur) -> Vote {
+    let mut v = no_vote();
+    v.some = true;
+    v.commit = rd_bool(&ev, &mut c);
+    v.height = rd(&ev, &mut c);
+    v.view = rd(&ev, &mut c);
+    v.bh = rd(&ev, &mut c);
+    v.res = rd(&ev, &mut c);
+    v.signer = rd_u32(&ev, &mut c);
+    v
+}
+
+fn rd_tmo(ev: &[u64], c: &mut Cur) -> Tmo {
+    let mut t = no_tmo();
+    t.some = true;
+    t.height = rd(&ev, &mut c);
+    t.view = rd(&ev, &mut c);
+    t.high = rd_qc(&ev, &mut c);
+    t.signer = rd_u32(&ev, &mut c);
+    t
+}
+
+/// A round message (proposal, vote, QC, timeout, TC) after decoding.
+fn on_round_message(s: &mut Core, o: &mut Out, kind: u64, from: u32, c: Call) {
+    let height = if kind == 0 {
+        c.prop.height
+    } else if kind == 1 {
+        c.vote.height
+    } else if kind == 2 {
+        c.qc.height
+    } else if kind == 3 {
+        c.tmo.height
+    } else {
+        c.tc.height
+    };
+    let member = (from as usize) < s.n;
+    if height <= s.tip.height {
+        if kind == 1 || kind == 3 {
+            if member {
+                reply_status(&mut s, &mut o, from);
+            }
+        } else if kind == 2 && c.qc.commit {
+            monitor(&mut s, &mut o, c.qc);
+        }
+        return;
+    }
+    if height == s.height && !s.awaiting {
+        let mut k = c;
+        if kind == 0 {
+            k.op = OP_ON_PROPOSAL;
+            k.a = from as u64;
+        } else if kind == 1 {
+            k.op = OP_ON_VOTE;
+        } else if kind == 2 {
+            k.op = OP_ON_QC;
+            k.a = P_WIRE;
+        } else if kind == 3 {
+            k.op = OP_ON_TIMEOUT;
+        } else {
+            k.op = OP_ON_TC;
+        }
+        go(&mut s, &mut o, k);
+        return;
+    }
+    if height == sadd(s.height, 1) {
+        if kind == 0 {
+            // on_next_proposal
+            if s.awaiting {
+                return;
+            }
+            let q = c.prop.parent;
+            if !q.some || !q.commit || q.height != s.height {
+                return;
+            }
+            let mut k = call(OP_COMMIT_HEIGHT);
+            k.qc = q;
+            k.a = V_PARENT;
+            go(&mut s, &mut o, k);
+            if !s.awaiting && s.height == c.prop.height && !s.halted {
+                let mut p = c;
+                p.op = OP_ON_PROPOSAL;
+                p.a = from as u64;
+                go(&mut s, &mut o, p);
+            }
+        } else if kind == 2 && c.qc.commit {
+            sync_hint(&mut s, &mut o, c.qc, from);
+        } else if member {
+            reply_status(&mut s, &mut o, from);
+        }
+        return;
+    }
+    if kind == 2 {
+        sync_hint(&mut s, &mut o, c.qc, from);
+    } else if kind == 0 && c.prop.parent.some {
+        sync_hint(&mut s, &mut o, c.prop.parent, from);
+    }
+}
+
+fn on_message(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur) {
+    let from = rd_u32(&ev, &mut c);
+    let kind = rd(&ev, &mut c);
+    if kind <= 4 {
+        let mut k = call(0);
+        if kind == 0 {
+            k.prop = rd_prop(&ev, &mut c);
+        } else if kind == 1 {
+            k.vote = rd_vote(&ev, &mut c);
+        } else if kind == 2 {
+            k.qc = rd_qc(&ev, &mut c);
+        } else if kind == 3 {
+            k.tmo = rd_tmo(&ev, &mut c);
+        } else {
+            k.tc = rd_tc(&ev, &mut c);
+        }
+        if c.bad {
+            return;
+        }
+        on_round_message(&mut s, &mut o, kind, from, k);
+    } else if kind == 5 {
+        on_status(&mut s, &mut o, &ev, &mut c, from);
+    } else if kind == 8 {
+        let h = rd(&ev, &mut c);
+        let bh = rd(&ev, &mut c);
+        begin(&mut o, A_SERVE_PAYLOAD);
+        put(&mut o, from as u64);
+        put(&mut o, h);
+        put(&mut o, bh);
+        finish(&mut o);
+    } else if kind == 9 {
+        let mhash = rd(&ev, &mut c);
+        let valid = rd_bool(&ev, &mut c);
+        let h = rd_header(&ev, &mut c);
+        if !c.bad {
+            on_manifest(&mut s, &mut o, mhash, h, valid);
+        }
+    } else if kind == 11 {
+        let h = rd(&ev, &mut c);
+        let bh = rd(&ev, &mut c);
+        let index = rd(&ev, &mut c);
+        let w = find_want(&s, bh);
+        if w < 8 && s.wa_h[w] == h {
+            begin(&mut o, A_RECEIVE_CHUNK);
+            put(&mut o, from as u64);
+            put(&mut o, h);
+            put(&mut o, bh);
+            put(&mut o, index);
+            finish(&mut o);
+        }
+    } else {
+        // Sync requests and responses and application control are outside the compared
+        // scope.
+        unsupported(&mut o, U_INPUT, 100 + kind);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Local events.
+
+fn on_payload_built(s: &mut Core, o: &mut Out, req: u64, some: bool, hash: u64, len: u64) {
+    if s.awaiting || s.build_kind != B_REQUESTED {
+        return;
+    }
+    let ready = s.build_ready;
+    if !s.fb_some || req != s.build_req || s.fb_payload_some || s.fb_auth_some {
+        return;
+    }
+    if !some {
+        wait_for_work(&mut s, &mut o, req, ready, false);
+        return;
+    }
+    if len > s.params.max_block_bytes {
+        wait_for_work(&mut s, &mut o, req, ready, true);
+        return;
+    }
+    s.fb_payload_some = true;
+    s.fb_payload = hash;
+    s.fb_len = len;
+    s.fb_adm = true;
+    s.build_at = u64::MAX;
+    begin(&mut o, A_BUILD_CW);
+    put(&mut o, req);
+    put(&mut o, s.fb_h);
+    put(&mut o, s.fb_v);
+    put(&mut o, s.fb_parent);
+    put(&mut o, s.fb_parent_res);
+    finish(&mut o);
+}
+
+fn on_control_witness_built(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur) {
+    let req = rd(&ev, &mut c);
+    let h = rd(&ev, &mut c);
+    let v = rd(&ev, &mut c);
+    let parent = rd(&ev, &mut c);
+    let parent_res = rd(&ev, &mut c);
+    let cw = rd(&ev, &mut c);
+    if c.bad || s.awaiting || s.build_kind != B_REQUESTED || !s.fb_some {
+        return;
+    }
+    if req != s.build_req || !s.fb_payload_some {
+        return;
+    }
+    if h != s.fb_h || v != s.fb_v || parent != s.fb_parent || parent_res != s.fb_parent_res {
+        return;
+    }
+    s.fb_payload_some = false;
+    // request_authoring
+    if !leader_eligible(&s) {
+        s.build_kind = B_IDLE;
+        return;
+    }
+    let mut justify = no_tc();
+    if s.view > 0 {
+        if s.high_tc.some && sadd(s.high_tc.view, 1) == s.view {
+            justify = s.high_tc;
+        } else {
+            return;
+        }
+    }
+    let mut header = no_header();
+    header.some = true;
+    header.height = s.height;
+    header.view = s.view;
+    header.parent = s.tip.bh;
+    header.parent_res = s.tip.res;
+    header.payload = s.fb_payload;
+    header.avail = 0;
+    header.len = s.fb_len;
+    header.proposer = s.me_index;
+    let skipped = skipped_leaders(s.topo, s.view);
+    header.nskip = skipped.n;
+    let mut i: usize = 0;
+    while i < skipped.n && i < 32
+        decreases 32 - i
+    {
+        header.skip[i] = skipped.k[i];
+        i += 1;
+    }
+    header.cw = cw;
+    header.epoch = s.epoch;
+    s.fb_auth_some = true;
+    s.fb_auth = header;
+    s.fb_auth_justify = justify;
+    begin(&mut o, A_AUTHOR);
+    put(&mut o, req);
+    put_header_fields(&mut o, header);
+    put(&mut o, s.fb_payload);
+    finish(&mut o);
+}
+
+fn same_header_fields(a: Header, b: Header) -> bool {
+    if a.height != b.height
+        || a.view != b.view
+        || a.proposer != b.proposer
+        || a.parent != b.parent
+        || a.parent_res != b.parent_res
+        || a.payload != b.payload
+        || a.len != b.len
+        || a.cw != b.cw
+        || a.avail != b.avail
+        || a.nskip != b.nskip
+        || a.epoch != b.epoch {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.nskip && i < 32
+        decreases 32 - i
+    {
+        if a.skip[i] != b.skip[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn on_payload_authored(s: &mut Core, o: &mut Out, req: u64, body: Header) {
+    if s.awaiting || !leader_eligible(&s) {
+        return;
+    }
+    if s.build_kind != B_REQUESTED || req != s.build_req {
+        return;
+    }
+    if !s.fb_some || !s.fb_auth_some {
+        return;
+    }
+    let mut template = s.fb_auth;
+    template.avail = body.avail;
+    if !same_header_fields(template, body)
+        || template.height != s.height
+        || template.view != s.view
+        || template.parent != s.tip.bh
+        || template.parent_res != s.tip.res {
+        return;
+    }
+    let justify = s.fb_auth_justify;
+    s.fb_auth_some = false;
+    if !s.fb_adm {
+        return;
+    }
+    s.fb_adm = false;
+    s.padm_some = true;
+    s.padm_bh = body.bh;
+    let mut k = call(OP_PROPOSE_BLOCK);
+    k.prop.header = body;
+    k.tc = justify;
+    go(&mut s, &mut o, k);
+}
+
+fn on_payload_ready(s: &mut Core, o: &mut Out, req: u64) {
+    if s.awaiting {
+        return;
+    }
+    if s.build_kind == B_IDLE_WAIT && s.build_req == req {
+        request_build(&mut s, &mut o);
+    } else if s.build_kind == B_REQUESTED && s.build_req == req {
+        s.build_ready = true;
+    }
+}
+
+fn on_admission_recovered(s: &mut Core, o: &mut Out, req: u64, some: bool) {
+    let pending = s.prec_some
+        && s.prec_req == req
+        && s.prec_view == s.view
+        && s.resend_some
+        && s.resend_bh == s.prec_bh;
+    if !pending {
+        return;
+    }
+    let bh = s.prec_bh;
+    s.prec_some = false;
+    if !some {
+        return;
+    }
+    s.padm_some = true;
+    s.padm_bh = bh;
+    go_op(&mut s, &mut o, OP_RESEND_RECORDED);
+}
+
+fn on_executed(s: &mut Core, o: &mut Out, bh: u64, req: u64, outcome: u64, res: u64, adm_ok: bool) {
+    if bh == s.tip.bh && s.tip.exec_req_some && s.tip.exec_req == req {
+        s.tip.exec_req_some = false;
+        if outcome == 0 && res == s.tip.res {
+            s.tip.exec_ok = true;
+            if !s.awaiting && !s.halted {
+                go_op(&mut s, &mut o, OP_MAYBE_EXECUTE);
+            }
+        } else if outcome <= 1 {
+            let view = if s.tip.qc.some { s.tip.qc.view } else { 0 };
+            let h = s.tip.height;
+            local_fault(&mut o, 2, h, view);
+        }
+        return;
+    }
+    let i = find_exec(&s, bh);
+    if i >= 16 || s.ex_state[i] != X_PENDING || s.ex_req[i] != req {
+        return;
+    }
+    let elapsed = ssub(s.now, s.ex_since[i]);
+    pm_record_exec(&mut s.pm, elapsed);
+    if outcome == 0 && adm_ok {
+        s.ex_state[i] = X_VALID;
+        s.ex_res[i] = res;
+    } else if outcome == 0 {
+        let h = s.height;
+        local_fault(&mut o, 3, h, 0);
+        s.ex_used[i] = false;
+        return;
+    } else if outcome == 1 {
+        s.ex_state[i] = X_INVALID;
+    } else {
+        let attempt = s.ex_attempt[i];
+        let delay = exec_retry_delay(attempt, s.local.rebroadcast);
+        s.ex_state[i] = X_RETRY;
+        s.ex_at[i] = sadd(s.now, delay);
+        s.ex_attempt[i] = if attempt < u32::MAX { attempt + 1 } else { attempt };
+        if outcome == 2 {
+            let h = s.height;
+            local_fault(&mut o, 3, h, 0);
+        }
+        return;
+    }
+    let mut k = call(OP_ON_OUTCOME);
+    k.a = bh;
+    go(&mut s, &mut o, k);
+}
+
+fn after_body(s: &mut Core, o: &mut Out, bh: u64) {
+    flush_pending_apply(&mut s, &mut o);
+    if s.halted || s.awaiting {
+        return;
+    }
+    let h0 = s.height;
+    if s.held.some && s.held.bh == bh {
+        go_op(&mut s, &mut o, OP_MAYBE_EXECUTE);
+        if !same_height(&s, h0) {
+            return;
+        }
+    }
+    if s.resend_some && s.resend_bh == bh {
+        go_op(&mut s, &mut o, OP_RESEND_RECORDED);
+        if !same_height(&s, h0) {
+            return;
+        }
+    }
+    let reproposal = s.high_tc.some && s.high_tc.high.some && s.high_tc.high.bh == bh;
+    if s.repropose && reproposal {
+        go_op(&mut s, &mut o, OP_TRY_REPROPOSE);
+    }
+}
+
+fn on_body(s: &mut Core, o: &mut Out, h: Header) {
+    let w = find_want(&s, h.bh);
+    if w >= 8 {
+        return;
+    }
+    let height = s.wa_h[w];
+    if h.height != height || !config_ready(&s, height) {
+        return;
+    }
+    put_body(&mut s, &mut o, h);
+    after_body(&mut s, &mut o, h.bh);
+}
+
+fn on_block_applied(s: &mut Core, o: &mut Out, a: u64, bh: u64, h: Header, cfg: u64) {
+    let committed = if a == s.tip.height {
+        bh == s.tip.bh
+    } else if sadd(a, 1) == s.tip.height {
+        s.tip.prev_some && s.tip.prev_bh == bh
+    } else {
+        false
+    };
+    let valid = a == sadd(s.applied, 1) && h.height == a && h.bh == bh && committed;
+    if !valid {
+        halt(&mut s, &mut o, 5, 0);
+        return;
+    }
+    if cfg != 0 {
+        unsupported(&mut o, U_EPOCH, cfg);
+        halt(&mut s, &mut o, 5, 0);
+        return;
+    }
+    let later = sadd(a, 2);
+    let continuation = config_ready(&s, a)
+        && h.epoch == s.epoch
+        && epoch_contains(&s, a)
+        && a != s.epoch_last
+        && epoch_contains(&s, later);
+    let conflicting = config_known(&s, later) && !config_ready(&s, later);
+    if !continuation || conflicting {
+        halt(&mut s, &mut o, 5, 0);
+        return;
+    }
+    s.applied = a;
+    config_insert(&mut s, &mut o, later, true);
+    remember_header(&mut s, &mut o, h);
+    let floor = ssub(s.tip.height, 1);
+    config_retain_from(&mut s, floor);
+    if s.awaiting {
+        let next = sadd(s.tip.height, 1);
+        if config_ready(&s, next) {
+            let mut k = call(OP_ENTER_HEIGHT);
+            k.a = next;
+            k.flag = true;
+            go(&mut s, &mut o, k);
+        }
+    } else if sadd(a, 1) == s.height {
+        go_op(&mut s, &mut o, OP_MAYBE_EXECUTE);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Public entry points.
+
+fn empty_local() -> Local {
+    Local {
+        t_base: 0,
+        t_max: 0,
+        start_cap: 0,
+        decay_after: 0,
+        rebroadcast: 0,
+        keepalive: 0,
+        build_timeout: 0,
+        fetch_retry: 0,
+        sync_batch: 0,
+        sync_retry: 0,
+        sync_max_bytes: 0,
+        max_observers: 0,
+    }
+}
+
+fn empty_tip() -> Tip {
+    Tip {
+        height: 0,
+        bh: 0,
+        res: 0,
+        qc: no_qc(),
+        exec_ok: false,
+        exec_req_some: false,
+        exec_req: 0,
+        prev_some: false,
+        prev_bh: 0,
+        prev_res: 0,
+        prev_qc: no_qc(),
+    }
+}
+
+pub fn new_out() -> Out {
+    Out { w: [0u64; 32768], len: 0, start: 0, full: false }
+}
+
+pub fn out_len(o: &Out) -> usize {
+    o.len
+}
+
+pub fn out_word(o: &Out, i: usize) -> u64 {
+    if i < o.len && i < MAXW { o.w[i] } else { 0 }
+}
+
+pub fn new_core() -> Core {
+    Core {
+        local: empty_local(),
+        params: Params { block_time: 0, payload_retry: 0, e_max: 0, a_max: 0, max_block_bytes: 0 },
+        n: 4,
+        genesis: 0,
+        window: 1,
+        nonce: 0,
+        member: false,
+        member_index: 0,
+        unanchored: false,
+        abstain_below: 0,
+        restore: no_record(),
+        taken: no_record(),
+        probe_some: [false; 32],
+        probe_h: [0u64; 32],
+        probe_epoch: false,
+        last_probe: 0,
+        halted: false,
+        now: 0,
+        tip: empty_tip(),
+        applied: 0,
+        cf_used: [false; 16],
+        cf_h: [0u64; 16],
+        cf_ready: [false; 16],
+        rh_start: 0,
+        rh_len: 0,
+        rh_h: [0u64; 136],
+        rh_nskip: [0usize; 136],
+        rh_skip: [0u32; 4352],
+        pa_start: 0,
+        pa_len: 0,
+        pa_h: [0u64; 16],
+        pa_bh: [0u64; 16],
+        pa_view: [0u64; 16],
+        pa_res: [0u64; 16],
+        pa_signers: [0u64; 16],
+        pa_parent: [0u64; 16],
+        pa_parent_res: [0u64; 16],
+        awaiting: true,
+        height: 0,
+        view: 0,
+        epoch: 0,
+        epoch_first: 0,
+        epoch_last: 0,
+        perm: [0u32; 32],
+        topo: topo_empty(),
+        t_enter: 0,
+        t_prop_some: false,
+        t_prop: 0,
+        t_body_some: false,
+        t_body: 0,
+        late_entry: false,
+        asked: false,
+        manifest_hint: false,
+        me_some: false,
+        me_index: 0,
+        me_signs: false,
+        safety: no_record(),
+        persisted: no_record(),
+        tv_some: false,
+        tv: 0,
+        held: no_prop(),
+        held_expected_some: false,
+        held_expected: 0,
+        stage: 0,
+        hint: 0,
+        t_ready_some: false,
+        t_ready: 0,
+        t_pqc_some: false,
+        t_pqc: 0,
+        t_lastvote_some: false,
+        t_lastvote: 0,
+        mine_prop: no_prop(),
+        mine_prep: no_vote(),
+        mine_commit: no_vote(),
+        mine_tmo: no_tmo(),
+        rx_some: [false; 2],
+        rx_next: [0u64; 2],
+        rx_k: [0u32; 2],
+        rx_sent: [0u64; 2],
+        build_kind: B_IDLE,
+        build_at: 0,
+        build_req: 0,
+        build_ready: false,
+        fb_some: false,
+        fb_h: 0,
+        fb_v: 0,
+        fb_parent: 0,
+        fb_parent_res: 0,
+        fb_payload_some: false,
+        fb_payload: 0,
+        fb_len: 0,
+        fb_adm: false,
+        fb_auth_some: false,
+        fb_auth: no_header(),
+        fb_auth_justify: no_tc(),
+        cd_some: false,
+        cd_h: 0,
+        cd_parent: 0,
+        cd_parent_res: 0,
+        cd_at: 0,
+        cr_some: [false; 32],
+        cr_at: [0u64; 32],
+        repropose: false,
+        resend_some: false,
+        resend_bh: 0,
+        padm_some: false,
+        padm_bh: 0,
+        prec_some: false,
+        prec_req: 0,
+        prec_bh: 0,
+        prec_view: 0,
+        psent_some: false,
+        psent_at: 0,
+        repushed: [false; 32],
+        req_pushed: [false; 32],
+        ans_n: 0,
+        ans_view: [0u64; 128],
+        ans_signer: [0u32; 128],
+        pl_used: [false; 8],
+        pl_view: [0u64; 8],
+        pl_commit: [false; 8],
+        pv_some: [false; 256],
+        pv_bh: [0u64; 256],
+        pv_res: [0u64; 256],
+        to_some: [false; 32],
+        to_view: [0u64; 32],
+        th_some: [false; 32],
+        th_height: [0u64; 32],
+        th_view: [0u64; 32],
+        th_bh: [0u64; 32],
+        th_res: [0u64; 32],
+        th_signers: [0u64; 32],
+        high_pqc: no_qc(),
+        high_tc: no_tc(),
+        bl_used: [false; 16],
+        bl_bh: [0u64; 16],
+        bl_height: [0u64; 16],
+        bl_view: [0u64; 16],
+        bl_proposer: [0u32; 16],
+        bl_parent: [0u64; 16],
+        bl_parent_res: [0u64; 16],
+        bl_payload: [0u64; 16],
+        bl_len: [0u64; 16],
+        bl_cw: [0u64; 16],
+        bl_avail: [0u64; 16],
+        bl_nskip: [0usize; 16],
+        bl_skip: [0u32; 512],
+        bl_epoch: [0u64; 16],
+        ex_used: [false; 16],
+        ex_bh: [0u64; 16],
+        ex_state: [0u8; 16],
+        ex_since: [0u64; 16],
+        ex_req: [0u64; 16],
+        ex_attempt: [0u32; 16],
+        ex_at: [0u64; 16],
+        ex_res: [0u64; 16],
+        next_req: 0,
+        wa_used: [false; 8],
+        wa_bh: [0u64; 8],
+        wa_h: [0u64; 8],
+        wa_nsrc: [0usize; 8],
+        wa_src: [0u32; 320],
+        wa_cursor: [0usize; 8],
+        wa_attempt: [0u32; 8],
+        wa_next: [0u64; 8],
+        pm: pm_new(empty_local(), 1),
+        reported_t_req: 0,
+        sy_verified: 0,
+        sy_hint: 0,
+        sy_nsrc: 0,
+        sy_src: [0u32; 64],
+        sy_rotate: 0,
+        sy_refresh_some: false,
+        sy_refresh: 0,
+        sy_out_some: false,
+        sy_out_peer: 0,
+        sy_out_deadline: 0,
+        sy_empty: [false; 32],
+        sy_nempty: 0,
+        pe_known: [false; 32],
+        pe_h: [0u64; 32],
+        pe_v: [0u64; 32],
+        pe_ph_some: [false; 32],
+        pe_ph: [0u64; 32],
+        pe_status_some: [false; 32],
+        pe_status_at: [0u64; 32],
+        pe_replied_some: [false; 32],
+        pe_replied_at: [0u64; 32],
+        pe_echoed_some: [false; 32],
+        pe_echoed_at: [0u64; 32],
+        pe_committed: [0u64; 32],
+        last_status_some: false,
+        last_status: 0,
+        last_rebroadcast: 0,
+    }
+}
+
+fn reset_out(o: &mut Out) {
+    o.len = 0;
+    o.start = 0;
+    o.full = false;
+}
+
+/// Whether R5 needs the record height's authority before its certificates verify.
+fn has_round_certificates(r: Record) -> bool {
+    r.lock.some
+        || r.high_tc.some
+        || (r.tmo_some && r.tmo_high.some)
+        || (r.prop_some && r.prop_justify.some)
+}
+
+/// `Core::new` and `restore` (Rust `restart.rs`) for one configured key. The core must be
+/// fresh (`new_core`).
+pub fn start(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
+    reset_out(&mut o);
+    let mut c = Cur { pos: 0, len: len, bad: false };
+    let now = rd(&ev, &mut c);
+    let n64 = rd(&ev, &mut c);
+    let member = rd_bool(&ev, &mut c);
+    let member_index = rd_u32(&ev, &mut c);
+    let retired = rd_bool(&ev, &mut c);
+    let genesis = rd(&ev, &mut c);
+    let window = rd(&ev, &mut c);
+    let nonce = rd(&ev, &mut c);
+    let epoch = rd(&ev, &mut c);
+    let first = rd(&ev, &mut c);
+    let last = rd(&ev, &mut c);
+    if c.bad || n64 < 4 || n64 > 31 || (n64 - 1) % 3 != 0 || retired || window < 1 || window > 134 {
+        unsupported(&mut o, U_INPUT, 1);
+        return false;
+    }
+    let n = n64 as usize;
+    s.n = n;
+    s.member = member;
+    s.member_index = if member { member_index } else { 999 };
+    s.genesis = genesis;
+    s.window = window;
+    s.nonce = nonce;
+    s.epoch = epoch;
+    s.epoch_first = first;
+    s.epoch_last = last;
+    let mut l = empty_local();
+    l.t_base = rd(&ev, &mut c);
+    l.t_max = rd(&ev, &mut c);
+    l.start_cap = rd_u32(&ev, &mut c);
+    l.decay_after = rd_u32(&ev, &mut c);
+    l.rebroadcast = rd(&ev, &mut c);
+    l.keepalive = rd(&ev, &mut c);
+    l.build_timeout = rd(&ev, &mut c);
+    l.fetch_retry = rd(&ev, &mut c);
+    l.sync_batch = rd(&ev, &mut c);
+    l.sync_retry = rd(&ev, &mut c);
+    l.sync_max_bytes = rd(&ev, &mut c);
+    l.max_observers = rd(&ev, &mut c);
+    s.local = l;
+    let mut p = s.params;
+    p.block_time = rd(&ev, &mut c);
+    p.payload_retry = rd(&ev, &mut c);
+    p.e_max = rd(&ev, &mut c);
+    p.a_max = rd(&ev, &mut c);
+    p.max_block_bytes = rd(&ev, &mut c);
+    s.params = p;
+    let tip_h = rd(&ev, &mut c);
+    let tip_bh = rd(&ev, &mut c);
+    let tip_res = rd(&ev, &mut c);
+    let header_some = rd_bool(&ev, &mut c);
+    let header = if header_some { rd_header(&ev, &mut c) } else { no_header() };
+    let tip_qc = rd_qc(&ev, &mut c);
+    let nconfigs = rd(&ev, &mut c);
+    if nconfigs > 16 {
+        c.bad = true;
+    }
+    let mut i: u64 = 0;
+    while i < nconfigs && i < 16
+        decreases 16 - i
+    {
+        let h = rd(&ev, &mut c);
+        let ready = rd_bool(&ev, &mut c);
+        config_insert(&mut s, &mut o, h, ready);
+        i += 1;
+    }
+    let mut m: usize = 0;
+    while m < n && m < 32
+        decreases 32 - m
+    {
+        s.perm[m] = rd_u32(&ev, &mut c);
+        m += 1;
+    }
+    let nrecent = rd(&ev, &mut c);
+    if nrecent > 4096 {
+        c.bad = true;
+    }
+    let mut last_some = false;
+    let mut last_h: u64 = 0;
+    let mut r: u64 = 0;
+    while r < nrecent && r < 4096
+        decreases 4096 - r
+    {
+        let mut h = no_header();
+        h.height = rd(&ev, &mut c);
+        let ns = rd(&ev, &mut c);
+        if ns > 32 {
+            c.bad = true;
+            return false;
+        }
+        h.nskip = ns as usize;
+        let mut k: usize = 0;
+        while k < h.nskip && k < 32
+            decreases 32 - k
+        {
+            h.skip[k] = rd_u32(&ev, &mut c);
+            k += 1;
+        }
+        if last_some && h.height < last_h {
+            // Recorded headers arrive in height order; anything else is outside the scope.
+            unsupported(&mut o, U_INPUT, 4);
+            return false;
+        }
+        if h.height <= tip_h && !(last_some && h.height == last_h) {
+            remember_header(&mut s, &mut o, h);
+            last_some = true;
+            last_h = h.height;
+        }
+        r += 1;
+    }
+    let rstate = rd(&ev, &mut c);
+    let record = if rstate == 1 { rd_record(&ev, &mut c) } else { no_record() };
+    if c.bad || c.pos != len || rstate > 2 {
+        unsupported(&mut o, U_INPUT, 2);
+        return false;
+    }
+    // Core::blank.
+    s.now = now;
+    s.t_enter = now;
+    s.last_probe = now;
+    s.last_rebroadcast = now;
+    s.tip = Tip {
+        height: tip_h,
+        bh: tip_bh,
+        res: tip_res,
+        qc: tip_qc,
+        exec_ok: false,
+        exec_req_some: false,
+        exec_req: 0,
+        prev_some: header_some,
+        prev_bh: header.parent,
+        prev_res: header.parent_res,
+        prev_qc: no_qc(),
+    };
+    s.applied = tip_h;
+    s.awaiting = true;
+    s.height = tip_h;
+    s.view = 0;
+    s.topo = topo_empty();
+    let eff = effective_t_max(s.local, s.params, n);
+    s.pm = pm_new(s.local, eff);
+    // restore: R1.
+    if rstate == 2 {
+        halt(&mut s, &mut o, 0, 0);
+        finish_call(&mut s, &mut o);
+        return !o.full;
+    }
+    s.persisted = record;
+    // R5: the block store lost the last commit.
+    let t = s.tip.height;
+    let candidate = rstate == 1 && record.height == sadd(t, 2);
+    if candidate && (config_ready(&s, record.height) || !has_round_certificates(record)) {
+        let q = record.parent;
+        let next = sadd(t, 1);
+        let valid = q.some
+            && q.commit
+            && q.height == next
+            && config_ready(&s, next)
+            && epoch_contains(&s, next)
+            && verify_qc(&s, q);
+        if !valid {
+            halt(&mut s, &mut o, 1, 0);
+            finish_call(&mut s, &mut o);
+            return !o.full;
+        }
+        install_commit(&mut s, &mut o, q);
+        if s.halted {
+            finish_call(&mut s, &mut o);
+            return !o.full;
+        }
+    }
+    // Classification against the (possibly advanced) tip: R2, R3, R4, R6.
+    let t2 = s.tip.height;
+    s.unanchored = false;
+    s.abstain_below = 0;
+    s.restore = no_record();
+    if rstate == 0 {
+        s.unanchored = true;
+        local_fault(&mut o, 4, 0, 0);
+    } else if record.height == sadd(t2, 1) {
+        s.restore = record;
+    } else if record.height > sadd(t2, 1) {
+        s.abstain_below = record.height;
+        s.restore = record;
+        local_fault(&mut o, 5, record.height, 0);
+    }
+    let mut k = call(OP_ENTER_HEIGHT);
+    k.a = sadd(t2, 1);
+    k.flag = true;
+    go(&mut s, &mut o, k);
+    finish_call(&mut s, &mut o);
+    !o.full
+}
+
+/// Rust `Core::handle`: one event, then `finish_call`.
+pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
+    reset_out(&mut o);
+    let mut c = Cur { pos: 0, len: len, bad: false };
+    let now = rd(&ev, &mut c);
+    let kind = rd(&ev, &mut c);
+    if c.bad {
+        unsupported(&mut o, U_INPUT, 3);
+        return false;
+    }
+    s.now = max64(s.now, now);
+    if s.halted {
+        // serve_only: payload requests are still served; sync is outside the scope.
+        if kind == 1 {
+            let from = rd_u32(&ev, &mut c);
+            let mk = rd(&ev, &mut c);
+            if mk == 8 {
+                let h = rd(&ev, &mut c);
+                let bh = rd(&ev, &mut c);
+                begin(&mut o, A_SERVE_PAYLOAD);
+                put(&mut o, from as u64);
+                put(&mut o, h);
+                put(&mut o, bh);
+                finish(&mut o);
+            } else if mk == 6 {
+                unsupported(&mut o, U_SYNC, 6);
+            }
+        }
+        return !o.full;
+    }
+    if kind == 0 {
+        on_tick(&mut s, &mut o);
+    } else if kind == 1 {
+        on_message(&mut s, &mut o, &ev, &mut c);
+    } else if kind == 2 {
+        let req = rd(&ev, &mut c);
+        let some = rd_bool(&ev, &mut c);
+        let hash = if some { rd(&ev, &mut c) } else { 0 };
+        let size = if some { rd(&ev, &mut c) } else { 0 };
+        if !c.bad {
+            on_payload_built(&mut s, &mut o, req, some, hash, size);
+        }
+    } else if kind == 3 {
+        let req = rd(&ev, &mut c);
+        on_payload_ready(&mut s, &mut o, req);
+    } else if kind == 4 {
+        on_control_witness_built(&mut s, &mut o, &ev, &mut c);
+    } else if kind == 6 {
+        let bh = rd(&ev, &mut c);
+        let req = rd(&ev, &mut c);
+        let outcome = rd(&ev, &mut c);
+        let res = if outcome == 0 { rd(&ev, &mut c) } else { 0 };
+        let adm_ok = if outcome == 0 { rd_bool(&ev, &mut c) } else { false };
+        if !c.bad && outcome <= 3 {
+            on_executed(&mut s, &mut o, bh, req, outcome, res, adm_ok);
+        }
+    } else if kind == 7 {
+        let h = rd_header(&ev, &mut c);
+        if !c.bad {
+            on_body(&mut s, &mut o, h);
+        }
+    } else if kind == 8 {
+        let req = rd(&ev, &mut c);
+        let h = rd_header(&ev, &mut c);
+        if !c.bad {
+            on_payload_authored(&mut s, &mut o, req, h);
+        }
+    } else if kind == 9 {
+        let req = rd(&ev, &mut c);
+        let some = rd_bool(&ev, &mut c);
+        on_admission_recovered(&mut s, &mut o, req, some);
+    } else if kind == 10 {
+        let sk = rd(&ev, &mut c);
+        let h = rd(&ev, &mut c);
+        let v = rd(&ev, &mut c);
+        begin(&mut o, A_FAULT);
+        put(&mut o, 0);
+        put(&mut o, sk);
+        put(&mut o, h);
+        put(&mut o, v);
+        finish(&mut o);
+    } else if kind == 12 {
+        let a = rd(&ev, &mut c);
+        let bh = rd(&ev, &mut c);
+        let h = rd_header(&ev, &mut c);
+        let cfg = rd(&ev, &mut c);
+        if !c.bad {
+            on_block_applied(&mut s, &mut o, a, bh, h, cfg);
+        }
+    } else if kind == 13 {
+        let h = rd(&ev, &mut c);
+        halt(&mut s, &mut o, 4, h);
+    } else if kind == 14 {
+        let h = rd(&ev, &mut c);
+        halt(&mut s, &mut o, 3, h);
+    } else {
+        // Application-control bytes and manifest rejection are outside the compared scope.
+        unsupported(&mut o, U_INPUT, 200 + kind);
+    }
+    if c.bad {
+        unsupported(&mut o, U_INPUT, 300 + kind);
+    }
+    finish_call(&mut s, &mut o);
+    !o.full
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests.
+
+#[test]
+fn quorum_and_exact_signer_rules() {
+    let a = quorum_reached(4, 3);
+    let b = quorum_reached(4, 2);
+    let c = quorum_reached(7, 5);
+    let d = quorum_reached(7, 4);
+    let e = quorum_reached(31, 21);
+    let g = quorum_reached(31, 20);
+    assert a && !b && c && !d && e && !g;
+    let first = first_seats(0x2d, 3);
+    let count = seat_count(0x2d);
+    assert first == 0x0d && count == 4;
+}
+
+#[test]
+fn lock_tc_and_view_rules() {
+    let a = raises_lock(false, 0, 0);
+    let b = raises_lock(true, 2, 2);
+    let c = raises_lock(true, 2, 3);
+    assert a && !b && c;
+    let d = tc_rule_holds(0, true, 1, 2);
+    let e = tc_rule_holds(1, true, 1, 2);
+    let g = tc_rule_holds(1, false, 1, 2);
+    assert d && !e && g;
+    let h = joins_view(3, 2, true, 2);
+    let i = joins_view(3, 2, true, 3);
+    let j = joins_view(1, 2, false, 0);
+    assert h && !i && !j;
+    let t0 = view_timeout(2000, 30000, 0);
+    let t1 = view_timeout(2000, 30000, 1);
+    let t2 = view_timeout(2000, 30000, 2);
+    let t9 = view_timeout(2000, 30000, 9);
+    assert t0 == 2000 && t1 == 3000 && t2 == 4500 && t9 == 30000;
+}
+
+#[test]
+fn execute_before_vote_and_reservations() {
+    let a = may_prepare(true, true, true, false);
+    let b = may_prepare(true, false, true, false);
+    let c = may_prepare(true, true, false, false);
+    let d = may_prepare(true, true, true, true);
+    assert a && !b && !c && !d;
+    let e = reservation_allows(true, 3, 7, 9, 3, 7, 9);
+    let g = reservation_allows(true, 3, 7, 9, 3, 8, 9);
+    let h = reservation_allows(true, 3, 7, 9, 4, 8, 9);
+    let i = reservation_allows(true, 4, 7, 9, 3, 7, 9);
+    assert e && !g && h && !i;
+}
+
+#[test]
+fn persist_before_send_cover() {
+    let mut r = no_record();
+    let none = covers_prepare(r, 0, 1, 2);
+    r.some = true;
+    r.prep_some = true;
+    r.prep_view = 1;
+    r.prep_bh = 5;
+    r.prep_res = 6;
+    let exact = covers_prepare(r, 1, 5, 6);
+    let other = covers_prepare(r, 1, 5, 7);
+    assert !none && exact && !other;
+}
+
+#[test]
+fn genesis_start_drives_control_and_waits_for_status() {
+    // n = 4, member seat 3 (the first leader), genesis 0, configurations for heights 1 and
+    // 2, an empty record.
+    let ev = [
+        1000000u64,
+        4,
+        1,
+        3,
+        0,
+        0,
+        128,
+        77,
+        0,
+        0,
+        0xffff_ffff_ffff_ffff,
+        2000,
+        30000,
+        4,
+        8,
+        500,
+        5000,
+        200,
+        250,
+        64,
+        1000,
+        17041440,
+        64,
+        1000,
+        5000,
+        4000,
+        1000,
+        16777216,
+        0,
+        1,
+        2,
+        0,
+        0,
+        2,
+        1,
+        1,
+        2,
+        1,
+        0,
+        3,
+        2,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ];
+    let mut s = new_core();
+    let mut o = new_out();
+    let ok = start(&mut s, &mut o, &ev, 53);
+    let len = out_len(&o);
+    let count = out_word(&o, 0);
+    let code = out_word(&o, 1);
+    let height = out_word(&o, 2);
+    let wake = next_wakeup(&s);
+    assert ok && len == 5 && count == 4 && code == 5 && height == 1 && wake == 0;
+}

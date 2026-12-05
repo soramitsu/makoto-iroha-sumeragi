@@ -1,0 +1,536 @@
+// Sans-I/O Sumeragi reducer: one function from (state, input event) to (state, ordered
+// actions), with no clock, randomness or I/O inside. Time arrives in every event. Events
+// and actions are canonical word sequences (`conformance/reducer/FORMAT.md`): hashes are
+// opaque order-preserving identifiers and keys are canonical committee seats.
+//
+// The rules the reducer enforces are stated below as specified functions. The reducer
+// calls each of them at its decision point, so a change to one of these rules changes the
+// reducer's actions.
+
+/// Seats in the largest global committee (3f + 1 with f = 10), rounded up.
+pub const SEATS: usize = 32;
+
+/// A PrepareQC or CommitQC projection: signatures are verified at intake; the bitmap is the
+/// canonical seat set.
+#[derive(Copy)]
+pub struct Qc {
+    pub some: bool,
+    pub commit: bool,
+    pub height: u64,
+    pub view: u64,
+    pub bh: u64,
+    pub res: u64,
+    pub signers: u64,
+}
+
+/// A TimeoutCert projection: entries in seat order, each with its reported PrepareQC view.
+#[derive(Copy)]
+pub struct Tc {
+    pub some: bool,
+    pub height: u64,
+    pub view: u64,
+    pub k: usize,
+    pub signer: [u32; 32],
+    pub hq_some: [bool; 32],
+    pub hq: [u64; 32],
+    pub high: Qc,
+}
+
+/// Signed block header fields. `bh` is the header's identity, supplied with the header.
+#[derive(Copy)]
+pub struct Header {
+    pub some: bool,
+    pub bh: u64,
+    pub height: u64,
+    pub view: u64,
+    pub proposer: u32,
+    pub parent: u64,
+    pub parent_res: u64,
+    pub payload: u64,
+    pub len: u64,
+    pub cw: u64,
+    pub avail: u64,
+    pub nskip: usize,
+    pub skip: [u32; 32],
+    pub epoch: u64,
+}
+
+/// A proposal. `ad` is the attachment digest; it is unknown for the reducer's own
+/// proposals, whose attachments it compares structurally instead.
+#[derive(Copy)]
+pub struct Prop {
+    pub some: bool,
+    pub height: u64,
+    pub view: u64,
+    pub bh: u64,
+    pub ad: u64,
+    pub ad_known: bool,
+    pub justify: Tc,
+    pub parent: Qc,
+    pub header: Header,
+}
+
+#[derive(Copy)]
+pub struct Vote {
+    pub some: bool,
+    pub commit: bool,
+    pub height: u64,
+    pub view: u64,
+    pub bh: u64,
+    pub res: u64,
+    pub signer: u32,
+}
+
+#[derive(Copy)]
+pub struct Tmo {
+    pub some: bool,
+    pub height: u64,
+    pub view: u64,
+    pub high: Qc,
+    pub signer: u32,
+}
+
+/// The durable safety record of the signing key (§7.1), without signature bytes.
+#[derive(Copy)]
+pub struct Record {
+    pub some: bool,
+    pub height: u64,
+    pub parent: Qc,
+    pub prop_some: bool,
+    pub prop_view: u64,
+    pub prop_bh: u64,
+    pub prop_justify: Tc,
+    pub prop_sig: bool,
+    pub prep_some: bool,
+    pub prep_view: u64,
+    pub prep_bh: u64,
+    pub prep_res: u64,
+    pub prep_sig: bool,
+    pub tmo_some: bool,
+    pub tmo_view: u64,
+    pub tmo_high: Qc,
+    pub lock: Qc,
+    pub high_tc: Tc,
+}
+
+#[derive(Copy)]
+pub struct Tip {
+    height: u64,
+    bh: u64,
+    res: u64,
+    qc: Qc,
+    exec_ok: bool,
+    exec_req_some: bool,
+    exec_req: u64,
+    prev_some: bool,
+    prev_bh: u64,
+    prev_res: u64,
+    prev_qc: Qc,
+}
+
+/// The height's leader schedule (§2.1): permutation, demoted set and first leader.
+#[derive(Copy)]
+pub struct Topo {
+    height: u64,
+    n: usize,
+    perm: [u32; 32],
+    pos: [usize; 32],
+    dem: [bool; 32],
+    nd: [u32; 32],
+    na: usize,
+    k0: usize,
+}
+
+/// Pacemaker state (§9).
+#[derive(Copy)]
+pub struct Pm {
+    t_base: u64,
+    t_max_eff: u64,
+    level_cap: u32,
+    start_cap: u32,
+    decay_after: u32,
+    start_level: u32,
+    fast_streak: u32,
+    exec_some: bool,
+    exec_ms: u64,
+    lat_some: bool,
+    lat: u64,
+    qc_lat: u64,
+}
+
+#[derive(Copy)]
+pub struct Local {
+    t_base: u64,
+    t_max: u64,
+    start_cap: u32,
+    decay_after: u32,
+    rebroadcast: u64,
+    keepalive: u64,
+    build_timeout: u64,
+    fetch_retry: u64,
+    sync_batch: u64,
+    sync_retry: u64,
+    sync_max_bytes: u64,
+    max_observers: u64,
+}
+
+#[derive(Copy)]
+pub struct Params {
+    block_time: u64,
+    payload_retry: u64,
+    e_max: u64,
+    a_max: u64,
+    max_block_bytes: u64,
+}
+
+/// Read position in an input word sequence; `bad` records a short or malformed input.
+#[derive(Copy)]
+pub struct Cur {
+    pos: usize,
+    len: usize,
+    bad: bool,
+}
+
+/// An ordered list of recipient seats.
+#[derive(Copy)]
+pub struct Keys {
+    n: usize,
+    k: [u32; 64],
+}
+
+/// A small ordered set of hashes.
+#[derive(Copy)]
+pub struct Keys2 {
+    n: usize,
+    v: [u64; 8],
+}
+
+/// One reducer step in the single self-recursive dispatcher (the language has no mutual
+/// recursion, so every handler that can re-enter another is an arm of one function).
+#[derive(Copy)]
+pub struct Call {
+    op: u8,
+    a: u64,
+    b: u64,
+    flag: bool,
+    qc: Qc,
+    tc: Tc,
+    prop: Prop,
+    vote: Vote,
+    tmo: Tmo,
+}
+
+/// Ordered actions of one step, as length-prefixed word sequences.
+pub struct Out {
+    w: [u64; 32768],
+    len: usize,
+    start: usize,
+    full: bool,
+}
+
+/// The complete reducer state of one replica with one key.
+pub struct Core {
+    local: Local,
+    params: Params,
+    n: usize,
+    genesis: u64,
+    window: u64,
+    nonce: u64,
+    member: bool,
+    member_index: u32,
+    unanchored: bool,
+    abstain_below: u64,
+    restore: Record,
+    taken: Record,
+    probe_some: [bool; 32],
+    probe_h: [u64; 32],
+    probe_epoch: bool,
+    last_probe: u64,
+    halted: bool,
+    now: u64,
+    tip: Tip,
+    applied: u64,
+    cf_used: [bool; 16],
+    cf_h: [u64; 16],
+    cf_ready: [bool; 16],
+    rh_start: usize,
+    rh_len: usize,
+    rh_h: [u64; 136],
+    rh_nskip: [usize; 136],
+    rh_skip: [u32; 4352],
+    pa_start: usize,
+    pa_len: usize,
+    pa_h: [u64; 16],
+    pa_bh: [u64; 16],
+    pa_view: [u64; 16],
+    pa_res: [u64; 16],
+    pa_signers: [u64; 16],
+    pa_parent: [u64; 16],
+    pa_parent_res: [u64; 16],
+    awaiting: bool,
+    height: u64,
+    view: u64,
+    epoch: u64,
+    epoch_first: u64,
+    epoch_last: u64,
+    perm: [u32; 32],
+    topo: Topo,
+    t_enter: u64,
+    t_prop_some: bool,
+    t_prop: u64,
+    t_body_some: bool,
+    t_body: u64,
+    late_entry: bool,
+    asked: bool,
+    manifest_hint: bool,
+    me_some: bool,
+    me_index: u32,
+    me_signs: bool,
+    safety: Record,
+    persisted: Record,
+    tv_some: bool,
+    tv: u64,
+    held: Prop,
+    held_expected_some: bool,
+    held_expected: u64,
+    stage: u8,
+    hint: u8,
+    t_ready_some: bool,
+    t_ready: u64,
+    t_pqc_some: bool,
+    t_pqc: u64,
+    t_lastvote_some: bool,
+    t_lastvote: u64,
+    mine_prop: Prop,
+    mine_prep: Vote,
+    mine_commit: Vote,
+    mine_tmo: Tmo,
+    rx_some: [bool; 2],
+    rx_next: [u64; 2],
+    rx_k: [u32; 2],
+    rx_sent: [u64; 2],
+    build_kind: u8,
+    build_at: u64,
+    build_req: u64,
+    build_ready: bool,
+    fb_some: bool,
+    fb_h: u64,
+    fb_v: u64,
+    fb_parent: u64,
+    fb_parent_res: u64,
+    fb_payload_some: bool,
+    fb_payload: u64,
+    fb_len: u64,
+    fb_adm: bool,
+    fb_auth_some: bool,
+    fb_auth: Header,
+    fb_auth_justify: Tc,
+    cd_some: bool,
+    cd_h: u64,
+    cd_parent: u64,
+    cd_parent_res: u64,
+    cd_at: u64,
+    cr_some: [bool; 32],
+    cr_at: [u64; 32],
+    repropose: bool,
+    resend_some: bool,
+    resend_bh: u64,
+    padm_some: bool,
+    padm_bh: u64,
+    prec_some: bool,
+    prec_req: u64,
+    prec_bh: u64,
+    prec_view: u64,
+    psent_some: bool,
+    psent_at: u64,
+    repushed: [bool; 32],
+    req_pushed: [bool; 32],
+    ans_n: usize,
+    ans_view: [u64; 128],
+    ans_signer: [u32; 128],
+    pl_used: [bool; 8],
+    pl_view: [u64; 8],
+    pl_commit: [bool; 8],
+    pv_some: [bool; 256],
+    pv_bh: [u64; 256],
+    pv_res: [u64; 256],
+    to_some: [bool; 32],
+    to_view: [u64; 32],
+    th_some: [bool; 32],
+    th_height: [u64; 32],
+    th_view: [u64; 32],
+    th_bh: [u64; 32],
+    th_res: [u64; 32],
+    th_signers: [u64; 32],
+    high_pqc: Qc,
+    high_tc: Tc,
+    bl_used: [bool; 16],
+    bl_bh: [u64; 16],
+    bl_height: [u64; 16],
+    bl_view: [u64; 16],
+    bl_proposer: [u32; 16],
+    bl_parent: [u64; 16],
+    bl_parent_res: [u64; 16],
+    bl_payload: [u64; 16],
+    bl_len: [u64; 16],
+    bl_cw: [u64; 16],
+    bl_avail: [u64; 16],
+    bl_nskip: [usize; 16],
+    bl_skip: [u32; 512],
+    bl_epoch: [u64; 16],
+    ex_used: [bool; 16],
+    ex_bh: [u64; 16],
+    ex_state: [u8; 16],
+    ex_since: [u64; 16],
+    ex_req: [u64; 16],
+    ex_attempt: [u32; 16],
+    ex_at: [u64; 16],
+    ex_res: [u64; 16],
+    next_req: u64,
+    wa_used: [bool; 8],
+    wa_bh: [u64; 8],
+    wa_h: [u64; 8],
+    wa_nsrc: [usize; 8],
+    wa_src: [u32; 320],
+    wa_cursor: [usize; 8],
+    wa_attempt: [u32; 8],
+    wa_next: [u64; 8],
+    pm: Pm,
+    reported_t_req: u64,
+    sy_verified: u64,
+    sy_hint: u64,
+    sy_nsrc: usize,
+    sy_src: [u32; 64],
+    sy_rotate: usize,
+    sy_refresh_some: bool,
+    sy_refresh: u64,
+    sy_out_some: bool,
+    sy_out_peer: u32,
+    sy_out_deadline: u64,
+    sy_empty: [bool; 32],
+    sy_nempty: usize,
+    pe_known: [bool; 32],
+    pe_h: [u64; 32],
+    pe_v: [u64; 32],
+    pe_ph_some: [bool; 32],
+    pe_ph: [u64; 32],
+    pe_status_some: [bool; 32],
+    pe_status_at: [u64; 32],
+    pe_replied_some: [bool; 32],
+    pe_replied_at: [u64; 32],
+    pe_echoed_some: [bool; 32],
+    pe_echoed_at: [u64; 32],
+    pe_committed: [u64; 32],
+    last_status_some: bool,
+    last_status: u64,
+    last_rebroadcast: u64,
+}
+
+/// Quorum rule (§1, §3.4): with a committee of n = 3f + 1 seats, a PrepareQC, CommitQC or
+/// TimeoutCert forms from `n - f` equal votes.
+pub fn quorum_reached(n: usize, count: usize) -> bool
+    requires 1 <= n
+    ensures result == (count >= n - (n - 1) / 3);
+
+/// Exact signer sets (§1): a formed certificate takes exactly the first `q` present seats
+/// in canonical order, never a superset.
+pub fn first_seats(present: u64, q: usize) -> u64
+    ensures result & !present == 0;
+
+/// Number of seats in a signer bitmap.
+pub fn seat_count(bits: u64) -> usize
+    ensures result <= 64;
+
+/// Execute-before-vote (§6.0): a Prepare is cast only for the held proposal of the current
+/// view whose body is stored and whose execution returned Valid, with a result equal to
+/// every certified result for that block.
+pub fn may_prepare(current: bool, body: bool, valid: bool, conflicting: bool) -> bool
+    ensures result == (current && body && valid && !conflicting);
+
+/// Prepare reservation (§7.1): a recorded Prepare at a higher view, or at this view for
+/// another value, forbids a new Prepare.
+pub fn reservation_allows(
+    reserved: bool,
+    reserved_view: u64,
+    reserved_block: u64,
+    reserved_value: u64,
+    view: u64,
+    block: u64,
+    value: u64,
+) -> bool
+    ensures result
+        == (!reserved
+            || reserved_view < view
+            || (reserved_view == view && reserved_block == block && reserved_value == value));
+
+/// Lock (§6.3): the lock, the highest PrepareQC, moves only to a strictly higher view.
+pub fn raises_lock(locked: bool, lock_view: u64, view: u64) -> bool
+    ensures result == (!locked || view > lock_view);
+
+/// TC rule (§6.2): a proposal of a view above zero whose justifying TC carries a PrepareQC
+/// re-proposes exactly that QC's block.
+pub fn tc_rule_holds(view: u64, carries: bool, locked_block: u64, block: u64) -> bool
+    ensures result == (view == 0 || !carries || locked_block == block);
+
+/// View change (§9.2): a replica joins view `w` once more than f timeouts are at `w` or
+/// above, `w` being the (f+1)-th highest timeout view.
+pub fn joins_view(w: u64, current: u64, timed_out: bool, timeout_view: u64) -> bool
+    ensures result == (w >= current && (!timed_out || timeout_view < w));
+
+/// View timeout (§9.1): T(L) = floor(t_base * 1.5^L) while that is below `t_max_eff`,
+/// and `t_max_eff` from there on.
+pub fn view_timeout(t_base: u64, t_max_eff: u64, level: u32) -> u64
+    ensures result <= t_max_eff;
+
+/// Persist-before-send (§7.1): an own Prepare leaves only when the last persisted record
+/// reserves exactly that Prepare.
+pub fn covers_prepare(persisted: Record, view: u64, block: u64, value: u64) -> bool
+    ensures result
+        == (persisted.some
+            && persisted.prep_some
+            && persisted.prep_view == view
+            && persisted.prep_bh == block
+            && persisted.prep_res == value);
+
+/// Persist-before-send for timeouts: the last persisted record reserves the timeout view.
+pub fn covers_timeout(persisted: Record, view: u64) -> bool
+    ensures result == (persisted.some && persisted.tmo_some && persisted.tmo_view == view);
+
+/// Persist-before-send for proposals: the last persisted record reserves the proposal.
+pub fn covers_proposal(persisted: Record, view: u64, block: u64) -> bool
+    ensures result
+        == (persisted.some
+            && persisted.prop_some
+            && persisted.prop_view == view
+            && persisted.prop_bh == block);
+
+/// Persist-before-send for Commit votes: the last persisted record locks the voted QC.
+pub fn covers_commit(persisted: Record, view: u64, block: u64) -> bool
+    ensures result
+        == (persisted.some
+            && persisted.lock.some
+            && persisted.lock.view == view
+            && persisted.lock.bh == block);
+
+/// A fresh replica state.
+pub fn new_core() -> Core;
+
+/// An empty action buffer.
+pub fn new_out() -> Out;
+
+/// Start (or restart) from an initialization record (`S` line words); writes the start
+/// actions. Returns false when the input is outside the supported scope.
+pub fn start(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool;
+
+/// One input event (`E` line words). Returns false when the input is outside the
+/// supported scope.
+pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool;
+
+/// The earliest time at which a Tick changes anything.
+pub fn next_wakeup(s: &Core) -> u64;
+
+/// Words written by the last start or step.
+pub fn out_len(o: &Out) -> usize;
+
+/// One output word, or zero past the end.
+pub fn out_word(o: &Out, i: usize) -> u64;

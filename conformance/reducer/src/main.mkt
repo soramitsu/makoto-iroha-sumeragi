@@ -1,0 +1,121 @@
+// Replays recorded Sumeragi inputs through the Makoto reducer. Input on stdin: records of
+// little-endian u64 words `[kind, len, word * len]`, kind 1 for an initialization record
+// (a fresh core starts from it) and 2 for an event. Output per record: one `A ...` line per
+// action, `X` when the input was outside the supported scope, then `W <next wakeup>`.
+
+const MAXEV: usize = 16384;
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value: u64 = 0;
+    let mut k: u32 = 0;
+    while k < 8
+        decreases 8 - k
+    {
+        let byte = read_byte();
+        match byte {
+            Some(v) => {
+                value = value | ((v as u64) << (8 * k));
+            }
+            None => {
+                return None;
+            }
+        }
+        k += 1;
+    }
+    Some(value)
+}
+
+fn emit(o: &reducer::Out)
+    uses io
+{
+    let len = reducer::out_len(&o);
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        let count = reducer::out_word(&o, i) as usize;
+        print_str("A");
+        let mut k: usize = 1;
+        while k <= count && i + k < len
+            decreases count + 1 - k
+        {
+            print_str(" ");
+            print_uint(reducer::out_word(&o, i + k));
+            k += 1;
+        }
+        println();
+        let advance = count + 1;
+        if advance > len - i {
+            i = len;
+        } else {
+            i += advance;
+        }
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut s = reducer::new_core();
+    let mut o = reducer::new_out();
+    let mut ev = [0u64; 16384];
+    let mut records: u64 = 0;
+    while records < u64::MAX
+        decreases u64::MAX - records
+    {
+        let first = read_word();
+        let kind = match first {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let second = read_word();
+        let len = match second {
+            Some(v) => v,
+            None => {
+                return 2;
+            }
+        };
+        if len > 16384 {
+            return 3;
+        }
+        let n = len as usize;
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let word = read_word();
+            match word {
+                Some(v) => {
+                    ev[i] = v;
+                }
+                None => {
+                    return 2;
+                }
+            }
+            i += 1;
+        }
+        let mut ok = false;
+        if kind == 1 {
+            s = reducer::new_core();
+            ok = reducer::start(&mut s, &mut o, &ev, n);
+        } else if kind == 2 {
+            ok = reducer::step(&mut s, &mut o, &ev, n);
+        } else {
+            return 4;
+        }
+        emit(&o);
+        if !ok {
+            print_str("X");
+            println();
+        }
+        print_str("W ");
+        print_uint(reducer::next_wakeup(&s));
+        println();
+        records += 1;
+    }
+    0
+}

@@ -1,0 +1,17 @@
+[package]
+name = "sumeragi_recorder"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+iroha_sumeragi = { path = "../src-snapshot/crates/iroha_sumeragi", features = ["sim"] }
+
+[workspace]
+
+[patch.crates-io]
+num-bigint = { path = "../src-snapshot/vendor/num-bigint-0.5.1" }
+
+[profile.dev]
+debug = 0
+incremental = false

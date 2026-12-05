@@ -93,7 +93,8 @@ These checks implement the structural portion of
 `crates/iroha_sumeragi/src/crypto.rs::Verifier` and sections 1 and 3.4 of
 `specs/sumeragi.md`. The projection functions perform structural checks only. Use the CommitQC and
 availability verifiers above when admitting original evidence. Timeout
-aggregate authentication, durable voting and state transitions remain open. The library performs no signing or I/O.
+aggregate authentication and durable voting remain open. The consensus state transitions
+are in the reducer described below. The library performs no signing or I/O.
 
 ## Replaying the checks
 
@@ -141,6 +142,34 @@ Run `python3 conformance/check_prepare.py --kamotsu "$KAMOTSU" --rust-reference 
 `qc_wire::verify_timeout_frame` verifies a complete Rust compact TimeoutCert at a selected Global height and view. It checks the ordered exact quorum, each signer's reported high view, the grouped timeout aggregate and the greatest carried PrepareQC. A successful return gives the byte range of that PrepareQC in the original frame, or an explicit absent result. A timeout is evidence of a view change. Only the CommitQC path advances the observer's certified height.
 
 The Rust source `conformance/timeout_reference.rs` forms valid aggregates and runs every certificate through the stock Sumeragi verifier. Build it with Iroha's `iroha_core`, `iroha_crypto`, `iroha_sumeragi` and `norito`. Run `python3 conformance/timeouts/compare.py --kamotsu "$KAMOTSU" --rust-reference "$TIMEOUT_REFERENCE"`. The comparison covers 132 decisions, including the difference between an absent high view and view zero.
+
+## Consensus reducer
+
+The `reducer` module is the Sumeragi state machine of `crates/iroha_sumeragi/src/machine`
+without I/O, clocks or randomness. `start` takes an initialization record and `step` takes
+one event with its time. Each writes the ordered actions, and `next_wakeup` returns the
+next timer. Events and actions are word sequences (`conformance/reducer/FORMAT.md`). The
+Rust core supplies block, payload and control-witness identities and verifies signatures.
+The reducer checks the structure of certificates: configuration, epoch and exactly `n − f`
+signers.
+
+`src/reducer.spec.mkt` states the enforced rules as specified functions. These cover the
+`n − f` quorum, exact signer sets, execute-before-vote, the Prepare reservation, the lock
+moving only to a higher view, the TC rule, the view-change join at the (f+1)-th highest
+timeout view, the view timeout and persist-before-send for every own Prepare, Commit,
+timeout and proposal. The reducer calls each rule where it makes that decision. Paths
+outside the compared scope emit action `99`. Those paths are sync responses, evidence,
+epoch boundaries, application-control bytes and R2 anchoring echoes.
+
+`conformance/reducer/compare.py` replays traces recorded from the Rust core through the
+reducer and compares every action word and every next wakeup. The traces are 13 simulator
+scenarios with n = 4, 7 and 31, and the recorder is in `conformance/reducer/recorder`. The
+same command then applies each mutation control. A mutation control changes one rule in a
+scratch copy and requires its named scenario to fail.
+
+```sh
+python3 conformance/reducer/compare.py
+```
 
 ## Use with Kamotsu
 
