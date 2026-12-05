@@ -1,0 +1,137 @@
+// Times the Makoto reducer on recorded inputs. `sumeragi_reducer_bench <passes> [decode]` reads
+// the replay records of `../src/main.mkt` from stdin into memory, then replays them `passes`
+// times without output (a fresh core at every initialization record) and prints
+// `elapsed_ms actions_per_pass`. Elapsed time covers only the passes; the host clock has
+// millisecond resolution, so callers choose enough passes. With `decode`, the passes only decode
+// the input words, which measures the share of a pass that is not the reducer.
+
+fn word_at(store: &[u8], at: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut k: u32 = 0;
+    while k < 8 && at + (k as usize) < store.len()
+        decreases 8 - k
+    {
+        v = v | ((store[at + (k as usize)] as u64) << (8 * k));
+        k += 1;
+    }
+    v
+}
+
+fn parse_count(arg: &[u8], n: usize) -> u64 {
+    let mut v: u64 = 0;
+    let mut i: usize = 0;
+    while i < n && i < 9
+        decreases 9 - i
+    {
+        let c = arg[i];
+        if c < 48 || c > 57 {
+            return 0;
+        }
+        v = v * 10 + (c - 48) as u64;
+        i += 1;
+    }
+    v
+}
+
+fn run(store: &mut [u8], passes: u64, reduce: bool) -> u8
+    uses io
+{
+    let mut used: usize = 0;
+    let mut more = true;
+    while more && used < store.len()
+        decreases store.len() - used
+    {
+        let byte = read_byte();
+        match byte {
+            Some(b) => {
+                store[used] = b;
+                used += 1;
+            }
+            None => {
+                more = false;
+            }
+        }
+    }
+    if more {
+        return 3;
+    }
+    let mut s = reducer::new_core();
+    let mut o = reducer::new_out();
+    let mut ev = [0u64; 16384];
+    let mut actions: u64 = 0;
+    let t0 = os_steady_ms();
+    let mut pass: u64 = 0;
+    while pass < passes
+        decreases passes - pass
+    {
+        actions = 0;
+        let mut at: usize = 0;
+        while at + 16 <= used
+            decreases used - at
+        {
+            let kind = word_at(&store, at);
+            let len = word_at(&store, at + 8) as usize;
+            if len > 16384 || at + 16 + 8 * len > used {
+                return 4;
+            }
+            let mut i: usize = 0;
+            while i < len
+                decreases len - i
+            {
+                ev[i] = word_at(&store, at + 16 + 8 * i);
+                i += 1;
+            }
+            if !reduce {
+                actions = actions ^ ev[len / 2];
+            } else if kind == 1 {
+                s = reducer::new_core();
+                let started = reducer::start(&mut s, &mut o, &ev, len);
+                if !started {
+                    return 5;
+                }
+            } else {
+                let stepped = reducer::step(&mut s, &mut o, &ev, len);
+                if !stepped {
+                    return 5;
+                }
+            }
+            let olen = reducer::out_len(&o);
+            let mut k: usize = 0;
+            while k < olen
+                decreases olen - k
+            {
+                let count = reducer::out_word(&o, k) as usize;
+                actions += 1;
+                if count + 1 > olen - k {
+                    k = olen;
+                } else {
+                    k += count + 1;
+                }
+            }
+            at += 16 + 8 * len;
+        }
+        pass += 1;
+    }
+    let t1 = os_steady_ms();
+    print_int(t1 - t0);
+    print_str(" ");
+    print_uint(actions);
+    println();
+    0
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut arg = [0u8; 32];
+    let n = os_arg(1, &mut arg);
+    if n <= 0 || n > 9 {
+        return 2;
+    }
+    let passes = parse_count(&arg, n as usize);
+    let mut mode = [0u8; 32];
+    let m = os_arg(2, &mut mode);
+    let reduce = m <= 0;
+    let code = run(&mut scratch_bytes(33554432), passes, reduce);
+    code
+}
