@@ -276,8 +276,16 @@ fn verify_signed(
         if sumeragi::signer_bit(&cert.bitmap, seat as u32) {
             // The checked global roster has exactly 48 bytes after each be16 width.
             let start = 6 + 50 * seat;
-            let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
-            if !added { return false; }
+            let added = arrayvec::try_extend_from_slice(
+                &mut signers,
+                &mut selected,
+                &keys,
+                start,
+                48,
+            );
+            if !added {
+                return false;
+            }
         }
         seat += 1;
     }
@@ -330,39 +338,65 @@ pub fn admit_roster(
     true
 }
 
-fn subject_matches(kind: VoteKind, cert: &Certificate, expected: Context,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
-    if cert.subject.kind != kind || cert.subject.context != expected { return false; }
+fn subject_matches(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if cert.subject.kind != kind || cert.subject.context != expected {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < 32 decreases 32 - i {
-        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] { return false; }
+    while i < 32
+        decreases 32 - i
+    {
+        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] {
+            return false;
+        }
         i += 1;
     }
     true
 }
 
-pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster> {
-    if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) { return None; }
+pub fn prepare_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> Option<AdmittedRoster> {
+    if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) {
+        return None;
+    }
     // The accepted global roster has exactly 4 + 50*n bytes and n <= 31.
     let seats = (key_bytes - 4) / 50;
     let mut points = bls_min_pk::empty_roster();
     let mut original = [0u8; 1554];
     let mut i: usize = 0;
-    while i < key_bytes decreases key_bytes - i {
+    while i < key_bytes
+        decreases key_bytes - i
+    {
         original[i] = keys[i];
         i += 1;
     }
     let mut seat: usize = 0;
-    while seat < seats decreases seats - seat {
+    while seat < seats
+        decreases seats - seat
+    {
         let mut key = [0u8; 48];
         i = 0;
-        while i < 48 decreases 48 - i {
+        while i < 48
+            decreases 48 - i
+        {
             key[i] = keys[6 + 50 * seat + i];
             i += 1;
         }
         let added = bls_min_pk::push_key(&mut points, &key);
-        if !added {return None;}
+        if !added {
+            return None;
+        }
         seat += 1;
     }
     Some(AdmittedRoster { context: expected, seats: seats, keys: original, points: points })
@@ -372,36 +406,90 @@ fn same_epoch(a: Context, b: Context) -> bool {
     a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
 }
 
-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool {
-    if !same_epoch(roster.context, expected) || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {return false;}
+pub fn roster_matches(
+    roster: &AdmittedRoster,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+) -> bool {
+    if !same_epoch(roster.context, expected)
+        || key_bytes != 4 + 50 * roster.seats
+        || key_bytes > keys.len() {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < key_bytes decreases key_bytes - i {
-        if keys[i] != roster.keys[i] { return false; }
+    while i < key_bytes
+        decreases key_bytes - i
+    {
+        if keys[i] != roster.keys[i] {
+            return false;
+        }
         i += 1;
     }
     true
 }
 
-fn verify_admitted(kind: VoteKind, cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
-    if !same_epoch(roster.context, expected)
-        || !subject_matches(kind, &cert, expected, &core_hash, &execution_result)
-        || !sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes) {
+fn matches_admitted(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    same_epoch(roster.context, expected)
+        && subject_matches(kind, &cert, expected, &core_hash, &execution_result)
+        && sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes)
+}
+
+fn verify_admitted(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if !matches_admitted(kind, &cert, expected, &roster, &core_hash, &execution_result) {
         return false;
     }
     let digest = vote_digest(&cert);
-    bls_min_pk::verify_selected(&roster.points, &cert.bitmap, cert.bitmap_bytes, &digest, &cert.signature)
+    bls_min_pk::verify_selected(
+        &roster.points,
+        &cert.bitmap,
+        cert.bitmap_bytes,
+        &digest,
+        &cert.signature,
+    )
 }
 
-pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+pub fn verify_commit_admitted(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
     verify_admitted(VoteKind::Commit, &cert, expected, &roster, &core_hash, &execution_result)
 }
 
-pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+pub fn verify_prepare_admitted(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
     cert.subject.view == expected_view
-        && verify_admitted(VoteKind::Prepare, &cert, expected, &roster, &core_hash, &execution_result)
+        && verify_admitted(
+            VoteKind::Prepare,
+            &cert,
+            expected,
+            &roster,
+            &core_hash,
+            &execution_result,
+        )
 }
 
 #[test]
@@ -578,19 +666,16 @@ fn timeout_digest(ctx: Context, view: u64, present: bool, high: u64) -> [u8; 32]
     sha2::finalize(&h)
 }
 
-fn timeout_signature(
-    entries: &Timeouts,
-    ctx: Context,
-    view: u64,
-    keys: &[u8],
-    sig: &[u8; 96],
-) -> bool {
-    let mut selected = [0u8; 1488];
-    let mut digests = [0u8; 992];
-    let mut sizes = [0usize; 31];
+#[derive(Copy)]
+struct TimeoutGroups {
+    count: usize,
+    bitmaps: [u8; 124],
+    digests: [u8; 992],
+}
+
+fn timeout_groups(entries: &Timeouts, ctx: Context, view: u64) -> TimeoutGroups {
+    let mut out = TimeoutGroups { count: 0, bitmaps: [0u8; 124], digests: [0u8; 992] };
     let mut grouped = [false; 31];
-    let mut groups: usize = 0;
-    let mut signers = arrayvec::new(selected.len());
     let mut i: usize = 0;
     while i < entries.count
         decreases entries.count - i
@@ -601,7 +686,7 @@ fn timeout_signature(
             while k < 32
                 decreases 32 - k
             {
-                digests[groups * 32 + k] = digest[k];
+                out.digests[out.count * 32 + k] = digest[k];
                 k += 1;
             }
             let mut j = i;
@@ -611,29 +696,74 @@ fn timeout_signature(
                 if entries.present[j] == entries.present[i]
                     && entries.high_views[j] == entries.high_views[i] {
                     grouped[j] = true;
-                    sizes[groups] += 1;
-                    let start = 6 + 50 * (entries.signers[j] as usize);
-                    let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
-                    if !added { return false; }
+                    let seat = entries.signers[j] as usize;
+                    out.bitmaps[4 * out.count + seat / 8] |= 1u8 << ((seat % 8) as u32);
                 }
                 j += 1;
             }
-            groups += 1;
+            out.count += 1;
         }
         i += 1;
     }
-    let used = arrayvec::len(&signers);
-    bls_min_pk::verify_groups(&selected, used, &sizes, groups, &digests, groups * 32, &sig)
+    out
 }
 
-pub fn verify_timeout_frame(
+fn timeout_signature(groups: &TimeoutGroups, keys: &[u8], seats: usize, sig: &[u8; 96]) -> bool {
+    let mut selected = [0u8; 1488];
+    let mut sizes = [0usize; 31];
+    let mut signers = arrayvec::new(selected.len());
+    let mut group: usize = 0;
+    while group < groups.count
+        decreases groups.count - group
+    {
+        let mut seat: usize = 0;
+        while seat < seats
+            decreases seats - seat
+        {
+            if (groups.bitmaps[4 * group + seat / 8] & (1u8 << ((seat % 8) as u32))) != 0 {
+                sizes[group] += 1;
+                let added = arrayvec::try_extend_from_slice(
+                    &mut signers,
+                    &mut selected,
+                    &keys,
+                    6 + 50 * seat,
+                    48,
+                );
+                if !added {
+                    return false;
+                }
+            }
+            seat += 1;
+        }
+        group += 1;
+    }
+    let used = arrayvec::len(&signers);
+    bls_min_pk::verify_groups(
+        &selected,
+        used,
+        &sizes,
+        groups.count,
+        &groups.digests,
+        groups.count * 32,
+        &sig,
+    )
+}
+
+#[derive(Copy)]
+struct TimeoutInput {
+    metadata: Timeout,
+    groups: TimeoutGroups,
+    signature: [u8; 96],
+}
+
+fn parse_timeout_frame(
     data: &[u8],
     used: usize,
     expected: Context,
     expected_view: u64,
     keys: &[u8],
     key_bytes: usize,
-) -> Option<Timeout> {
+) -> Option<TimeoutInput> {
     let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
         Some(v) => v,
         None => {
@@ -717,13 +847,97 @@ pub fn verify_timeout_frame(
         high_start = carried.start;
         high_end = carried.end;
     }
-    if !timeout_signature(&entries, expected, view, &keys, &signature) {
-        return None;
-    }
-    Some(Timeout {
-        has_high: entries.has_high,
-        high_view: entries.max_view,
-        high_start: high_start,
-        high_end: high_end,
+    Some(TimeoutInput {
+        metadata: Timeout {
+            has_high: entries.has_high,
+            high_view: entries.max_view,
+            high_start: high_start,
+            high_end: high_end,
+        },
+        groups: timeout_groups(&entries, expected, view),
+        signature: signature,
     })
+}
+
+pub fn verify_timeout_frame(
+    data: &[u8],
+    used: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<Timeout> {
+    let input = match parse_timeout_frame(&data, used, expected, expected_view, &keys, key_bytes) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if timeout_signature(&input.groups, &keys, (key_bytes - 4) / 50, &input.signature) {
+        Some(input.metadata)
+    } else {
+        None
+    }
+}
+
+pub fn batch_qc_admitted(
+    batch: &mut bls_min_pk::CertificateBatch,
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if (kind == VoteKind::Prepare && cert.subject.view != expected_view)
+        || !matches_admitted(kind, &cert, expected, &roster, &core_hash, &execution_result) {
+        return bls_min_pk::batch_reject(&mut batch);
+    }
+    let digest = vote_digest(&cert);
+    // Like verify_selected, the stand-alone certificate ignores unused bitmap storage.
+    let mut bitmap = [0u8; 4];
+    let mut i: usize = 0;
+    while i < cert.bitmap_bytes
+        decreases cert.bitmap_bytes - i
+    {
+        bitmap[i] = cert.bitmap[i];
+        i += 1;
+    }
+    bls_min_pk::batch_groups(&mut batch, &roster.points, &bitmap, &digest, 1, &cert.signature)
+}
+
+pub fn batch_timeout_admitted(
+    batch: &mut bls_min_pk::CertificateBatch,
+    data: &[u8],
+    used: usize,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+) -> bool {
+    if !same_epoch(roster.context, expected) {
+        return bls_min_pk::batch_reject(&mut batch);
+    }
+    let key_bytes = 4 + 50 * roster.seats;
+    let input = match parse_timeout_frame(
+        &data,
+        used,
+        expected,
+        expected_view,
+        &roster.keys,
+        key_bytes,
+    ) {
+        Some(v) => v,
+        None => {
+            return bls_min_pk::batch_reject(&mut batch);
+        }
+    };
+    bls_min_pk::batch_groups(
+        &mut batch,
+        &roster.points,
+        &input.groups.bitmaps,
+        &input.groups.digests,
+        input.groups.count,
+        &input.signature,
+    )
 }

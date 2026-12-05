@@ -1,0 +1,122 @@
+use sumeragi::VoteKind;
+use sumeragi::Context;
+fn fill(out: &mut [u8], n: usize) -> bool
+    uses io
+{
+    if n > out.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let seats = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return 1;
+        }
+    };
+    if seats > 31 {
+        return 1;
+    }
+    let ctx = Context { instance: [1u8; 32], epoch: 5, epoch_context: [2u8; 32], height: 67 };
+    let mut keys = [0u8; 1554];
+    let mut proofs = [0u8; 2976];
+    let nkeys = 4 + 50 * seats;
+    let npops = 96 * seats;
+    let a = fill(&mut keys, nkeys);
+    let b = fill(&mut proofs, npops);
+    if !a || !b {
+        return 2;
+    }
+    let roster = match qc_wire::prepare_roster(ctx, &keys, nkeys, &proofs, npops) {
+        Some(r) => r,
+        None => {
+            return 3;
+        }
+    };
+    let mut round: usize = 0;
+    while round < 65535
+        decreases 65535 - round
+    {
+        let n = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 0;
+            }
+        };
+        let mut batch = bls_min_pk::new_batch();
+        let mut i: usize = 0;
+        while i < n
+            decreases n - i
+        {
+            let mut header = [0u8; 3];
+            let read = fill(&mut header, 3);
+            if !read {
+                return 1;
+            }
+            let size = (header[1] as usize) + 256 * (header[2] as usize);
+            let mut data = [0u8; 4096];
+            let read_data = fill(&mut data, size);
+            if !read_data {
+                return 1;
+            }
+            let mut queued = false;
+            if header[0] == 2 {
+                queued = qc_wire::batch_timeout_admitted(&mut batch, &data, size, ctx, 42, &roster);
+            } else {
+                let kind = if header[0] == 1 { VoteKind::Commit } else { VoteKind::Prepare };
+                let block = [3u8; 32];
+                let execution = [4u8; 32];
+                let view = if header[0] == 3 { 1u64 } else { 0u64 };
+                match qc_wire::decode_frame(&data, size) {
+                    Some(qc) => {
+                        queued = qc_wire::batch_qc_admitted(
+                            &mut batch,
+                            kind,
+                            &qc,
+                            ctx,
+                            view,
+                            &roster,
+                            &block,
+                            &execution,
+                        );
+                    }
+                    None => {
+                        queued = bls_min_pk::batch_reject(&mut batch);
+                    }
+                };
+            }
+            if !queued {
+                return 4;
+            }
+            i += 1;
+        }
+        let checked = bls_min_pk::verify_batch(&batch);
+        print_uint(if checked.combined { 1 } else { 0 });
+        i = 0;
+        while i < n
+            decreases n - i
+        {
+            print_uint(if checked.decisions[i] { 1 } else { 0 });
+            i += 1;
+        }
+        println();
+        round += 1;
+    }
+    0
+}

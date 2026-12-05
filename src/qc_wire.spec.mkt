@@ -88,13 +88,61 @@ pub struct AdmittedRoster {
 }
 
 /// Check all canonical keys and PoPs once and keep a process-local epoch roster.
-pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>;
+pub fn prepare_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> Option<AdmittedRoster>;
 /// Compare the exact original key prefix and epoch identity without rechecking PoPs.
-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool;
+pub fn roster_matches(
+    roster: &AdmittedRoster,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+) -> bool;
 /// Verify a CommitQC using the previously admitted epoch roster.
-pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+pub fn verify_commit_admitted(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
 /// Verify a view-bound PrepareQC using the previously admitted epoch roster.
-pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+pub fn verify_prepare_admitted(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
+
+/// Enqueue a cached PrepareQC or CommitQC against the independently expected
+/// phase, height, core and execution result. Prepare also requires the expected
+/// view. On success read the ordered decisions from bls_min_pk::verify_batch.
+/// A false enqueue return means capacity is exhausted. Flush and retry.
+pub fn batch_qc_admitted(
+    batch: &mut bls_min_pk::CertificateBatch,
+    kind: sumeragi::VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
+
+/// Enqueue a complete TimeoutCert. Verify a carried PrepareQC and group the
+/// signers by their signed high view. Each distinct digest costs one batch
+/// term. False means capacity is exhausted and the caller must flush and retry.
+pub fn batch_timeout_admitted(
+    batch: &mut bls_min_pk::CertificateBatch,
+    data: &[u8],
+    used: usize,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+) -> bool;
