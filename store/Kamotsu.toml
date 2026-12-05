@@ -1,0 +1,17 @@
+[package]
+name = "iroha_sumeragi_store"
+version = "0.1.0"
+edition = "2027"
+
+[toolchain]
+makoto = "0.1.0"
+
+[library]
+modules = ["signing_record"]
+
+[dependencies]
+iroha_sumeragi = { path = ".." }
+sha2 = { path = "../../sha2" }
+
+[capabilities]
+io = true

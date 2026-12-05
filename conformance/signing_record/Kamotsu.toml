@@ -8,6 +8,7 @@ makoto = "0.1.0"
 
 [dependencies]
 iroha_sumeragi = { path = "../.." }
+iroha_sumeragi_store = { path = "../../store" }
 
 [capabilities]
 io = true

@@ -7,7 +7,7 @@ edition = "2027"
 makoto = "0.1.0"
 
 [library]
-modules = ["sumeragi", "qc_wire", "da_manifest", "reducer", "certificate", "signing_record"]
+modules = ["sumeragi", "qc_wire", "da_manifest", "reducer", "certificate"]
 
 [dependencies]
 arrayvec = { path = "../arrayvec" }
@@ -17,6 +17,3 @@ sha2 = { path = "../sha2" }
 blake2 = { path = "../blake2" }
 iroha_primitives = { path = "../iroha_primitives" }
 iroha_crypto = { path = "../iroha_crypto" }
-
-[capabilities]
-io = true

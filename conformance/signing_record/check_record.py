@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the durable signing record (`src/signing_record.mkt`, spec §7.4) against the recorded
+"""Check the durable signing record (`store/src/signing_record.mkt`, spec §7.4) against the recorded
 Rust runs and on real files.
 
 Trace check: every recorded scenario is replayed through the Makoto reducer by
@@ -532,13 +532,18 @@ def mutant_package(name, where, edits, scratch):
     toml = re.sub(r'path = "\.\./([A-Za-z0-9_\-]+)"',
                   lambda m: f'path = "{os.path.relpath(os.path.join(LIBS, m.group(1)), lib)}"', toml)
     open(os.path.join(lib, "Kamotsu.toml"), "w").write(toml)
+    store = os.path.join(lib, "store")
+    toml = open(os.path.join(store, "Kamotsu.toml")).read()
+    toml = re.sub(r'path = "\.\./\.\./([A-Za-z0-9_\-]+)"',
+                  lambda m: f'path = "{os.path.relpath(os.path.join(LIBS, m.group(1)), store)}"', toml)
+    open(os.path.join(store, "Kamotsu.toml"), "w").write(toml)
     pkg = os.path.join(root, "driver")
     os.makedirs(os.path.join(pkg, "src"))
     shutil.copy(os.path.join(HERE, "src", "main.mkt"), os.path.join(pkg, "src", "main.mkt"))
-    toml = open(os.path.join(HERE, "Kamotsu.toml")).read().replace('path = "../.."', 'path = "../lib"')
+    toml = open(os.path.join(HERE, "Kamotsu.toml")).read().replace('path = "../../store"', 'path = "../lib/store"').replace('path = "../.."', 'path = "../lib"')
     open(os.path.join(pkg, "Kamotsu.toml"), "w").write(toml)
-    path = {"lib": os.path.join(lib, "src", "signing_record.mkt"),
-            "spec": os.path.join(lib, "src", "signing_record.spec.mkt"),
+    path = {"lib": os.path.join(store, "src", "signing_record.mkt"),
+            "spec": os.path.join(store, "src", "signing_record.spec.mkt"),
             "driver": os.path.join(pkg, "src", "main.mkt")}[where]
     src = open(path).read()
     for old, new in edits:
