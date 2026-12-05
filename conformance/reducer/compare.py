@@ -47,6 +47,54 @@ SCENARIOS = [
     "locked-7",
     "slow-clock-4",
     "slow-clock-7",
+    "sparse-4",
+    "idle-4",
+    "churn-4",
+    "iokill-4-0-21",
+    "iokill-4-1-2",
+    "iokill-4-2-14",
+    "signing-failed-4",
+    "publication-4",
+    "divergent-4",
+    "corrupt-record-4",
+    "delete-record-4",
+    "truncate-1-4",
+    "truncate-3-4",
+    "reject-4",
+    "exec-fail-4",
+    "abort-4",
+    "equivocate-4",
+    "equivocate-7",
+    "invalid-4",
+    "locked-lossy-4",
+    "locked-lossy-7",
+    "byz-over-aggregate-4",
+    "byz-over-aggregate-7",
+    "byz-short-qcs-4",
+    "byz-short-qcs-7",
+    "byz-tc-min-hq-4",
+    "byz-replay-old-pqc-4",
+    "byz-flood-4",
+    "byz-forge-commit-qc-4",
+    "byz-forge-votes-4",
+    "byz-cpu-flood-4",
+    "byz-stale-parent-4",
+    "byz-race-proposals-4",
+    "byz-rewrite-result-4",
+    "byz-withhold-votes-4",
+    "byz-hidden-pqc-4",
+    "control-4",
+    "delete-record-down-4",
+    "byz-forge-echoes-4",
+    "split-pqc-7",
+    "forged-tc-4",
+    "byz-forge-echoes-down-4",
+    "slow-apply-4",
+    "slow-apply-7",
+    "tamper-payloads-4",
+    "byz-forge-bodies-4",
+    "byz-tamper-relay-4",
+    "byz-forge-sync-4",
 ]
 ZERO = "h" + "0" * 64
 
@@ -107,6 +155,149 @@ MUTANTS = [
             (
                 "    current && body && valid && !conflicting\n",
                 "    current && body && !conflicting\n",
+            )
+        ],
+    ),
+    (
+        "evidence-dedup-dropped",
+        "evidence: a key already reported is reported again",
+        "invalid-4",
+        [
+            (
+                "    held < 3 * (3 * n + 1) && by_signer < 15 && !present\n",
+                "    held < 3 * (3 * n + 1) && by_signer < 15\n",
+            )
+        ],
+    ),
+    (
+        "evidence-signer-cap-zero",
+        "evidence: the per-member cap admits nothing",
+        "invalid-4",
+        [
+            (
+                "    held < 3 * (3 * n + 1) && by_signer < 15 && !present\n",
+                "    held < 3 * (3 * n + 1) && by_signer < 0 && !present\n",
+            )
+        ],
+    ),
+    (
+        "sync-link-never",
+        "sync: a buffered entry never links to the tip (no catch-up commits)",
+        "truncate-1-4",
+        [
+            (
+                "    parent == tip && parent_res == tip_res && epoch == current_epoch\n",
+                "    parent == tip && parent_res != tip_res && epoch == current_epoch\n",
+            )
+        ],
+    ),
+    (
+        "sync-shape-height-inverted",
+        "sync: an entry is accepted only if its CommitQC height differs from its header's",
+        "churn-4",
+        [
+            (
+                "        && qc_height == header_height\n",
+                "        && qc_height != header_height\n",
+            )
+        ],
+    ),
+    (
+        "vote-verdict-ignored",
+        "signatures: a vote whose signature does not verify enters the pool",
+        "byz-forge-votes-4",
+        [("            if !signature_counts(x.ok) {\n                return;\n            }\n", "")],
+    ),
+    (
+        "qc-verdict-ignored",
+        "signatures: a certificate whose aggregate does not verify is accepted",
+        "byz-forge-commit-qc-4",
+        [
+            (
+                "    configured && in_epoch && signers == q && verdict\n}",
+                "    configured && in_epoch && signers == q\n}",
+            )
+        ],
+    ),
+    (
+        "tc-verdict-ignored",
+        "signatures: a TC whose aggregate does not verify is accepted",
+        "forged-tc-4",
+        [("entries == q && verdict && (!carries", "entries == q && (!carries")],
+    ),
+    (
+        "timeout-verdict-ignored",
+        "signatures: a timeout vote whose signature does not verify is counted",
+        "byz-cpu-flood-4",
+        [
+            (
+                "            if !signature_counts(t.ok) {\n                return;\n            }\n            if t.high.some && s.high_pqc",
+                "            if t.high.some && s.high_pqc",
+            )
+        ],
+    ),
+    (
+        "proposal-signer-unchecked",
+        "signatures: a proposal signed by a key other than the view leader's is held",
+        "byz-race-proposals-4",
+        [
+            (
+                "            if !proposal_signer_counts(exact, p.sig_seat, leader(s.topo, w)) {\n                return;\n            }\n",
+                "",
+            )
+        ],
+    ),
+    (
+        "echo-verdict-ignored",
+        "R2: a probe echo whose signature does not verify counts toward anchoring",
+        "byz-forge-echoes-down-4",
+        [("    if !signature_counts(ok) {\n        return;\n    }\n    s.probe_some[k] = true;", "    s.probe_some[k] = true;")],
+    ),
+    (
+        "anchoring-threshold-low",
+        "R2: 2f fresh echoes anchor (2f + 1 are needed)",
+        "delete-record-down-4",
+        [("    replies >= 2 * f + 1\n", "    replies >= 2 * f\n")],
+    ),
+    (
+        "rejected-manifest-times-out",
+        "SR35: a rejected manifest counts as a leader defect and signs a timeout",
+        "byz-tamper-relay-4",
+        [
+            (
+                "    let b = sb_find(&s, h.height);\n    let buffered = b < 32;\n",
+                "    if s.held.some && s.held.bh == mhash && s.held.view == s.view {\n"
+                "        let mut k = call(OP_SIGN_TIMEOUT);\n        k.a = s.view;\n"
+                "        go(&mut s, &mut o, k);\n    }\n"
+                "    let b = sb_find(&s, h.height);\n    let buffered = b < 32;\n",
+            )
+        ],
+    ),
+    (
+        "lock-non-strict",
+        "lock: an equal-view PrepareQC with another signer set replaces the lock",
+        "split-pqc-7",
+        [("    !locked || view > lock_view\n", "    !locked || view >= lock_view\n")],
+    ),
+    (
+        "control-stale-accepted",
+        "application control: a partial or completion for another parent result is accepted",
+        "control-4",
+        [
+            (
+                "parent == tip_block && parent_result == tip_result && len > 0\n",
+                "parent == tip_block && len > 0\n",
+            )
+        ],
+    ),
+    (
+        "control-rate-unlimited",
+        "application control: a member's partials reach the application more than once per interval",
+        "control-4",
+        [
+            (
+                "    if s.cr_some[m] && s.now < sadd(s.cr_at[m], s.local.rebroadcast) {\n        return;\n    }\n",
+                "",
             )
         ],
     ),

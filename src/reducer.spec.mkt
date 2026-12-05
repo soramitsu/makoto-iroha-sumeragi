@@ -21,6 +21,9 @@ pub struct Qc {
     pub bh: u64,
     pub res: u64,
     pub signers: u64,
+    /// The aggregate signature verifies (event inputs carry the verdict; local and durable
+    /// certificates were verified or formed).
+    pub ok: bool,
 }
 
 /// A TimeoutCert projection: entries in seat order, each with its reported PrepareQC view.
@@ -34,6 +37,9 @@ pub struct Tc {
     pub hq_some: [bool; 32],
     pub hq: [u64; 32],
     pub high: Qc,
+    /// The timeout signatures and the certificate's shape verify (its PrepareQC has its own
+    /// verdict).
+    pub ok: bool,
 }
 
 /// Signed block header fields. `bh` is the header's identity, supplied with the header.
@@ -68,6 +74,8 @@ pub struct Prop {
     pub justify: Tc,
     pub parent: Qc,
     pub header: Header,
+    /// The seat whose key signed the proposal (999 for none).
+    pub sig_seat: u32,
 }
 
 #[derive(Copy)]
@@ -79,6 +87,8 @@ pub struct Vote {
     pub bh: u64,
     pub res: u64,
     pub signer: u32,
+    /// The signer's signature verifies.
+    pub ok: bool,
 }
 
 #[derive(Copy)]
@@ -88,6 +98,8 @@ pub struct Tmo {
     pub view: u64,
     pub high: Qc,
     pub signer: u32,
+    /// The signer's signature and the carried PrepareQC's shape verify.
+    pub ok: bool,
 }
 
 /// The durable safety record of the signing key (§7.1), without signature bytes.
@@ -189,6 +201,8 @@ pub struct Cur {
     pos: usize,
     len: usize,
     bad: bool,
+    /// Event input: signed objects carry signature verdicts (FORMAT v2).
+    sig: bool,
 }
 
 /// An ordered list of recipient seats.
@@ -348,6 +362,11 @@ pub struct Core {
     ans_n: usize,
     ans_view: [u64; 128],
     ans_signer: [u32; 128],
+    ev_n: usize,
+    ev_kind: [u8; 288],
+    ev_view: [u64; 288],
+    ev_commit: [bool; 288],
+    ev_signer: [u32; 288],
     pl_used: [bool; 8],
     pl_view: [u64; 8],
     pl_commit: [bool; 8],
@@ -395,6 +414,8 @@ pub struct Core {
     wa_cursor: [usize; 8],
     wa_attempt: [u32; 8],
     wa_next: [u64; 8],
+    wa_resp_some: [bool; 8],
+    wa_resp: [u32; 8],
     pm: Pm,
     reported_t_req: u64,
     sy_verified: u64,
@@ -407,6 +428,38 @@ pub struct Core {
     sy_out_some: bool,
     sy_out_peer: u32,
     sy_out_deadline: u64,
+    sy_out_from: u64,
+    sy_nask: usize,
+    sy_ask_peer: [u32; 64],
+    sy_ask_from: [u64; 64],
+    sb_n: usize,
+    sb_bytes: u64,
+    sb_h: [u64; 32],
+    sb_bh: [u64; 32],
+    sb_valid: [bool; 32],
+    sb_view: [u64; 32],
+    sb_proposer: [u32; 32],
+    sb_parent: [u64; 32],
+    sb_parent_res: [u64; 32],
+    sb_payload: [u64; 32],
+    sb_len: [u64; 32],
+    sb_cw: [u64; 32],
+    sb_avail: [u64; 32],
+    sb_nskip: [usize; 32],
+    sb_skip: [u32; 1024],
+    sb_epoch: [u64; 32],
+    sb_qc_view: [u64; 32],
+    sb_qc_res: [u64; 32],
+    sb_qc_signers: [u64; 32],
+    sb_qc_ok: [bool; 32],
+    sb_resp: [u32; 32],
+    sb_def_some: [bool; 32],
+    sb_def_view: [u64; 32],
+    sb_def_res: [u64; 32],
+    sb_def_signers: [u64; 32],
+    sb_def_ok: [bool; 32],
+    sb_def_resp: [u32; 32],
+    sb_charge: [u64; 32],
     sy_empty: [bool; 32],
     sy_nempty: usize,
     pe_known: [bool; 32],
@@ -511,6 +564,116 @@ pub fn covers_commit(persisted: Record, view: u64, block: u64) -> bool
             && persisted.lock.some
             && persisted.lock.view == view
             && persisted.lock.bh == block);
+
+/// Evidence de-duplication (§6.0 `reported`, §8.4, E28): a key is reported once, while the
+/// set holds fewer than 3(3n + 1) keys and its accused member fewer than 15.
+pub fn evidence_admitted(held: usize, n: usize, by_signer: usize, present: bool) -> bool
+    ensures result == (held < 3 * (3 * n + 1) && by_signer < 15 && !present);
+
+/// Sync response shape (§6.9 rule 3): an entry is accepted only as a CommitQC of the
+/// manifest's height certifying exactly that manifest, consecutive after the previous entry,
+/// with a structurally valid availability table.
+pub fn sync_entry_well_formed(
+    commit: bool,
+    qc_height: u64,
+    header_height: u64,
+    has_previous: bool,
+    previous: u64,
+    qc_block: u64,
+    manifest_hash: u64,
+    structure_valid: bool,
+) -> bool
+    ensures result
+        == (commit
+            && qc_height == header_height
+            && (!has_previous || qc_height == previous + 1)
+            && qc_block == manifest_hash
+            && structure_valid);
+
+/// Rejected manifests (§6.9, SR35): a manifest the driver rejects removes exactly the buffered
+/// sync entry it names (same manifest, same structural verdict). Rejected unsigned carrier bytes
+/// are not a signed leader defect, so a rejection never signs a timeout.
+pub fn rejection_removes(
+    buffered: bool,
+    buffered_manifest: u64,
+    buffered_valid: bool,
+    manifest: u64,
+    valid: bool,
+) -> bool
+    ensures result == (buffered && buffered_manifest == manifest && buffered_valid == valid);
+
+/// Sync commit link (§6.9 rule 3, SR22): a buffered entry commits only on the current tip.
+pub fn sync_entry_linked(
+    parent: u64,
+    parent_res: u64,
+    epoch: u64,
+    tip: u64,
+    tip_res: u64,
+    current_epoch: u64,
+) -> bool
+    ensures result == (parent == tip && parent_res == tip_res && epoch == current_epoch);
+
+/// Application control (§4.4, Rust `control_is_current`): a partial or completion counts only
+/// for the exact applied source of the next height, with non-empty bytes.
+pub fn control_source_matches(
+    height: u64,
+    next: u64,
+    parent: u64,
+    tip_block: u64,
+    parent_result: u64,
+    tip_result: u64,
+    len: u64,
+) -> bool
+    ensures result
+        == (height == next && parent == tip_block && parent_result == tip_result && len > 0);
+
+/// R2 anchoring (§7.4): unanchored keys anchor once fresh, verified probe echoes of 2f + 1
+/// member keys of C_{t'+2} other than this node's report heights at most t' + 1.
+pub fn anchors(replies: usize, f: usize) -> bool
+    ensures result == (replies >= 2 * f + 1);
+
+/// Certificate verification (§3.4): a PrepareQC or CommitQC counts only under an installed
+/// configuration whose epoch contains its height, with exactly q signers and a valid aggregate
+/// signature verdict.
+pub fn certificate_counts(
+    configured: bool,
+    in_epoch: bool,
+    signers: usize,
+    q: usize,
+    verdict: bool,
+) -> bool
+    ensures result == (configured && in_epoch && signers == q && verdict);
+
+/// TimeoutCert verification (§3.4, §6.7): a TC of the current height counts, outside an awaited
+/// application, only with exactly q entries, a valid aggregate verdict and, when it carries a
+/// PrepareQC, that QC's valid verdict.
+pub fn timeout_cert_counts(
+    awaiting: bool,
+    height: u64,
+    current: u64,
+    entries: usize,
+    q: usize,
+    verdict: bool,
+    carries: bool,
+    carried_verdict: bool,
+) -> bool
+    ensures result
+        == (!awaiting
+            && height == current
+            && entries == q
+            && verdict
+            && (!carries || carried_verdict));
+
+/// Signed inputs (§6.4 step 3, §6.6, §7.4 R2): a vote, a timeout vote or a probe echo counts only
+/// with a valid signature verdict; an invalid one is dropped before it reaches a pool, an
+/// equivocation check or the anchoring set.
+pub fn signature_counts(verdict: bool) -> bool
+    ensures result == verdict;
+
+/// Proposal signer (§6.1): a proposal counts only when signed by its view's leader, unless it is
+/// the held proposal of that view delivered again unchanged.
+pub fn proposal_signer_counts(exact: bool, signer: u32, leader: u32) -> bool
+    ensures result == (exact || signer == leader);
 
 /// A fresh replica state.
 pub fn new_core() -> Core;

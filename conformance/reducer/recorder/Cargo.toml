@@ -6,6 +6,8 @@ publish = false
 
 [dependencies]
 iroha_sumeragi = { path = "../src-snapshot/crates/iroha_sumeragi", features = ["sim"] }
+norito = { path = "../src-snapshot/crates/norito" }
+iroha_allocation = { path = "../src-snapshot/crates/iroha_allocation" }
 
 [workspace]
 

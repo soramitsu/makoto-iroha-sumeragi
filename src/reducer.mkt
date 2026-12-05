@@ -24,6 +24,7 @@ const A_COMMIT: u64 = 15;
 const A_FETCH: u64 = 16;
 const A_SERVE_PAYLOAD: u64 = 17;
 const A_SERVE_BLOCKS: u64 = 18;
+const A_EVIDENCE: u64 = 20;
 const A_REJECTED: u64 = 19;
 const A_FAULT: u64 = 21;
 const A_HALT: u64 = 22;
@@ -31,7 +32,6 @@ const A_HALT: u64 = 22;
 const A_UNSUPPORTED: u64 = 99;
 
 // Unsupported-marker reasons.
-const U_EVIDENCE: u64 = 1;
 const U_SYNC: u64 = 2;
 const U_FUEL: u64 = 3;
 const U_CAPACITY: u64 = 4;
@@ -39,7 +39,6 @@ const U_PERSIST: u64 = 5;
 const U_RECORD: u64 = 6;
 const U_EPOCH: u64 = 7;
 const U_INPUT: u64 = 8;
-const U_DEFECT: u64 = 9;
 
 // Exec states.
 const X_PENDING: u8 = 0;
@@ -58,6 +57,7 @@ const V_FORMED: u64 = 0;
 const V_QC: u64 = 1;
 const V_PARENT: u64 = 2;
 const V_STATUS: u64 = 3;
+const V_SYNC: u64 = 4;
 const P_WIRE: u64 = 0;
 const P_TIMEOUT: u64 = 1;
 const P_TC: u64 = 2;
@@ -245,7 +245,7 @@ pub fn covers_commit(persisted: Record, view: u64, block: u64) -> bool {
 // Empty values.
 
 fn no_qc() -> Qc {
-    Qc { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signers: 0 }
+    Qc { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signers: 0, ok: false }
 }
 
 fn no_tc() -> Tc {
@@ -258,6 +258,7 @@ fn no_tc() -> Tc {
         hq_some: [false; 32],
         hq: [0u64; 32],
         high: no_qc(),
+        ok: false,
     }
 }
 
@@ -291,15 +292,16 @@ fn no_prop() -> Prop {
         justify: no_tc(),
         parent: no_qc(),
         header: no_header(),
+        sig_seat: 999,
     }
 }
 
 fn no_vote() -> Vote {
-    Vote { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signer: 0 }
+    Vote { some: false, commit: false, height: 0, view: 0, bh: 0, res: 0, signer: 0, ok: false }
 }
 
 fn no_tmo() -> Tmo {
-    Tmo { some: false, height: 0, view: 0, high: no_qc(), signer: 0 }
+    Tmo { some: false, height: 0, view: 0, high: no_qc(), signer: 0, ok: false }
 }
 
 fn no_record() -> Record {
@@ -426,6 +428,7 @@ fn rd_qc(ev: &[u64], c: &mut Cur) -> Qc {
         q.bh = rd(&ev, &mut c);
         q.res = rd(&ev, &mut c);
         q.signers = rd(&ev, &mut c);
+        q.ok = if c.sig { rd_bool(&ev, &mut c) } else { true };
     }
     q
 }
@@ -454,6 +457,7 @@ fn rd_tc(ev: &[u64], c: &mut Cur) -> Tc {
         i += 1;
     }
     t.high = rd_qc(&ev, &mut c);
+    t.ok = if c.sig { rd_bool(&ev, &mut c) } else { true };
     t
 }
 
@@ -502,6 +506,7 @@ fn rd_prop(ev: &[u64], c: &mut Cur) -> Prop {
     p.justify = rd_tc(&ev, &mut c);
     p.parent = rd_qc(&ev, &mut c);
     p.header = rd_header(&ev, &mut c);
+    p.sig_seat = if c.sig { rd_u32(&ev, &mut c) } else { 999 };
     p
 }
 
@@ -1828,6 +1833,7 @@ fn want(s: &mut Core, o: &mut Out, bh: u64, height: u64, sources: Keys) {
     s.wa_cursor[w] = 0;
     s.wa_attempt[w] = 0;
     s.wa_next[w] = s.now;
+    s.wa_resp_some[w] = false;
     let mut i: usize = 0;
     while i < sources.n && i < 64
         decreases 64 - i
@@ -1872,6 +1878,10 @@ fn fetch(s: &mut Core, o: &mut Out, bh: u64) {
             keys_push(&mut peers, s.wa_src[w * 40 + at]);
         }
         i += 1;
+    }
+    if s.wa_resp_some[w] && !keys_has(peers, s.wa_resp[w]) && peers.n > 0 {
+        // Keep the original cyclic fanout; the verified sync responder replaces its last peer.
+        peers.k[peers.n - 1] = s.wa_resp[w];
     }
     s.wa_cursor[w] = if len == 0 { 0 } else { (cursor + count) % len };
     if s.wa_attempt[w] < u32::MAX {
@@ -2056,6 +2066,85 @@ fn answered_retain_from(s: &mut Core, lo: u64) {
 }
 
 // ---------------------------------------------------------------------------------------
+// Evidence (Rust `Core::report`, §6.0 `reported`).
+
+const EV_PROPOSAL: u8 = 0;
+const EV_VOTE: u8 = 1;
+const EV_TIMEOUT: u8 = 2;
+const EV_INVALID: u8 = 3;
+
+pub fn evidence_admitted(held: usize, n: usize, by_signer: usize, present: bool) -> bool {
+    held < 3 * (3 * n + 1) && by_signer < 15 && !present
+}
+
+/// The member an evidence key accuses: the view's leader for proposal evidence.
+fn evidence_signer(s: &Core, kind: u8, view: u64, signer: u32) -> u32 {
+    if kind == EV_PROPOSAL || kind == EV_INVALID { leader(s.topo, view) } else { signer }
+}
+
+/// Report evidence `evidence` (the `A 20` kind word) under the key `(kind, view, commit,
+/// signer)`; `commit` and `signer` are ignored for proposal keys, as in Rust's `EvKey`.
+fn report(
+    s: &mut Core,
+    o: &mut Out,
+    kind: u8,
+    view: u64,
+    commit: bool,
+    signer: u32,
+    evidence: u64,
+) {
+    let accused = evidence_signer(&s, kind, view, signer);
+    let keyed_signer = if kind == EV_VOTE || kind == EV_TIMEOUT { signer } else { 0 };
+    let keyed_commit = kind == EV_VOTE && commit;
+    let mut by_signer: usize = 0;
+    let mut present = false;
+    let mut i: usize = 0;
+    while i < s.ev_n && i < 288
+        decreases 288 - i
+    {
+        if evidence_signer(&s, s.ev_kind[i], s.ev_view[i], s.ev_signer[i]) == accused {
+            by_signer += 1;
+        }
+        if s.ev_kind[i] == kind
+            && s.ev_view[i] == view
+            && s.ev_commit[i] == keyed_commit
+            && s.ev_signer[i] == keyed_signer {
+            present = true;
+        }
+        i += 1;
+    }
+    if !evidence_admitted(s.ev_n, s.n, by_signer, present) || s.ev_n >= 288 {
+        return;
+    }
+    s.ev_kind[s.ev_n] = kind;
+    s.ev_view[s.ev_n] = view;
+    s.ev_commit[s.ev_n] = keyed_commit;
+    s.ev_signer[s.ev_n] = keyed_signer;
+    s.ev_n += 1;
+    begin(&mut o, A_EVIDENCE);
+    put(&mut o, evidence);
+    finish(&mut o);
+}
+
+fn evidence_retain_from(s: &mut Core, lo: u64) {
+    let mut kept: usize = 0;
+    let mut i: usize = 0;
+    while i < s.ev_n && i < 288
+        decreases 288 - i
+    {
+        if s.ev_view[i] >= lo {
+            s.ev_kind[kept] = s.ev_kind[i];
+            s.ev_view[kept] = s.ev_view[i];
+            s.ev_commit[kept] = s.ev_commit[i];
+            s.ev_signer[kept] = s.ev_signer[i];
+            kept += 1;
+        }
+        i += 1;
+    }
+    s.ev_n = kept;
+}
+
+// ---------------------------------------------------------------------------------------
 // Timeout slots.
 
 fn timeout_high(s: &Core, i: usize) -> Qc {
@@ -2068,6 +2157,7 @@ fn timeout_high(s: &Core, i: usize) -> Qc {
         q.bh = s.th_bh[i];
         q.res = s.th_res[i];
         q.signers = s.th_signers[i];
+        q.ok = true;
     }
     q
 }
@@ -2157,13 +2247,55 @@ fn sort_dedup(k: Keys2) -> Keys2 {
 // Leaf steps that never re-enter the dispatcher.
 
 fn verify_qc(s: &Core, q: Qc) -> bool {
-    // Signatures are verified by the trace's honest signers; the structural authority
-    // checks remain: an installed configuration, the epoch, and an exact signer set.
-    config_ready(&s, q.height) && epoch_contains(&s, q.height) && seat_count(q.signers) == q_of(s.n)
+    // The authority checks (an installed configuration, the epoch, an exact signer set) and
+    // the aggregate-signature verdict carried with the input.
+    let configured = config_ready(&s, q.height);
+    let in_epoch = epoch_contains(&s, q.height);
+    certificate_counts(configured, in_epoch, seat_count(q.signers), q_of(s.n), q.ok)
 }
 
 fn verify_tc(s: &Core, t: Tc) -> bool {
-    !s.awaiting && t.height == s.height && t.k == q_of(s.n)
+    timeout_cert_counts(
+        s.awaiting,
+        t.height,
+        s.height,
+        t.k,
+        q_of(s.n),
+        t.ok,
+        t.high.some,
+        t.high.ok,
+    )
+}
+
+pub fn certificate_counts(
+    configured: bool,
+    in_epoch: bool,
+    signers: usize,
+    q: usize,
+    verdict: bool,
+) -> bool {
+    configured && in_epoch && signers == q && verdict
+}
+
+pub fn timeout_cert_counts(
+    awaiting: bool,
+    height: u64,
+    current: u64,
+    entries: usize,
+    q: usize,
+    verdict: bool,
+    carries: bool,
+    carried_verdict: bool,
+) -> bool {
+    !awaiting && height == current && entries == q && verdict && (!carries || carried_verdict)
+}
+
+pub fn signature_counts(verdict: bool) -> bool {
+    verdict
+}
+
+pub fn proposal_signer_counts(exact: bool, signer: u32, leader: u32) -> bool {
+    exact || signer == leader
 }
 
 fn reset_view(s: &mut Core) {
@@ -2260,7 +2392,7 @@ fn route(s: &Core, o: &mut Out, v: Vote) {
 }
 
 fn build_timeout(s: &Core, w: u64, high: Qc) -> Tmo {
-    Tmo { some: true, height: s.height, view: w, high: high, signer: s.me_index }
+    Tmo { some: true, height: s.height, view: w, high: high, signer: s.me_index, ok: true }
 }
 
 fn request_build(s: &mut Core, o: &mut Out) {
@@ -2344,6 +2476,7 @@ fn flush_pending_apply(s: &mut Core, o: &mut Out) {
             bh: s.pa_bh[front],
             res: s.pa_res[front],
             signers: s.pa_signers[front],
+            ok: true,
         };
         s.pa_start = (s.pa_start + 1) % 16;
         s.pa_len -= 1;
@@ -2664,6 +2797,7 @@ fn form_tc(s: &Core, view: u64) -> Tc {
     t.height = s.height;
     t.view = view;
     t.high = timeout_high(&s, first);
+    t.ok = true;
     let mut m: usize = 0;
     while m < 32
         decreases 32 - m
@@ -2941,6 +3075,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
                 bh: x.bh,
                 res: x.res,
                 signers: first_seats(bits, q_of(s.n)),
+                ok: true,
             };
             if x.commit {
                 let mut k = call(OP_COMMIT_HEIGHT);
@@ -3033,7 +3168,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             if s.awaiting || !q.commit || q.height != s.height {
                 return;
             }
-            if via != V_FORMED && !verify_qc(&s, q) {
+            if via != V_FORMED && via != V_SYNC && !verify_qc(&s, q) {
                 return;
             }
             if via == V_FORMED && my_index_is(&s, proxy_tail(s.topo, q.view)) {
@@ -3053,7 +3188,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
                     pm_record_commit_latency(&mut s.pm, sample);
                 }
             }
-            let late = via == V_STATUS;
+            let late = via == V_STATUS || via == V_SYNC;
             install_commit(&mut s, &mut o, q);
             let tip_bh = s.tip.bh;
             record_pending_exec(&mut s, tip_bh);
@@ -3110,6 +3245,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             s.mine_tmo = no_tmo();
             control_clear(&mut s);
             s.ans_n = 0;
+            s.ev_n = 0;
             pool_clear(&mut s);
             timeouts_clear(&mut s);
             s.high_pqc = no_qc();
@@ -3319,6 +3455,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             p.justify = justify;
             p.parent = parent;
             p.header = block;
+            p.sig_seat = s.me_index;
             let to = recipients_of(&s, s.view);
             broadcast_prop(&s, &mut o, to, p);
             disseminate(&mut o, to, bh);
@@ -3476,6 +3613,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             let lo = ssub(w, 1);
             answered_retain_from(&mut s, lo);
             pool_retain_views(&mut s, lo, sadd(w, 1));
+            evidence_retain_from(&mut s, lo);
             let mut keep = Keys2 { n: 0, v: [0u64; 8] };
             if s.high_pqc.some {
                 keys2_push(&mut keep, s.high_pqc.bh);
@@ -3676,11 +3814,14 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             if old_some && (old_view > t.view || (old_view == t.view && same_hq)) {
                 return;
             }
+            if !signature_counts(t.ok) {
+                return;
+            }
             if t.high.some && s.high_pqc != t.high && !verify_qc(&s, t.high) {
                 return;
             }
             if old_some && old_view == t.view {
-                unsupported(&mut o, U_EVIDENCE, 2);
+                report(&mut s, &mut o, EV_TIMEOUT, t.view, false, t.signer, 2);
                 return;
             }
             let h0 = s.height;
@@ -3722,8 +3863,11 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             if held.some && held.bh == x.bh && held.res == x.res {
                 return;
             }
+            if !signature_counts(x.ok) {
+                return;
+            }
             if held.some {
-                unsupported(&mut o, U_EVIDENCE, 1);
+                report(&mut s, &mut o, EV_VOTE, x.view, x.commit, x.signer, 1);
                 return;
             }
             let mut k = call(OP_POOL_INSERT);
@@ -3872,14 +4016,18 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             let exact = s.held.some
                 && s.held.view == w
                 && s.held.bh == bh
-                && same_attachments(s.held, p);
+                && same_attachments(s.held, p)
+                && s.held.sig_seat == p.sig_seat;
+            if !proposal_signer_counts(exact, p.sig_seat, leader(s.topo, w)) {
+                return;
+            }
             if s.held.some && s.held.view == w {
                 if s.held.bh == bh && same_attachments(s.held, p) {
                     if exact {
                         on_manifest(&mut s, &mut o, p.bh, p.header, true);
                     }
                 } else {
-                    unsupported(&mut o, U_EVIDENCE, 0);
+                    report(&mut s, &mut o, EV_PROPOSAL, w, false, 0, 0);
                     if w == s.view {
                         let mut k = call(OP_SIGN_TIMEOUT);
                         k.a = s.view;
@@ -3890,7 +4038,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
             }
             let h0 = s.height;
             if justify_defect(&s, p) {
-                unsupported(&mut o, U_DEFECT, w);
+                report(&mut s, &mut o, EV_INVALID, w, false, 0, 3);
                 if w == s.view {
                     let mut k = call(OP_SIGN_TIMEOUT);
                     k.a = w;
@@ -3911,7 +4059,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
                 if s.held.bh == bh && same_attachments(s.held, p) {
                     on_manifest(&mut s, &mut o, p.bh, p.header, true);
                 } else {
-                    unsupported(&mut o, U_EVIDENCE, 0);
+                    report(&mut s, &mut o, EV_PROPOSAL, w, false, 0, 0);
                     if w == s.view {
                         let mut k = call(OP_SIGN_TIMEOUT);
                         k.a = s.view;
@@ -3930,7 +4078,7 @@ fn run(s: &mut Core, o: &mut Out, c: Call, fuel: u32)
                 return;
             }
             if parent_header_defect(&s, p) {
-                unsupported(&mut o, U_DEFECT, w);
+                report(&mut s, &mut o, EV_INVALID, w, false, 0, 3);
                 if w == s.view {
                     let mut k = call(OP_SIGN_TIMEOUT);
                     k.a = w;
@@ -3973,16 +4121,97 @@ fn control_clear(s: &mut Core) {
     }
 }
 
+fn probe_clear(s: &mut Core) {
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        s.probe_some[m] = false;
+        m += 1;
+    }
+}
+
+/// Rust `prune_probe` (§6.8 step 5, §7.4 R2): while unanchored and C_{t'+2} is known, keep
+/// only its members' entries and re-check anchoring; otherwise the entries stay.
 fn prune_probe(s: &mut Core) {
     if !s.unanchored {
-        let mut m: usize = 0;
+        probe_clear(&mut s);
+        return;
+    }
+    if config_ready(&s, sadd(s.tip.height, 2)) {
+        if !s.probe_epoch {
+            probe_clear(&mut s);
+        }
+        let mut m: usize = s.n;
         while m < 32
             decreases 32 - m
         {
             s.probe_some[m] = false;
             m += 1;
         }
+        check_anchoring(&mut s);
     }
+}
+
+pub fn anchors(replies: usize, f: usize) -> bool {
+    replies >= 2 * f + 1
+}
+
+/// Rust `on_echo` (§6.11 step 1): an echo of this start's nonce from a member key of C_{t'+2}
+/// other than this node's, that lowers that key's entry, with a verified signature.
+fn on_echo(s: &mut Core, nonce: u64, key: u32, height: u64, ok: bool) {
+    if nonce != s.nonce || !s.unanchored {
+        return;
+    }
+    if !config_ready(&s, sadd(s.tip.height, 2)) {
+        return;
+    }
+    let k = key as usize;
+    if k >= s.n || k >= 32 || is_local(&s, key) || !epoch_contains(&s, height) {
+        return;
+    }
+    if !s.probe_epoch {
+        probe_clear(&mut s);
+        s.probe_epoch = true;
+    }
+    if s.probe_some[k] && s.probe_h[k] <= height {
+        return;
+    }
+    if !signature_counts(ok) {
+        return;
+    }
+    s.probe_some[k] = true;
+    s.probe_h[k] = height;
+    check_anchoring(&mut s);
+}
+
+/// Rust `check_anchoring` (R2): with t' = tip.height, 2f + 1 fresh echoes of heights at most
+/// t' + 1 anchor every unanchored key, which abstains below t' + 3.
+fn check_anchoring(s: &mut Core) {
+    if !s.unanchored {
+        return;
+    }
+    let t = s.tip.height;
+    if !config_ready(&s, sadd(t, 2)) || !s.probe_epoch {
+        return;
+    }
+    let limit = sadd(t, 1);
+    let mut replies: usize = 0;
+    let mut m: usize = 0;
+    while m < s.n && m < 32
+        decreases 32 - m
+    {
+        if !is_local(&s, m as u32) && s.probe_some[m] && s.probe_h[m] <= limit {
+            replies += 1;
+        }
+        m += 1;
+    }
+    if !anchors(replies, f_of(s.n)) {
+        return;
+    }
+    s.unanchored = false;
+    s.abstain_below = max64(s.abstain_below, sadd(t, 3));
+    probe_clear(&mut s);
 }
 
 fn drive_application_control(s: &mut Core, o: &mut Out) {
@@ -4009,6 +4238,87 @@ fn drive_application_control(s: &mut Core, o: &mut Out) {
     put(&mut o, s.height);
     put(&mut o, s.tip.bh);
     put(&mut o, s.tip.res);
+    finish(&mut o);
+}
+
+pub fn control_source_matches(
+    height: u64,
+    next: u64,
+    parent: u64,
+    tip_block: u64,
+    parent_result: u64,
+    tip_result: u64,
+    len: u64,
+) -> bool {
+    height == next && parent == tip_block && parent_result == tip_result && len > 0
+}
+
+/// Rust `control_is_current`: the exact applied source (no pending apply, the next height),
+/// non-empty bytes and a current signing member.
+fn control_is_current(s: &Core, h: u64, parent: u64, parent_res: u64, len: u64) -> bool {
+    let ctx = !s.awaiting && s.tip.height == s.applied && s.height == sadd(s.tip.height, 1);
+    ctx
+        && control_source_matches(h, s.height, parent, s.tip.bh, parent_res, s.tip.res, len)
+        && signer_ok(&s)
+}
+
+fn put_control(o: &mut Out, h: u64, parent: u64, parent_res: u64, len: u64, bytes: u64) {
+    put(&mut o, h);
+    put(&mut o, parent);
+    put(&mut o, parent_res);
+    put(&mut o, len);
+    put(&mut o, bytes);
+}
+
+/// Rust `on_application_control`: a committee member's partial for the current source, at
+/// most once per member and rebroadcast interval, goes to the application.
+fn on_application_control(
+    s: &mut Core,
+    o: &mut Out,
+    from: u32,
+    h: u64,
+    parent: u64,
+    parent_res: u64,
+    len: u64,
+    bytes: u64,
+) {
+    let m = from as usize;
+    if !control_is_current(&s, h, parent, parent_res, len) || m >= s.n || m >= 32 {
+        return;
+    }
+    if s.cr_some[m] && s.now < sadd(s.cr_at[m], s.local.rebroadcast) {
+        return;
+    }
+    s.cr_some[m] = true;
+    s.cr_at[m] = s.now;
+    begin(&mut o, A_RECEIVE_CONTROL);
+    put(&mut o, from as u64);
+    put_control(&mut o, h, parent, parent_res, len, bytes);
+    finish(&mut o);
+}
+
+/// Rust `on_application_control_built`: a completion from a prior source is dropped; a current
+/// one goes to every other member.
+fn on_application_control_built(
+    s: &Core,
+    o: &mut Out,
+    h: u64,
+    parent: u64,
+    parent_res: u64,
+    len: u64,
+    bytes: u64,
+) {
+    if !control_is_current(&s, h, parent, parent_res, len) {
+        return;
+    }
+    let to = members_except_me(&s);
+    if to.n == 0 {
+        return;
+    }
+    begin(&mut o, A_BROADCAST);
+    put_keys(&mut o, to);
+    put(&mut o, 10);
+    put_control(&mut o, h, parent, parent_res, len, bytes);
     finish(&mut o);
 }
 
@@ -4049,6 +4359,587 @@ fn sync_target(s: &Core) -> u64 {
     max64(s.sy_verified, s.sy_hint)
 }
 
+pub fn sync_entry_well_formed(
+    commit: bool,
+    qc_height: u64,
+    header_height: u64,
+    has_previous: bool,
+    previous: u64,
+    qc_block: u64,
+    manifest_hash: u64,
+    structure_valid: bool,
+) -> bool {
+    commit
+        && qc_height == header_height
+        && (!has_previous || qc_height == previous + 1)
+        && qc_block == manifest_hash
+        && structure_valid
+}
+
+pub fn rejection_removes(
+    buffered: bool,
+    buffered_manifest: u64,
+    buffered_valid: bool,
+    manifest: u64,
+    valid: bool,
+) -> bool {
+    buffered && buffered_manifest == manifest && buffered_valid == valid
+}
+
+pub fn sync_entry_linked(
+    parent: u64,
+    parent_res: u64,
+    epoch: u64,
+    tip: u64,
+    tip_res: u64,
+    current_epoch: u64,
+) -> bool {
+    parent == tip && parent_res == tip_res && epoch == current_epoch
+}
+
+fn sync_clear_empty(s: &mut Core) {
+    s.sy_nempty = 0;
+    let mut m: usize = 0;
+    while m < 32
+        decreases 32 - m
+    {
+        s.sy_empty[m] = false;
+        m += 1;
+    }
+}
+
+/// Rust `note_empty`: two consecutive empty answers (or silent sources) drop an unverified hint.
+fn sync_note_empty(s: &mut Core, peer: u32) {
+    if s.sy_hint <= s.sy_verified {
+        return;
+    }
+    let p = peer as usize;
+    if p < 32 && !s.sy_empty[p] {
+        s.sy_empty[p] = true;
+        s.sy_nempty += 1;
+    }
+    if s.sy_nempty >= 2 {
+        s.sy_hint = 0;
+        sync_clear_empty(&mut s);
+    }
+}
+
+/// Rust `note_asked`: unanswered requests `(peer, from_height)`, oldest first, at most 64.
+fn sync_note_asked(s: &mut Core, peer: u32, from_height: u64) {
+    let mut i: usize = 0;
+    while i < s.sy_nask && i < 64
+        decreases 64 - i
+    {
+        if s.sy_ask_peer[i] == peer && s.sy_ask_from[i] == from_height {
+            return;
+        }
+        i += 1;
+    }
+    if s.sy_nask >= 64 {
+        sync_ask_remove(&mut s, 0);
+    }
+    s.sy_ask_peer[s.sy_nask] = peer;
+    s.sy_ask_from[s.sy_nask] = from_height;
+    s.sy_nask += 1;
+}
+
+fn sync_ask_remove(s: &mut Core, at: usize) {
+    let mut j: usize = at;
+    while j + 1 < s.sy_nask && j + 1 < 64
+        decreases 64 - j
+    {
+        s.sy_ask_peer[j] = s.sy_ask_peer[j + 1];
+        s.sy_ask_from[j] = s.sy_ask_from[j + 1];
+        j += 1;
+    }
+    if s.sy_nask > 0 {
+        s.sy_nask -= 1;
+    }
+}
+
+/// Rust `take_request`: the unanswered request of `peer` that a response answers (the one
+/// from its first height, or for an empty response the peer's latest). `u64::MAX` = none.
+fn sync_take_request(s: &mut Core, peer: u32, first_some: bool, first: u64) -> u64 {
+    let mut at: usize = 64;
+    let mut i: usize = 0;
+    while i < s.sy_nask && i < 64
+        decreases 64 - i
+    {
+        if s.sy_ask_peer[i] == peer {
+            if first_some {
+                if s.sy_ask_from[i] == first && at == 64 {
+                    at = i;
+                }
+            } else {
+                at = i;
+            }
+        }
+        i += 1;
+    }
+    if at >= 64 {
+        return 0xffff_ffff_ffff_ffff;
+    }
+    let from_height = s.sy_ask_from[at];
+    sync_ask_remove(&mut s, at);
+    from_height
+}
+
+/// Buffered entry at height `h`, or 32.
+fn sb_find(s: &Core, h: u64) -> usize {
+    let mut i: usize = 0;
+    while i < s.sb_n && i < 32
+        decreases 32 - i
+    {
+        if s.sb_h[i] == h {
+            return i;
+        }
+        i += 1;
+    }
+    32
+}
+
+fn sb_move(s: &mut Core, from: usize, to: usize) {
+    if from >= 32 || to >= 32 {
+        return;
+    }
+    s.sb_h[to] = s.sb_h[from];
+    s.sb_bh[to] = s.sb_bh[from];
+    s.sb_valid[to] = s.sb_valid[from];
+    s.sb_view[to] = s.sb_view[from];
+    s.sb_proposer[to] = s.sb_proposer[from];
+    s.sb_parent[to] = s.sb_parent[from];
+    s.sb_parent_res[to] = s.sb_parent_res[from];
+    s.sb_payload[to] = s.sb_payload[from];
+    s.sb_len[to] = s.sb_len[from];
+    s.sb_cw[to] = s.sb_cw[from];
+    s.sb_avail[to] = s.sb_avail[from];
+    s.sb_nskip[to] = s.sb_nskip[from];
+    let mut k: usize = 0;
+    while k < 32
+        decreases 32 - k
+    {
+        s.sb_skip[to * 32 + k] = s.sb_skip[from * 32 + k];
+        k += 1;
+    }
+    s.sb_epoch[to] = s.sb_epoch[from];
+    s.sb_qc_view[to] = s.sb_qc_view[from];
+    s.sb_qc_res[to] = s.sb_qc_res[from];
+    s.sb_qc_signers[to] = s.sb_qc_signers[from];
+    s.sb_qc_ok[to] = s.sb_qc_ok[from];
+    s.sb_resp[to] = s.sb_resp[from];
+    s.sb_def_some[to] = s.sb_def_some[from];
+    s.sb_def_view[to] = s.sb_def_view[from];
+    s.sb_def_res[to] = s.sb_def_res[from];
+    s.sb_def_signers[to] = s.sb_def_signers[from];
+    s.sb_def_ok[to] = s.sb_def_ok[from];
+    s.sb_def_resp[to] = s.sb_def_resp[from];
+    s.sb_charge[to] = s.sb_charge[from];
+}
+
+/// Remove entry `at`, refunding exactly its admission charge.
+fn sb_remove_at(s: &mut Core, at: usize) {
+    if at >= s.sb_n || at >= 32 {
+        return;
+    }
+    s.sb_bytes = ssub(s.sb_bytes, s.sb_charge[at]);
+    let mut j: usize = at;
+    while j + 1 < s.sb_n && j + 1 < 32
+        decreases 32 - j
+    {
+        sb_move(&mut s, j + 1, j);
+        j += 1;
+    }
+    s.sb_n -= 1;
+}
+
+fn sb_clear(s: &mut Core) {
+    s.sb_n = 0;
+    s.sb_bytes = 0;
+}
+
+/// Insert a new entry in height order; false when the reducer's fixed capacity is full.
+fn sb_insert(
+    s: &mut Core,
+    h: Header,
+    mhash: u64,
+    valid: bool,
+    q: Qc,
+    from: u32,
+    charge: u64,
+) -> bool {
+    if s.sb_n >= 32 {
+        return false;
+    }
+    let mut at: usize = s.sb_n;
+    while at > 0 && s.sb_h[at - 1] > q.height
+        decreases at
+    {
+        sb_move(&mut s, at - 1, at);
+        at -= 1;
+    }
+    s.sb_h[at] = q.height;
+    s.sb_bh[at] = mhash;
+    s.sb_valid[at] = valid;
+    s.sb_view[at] = h.view;
+    s.sb_proposer[at] = h.proposer;
+    s.sb_parent[at] = h.parent;
+    s.sb_parent_res[at] = h.parent_res;
+    s.sb_payload[at] = h.payload;
+    s.sb_len[at] = h.len;
+    s.sb_cw[at] = h.cw;
+    s.sb_avail[at] = h.avail;
+    s.sb_nskip[at] = h.nskip;
+    let mut k: usize = 0;
+    while k < 32
+        decreases 32 - k
+    {
+        s.sb_skip[at * 32 + k] = h.skip[k];
+        k += 1;
+    }
+    s.sb_epoch[at] = h.epoch;
+    s.sb_qc_view[at] = q.view;
+    s.sb_qc_res[at] = q.res;
+    s.sb_qc_signers[at] = q.signers;
+    s.sb_qc_ok[at] = q.ok;
+    s.sb_resp[at] = from;
+    s.sb_def_some[at] = false;
+    s.sb_charge[at] = charge;
+    s.sb_n += 1;
+    s.sb_bytes = sadd(s.sb_bytes, charge);
+    true
+}
+
+fn sb_header(s: &Core, at: usize) -> Header {
+    let mut h = no_header();
+    if at >= 32 {
+        return h;
+    }
+    h.some = true;
+    h.bh = s.sb_bh[at];
+    h.height = s.sb_h[at];
+    h.view = s.sb_view[at];
+    h.proposer = s.sb_proposer[at];
+    h.parent = s.sb_parent[at];
+    h.parent_res = s.sb_parent_res[at];
+    h.payload = s.sb_payload[at];
+    h.len = s.sb_len[at];
+    h.cw = s.sb_cw[at];
+    h.avail = s.sb_avail[at];
+    h.nskip = s.sb_nskip[at];
+    let mut k: usize = 0;
+    while k < 32
+        decreases 32 - k
+    {
+        h.skip[k] = s.sb_skip[at * 32 + k];
+        k += 1;
+    }
+    h.epoch = s.sb_epoch[at];
+    h
+}
+
+fn sb_qc(s: &Core, at: usize) -> Qc {
+    if at >= 32 {
+        return no_qc();
+    }
+    Qc {
+        some: true,
+        commit: true,
+        height: s.sb_h[at],
+        view: s.sb_qc_view[at],
+        bh: s.sb_bh[at],
+        res: s.sb_qc_res[at],
+        signers: s.sb_qc_signers[at],
+        ok: s.sb_qc_ok[at],
+    }
+}
+
+/// Rust `keep_buffer_contiguous`: drop buffered entries above a gap in the heights from `next`.
+fn sb_keep_contiguous(s: &mut Core, next: u64) {
+    let mut expected = next;
+    let mut i: usize = 0;
+    while i < s.sb_n && i < 32
+        decreases 32 - i
+    {
+        if s.sb_h[i] >= next {
+            if s.sb_h[i] != expected {
+                while s.sb_n > i
+                    decreases s.sb_n
+                {
+                    let last = s.sb_n - 1;
+                    sb_remove_at(&mut s, last);
+                }
+                return;
+            }
+            expected = sadd(expected, 1);
+        }
+        i += 1;
+    }
+}
+
+/// A buffered height answered again: different exact-q signer subsets may certify the same
+/// manifest and value, so the original carrier stays; a donor's own alternative must
+/// authenticate (now, or deferred until its height's configuration is known).
+fn sync_donor(s: &mut Core, b: usize, mhash: u64, valid: bool, q: Qc, from: u32) {
+    let same_value = s.sb_bh[b] == mhash && s.sb_valid[b] == valid && s.sb_qc_res[b] == q.res;
+    if !same_value {
+        return;
+    }
+    let known = config_ready(&s, q.height);
+    if known && !verify_qc(&s, q) {
+        return;
+    }
+    s.sb_def_some[b] = !known;
+    if !known {
+        s.sb_def_view[b] = q.view;
+        s.sb_def_res[b] = q.res;
+        s.sb_def_signers[b] = q.signers;
+        s.sb_def_ok[b] = q.ok;
+        s.sb_def_resp[b] = from;
+    } else {
+        s.sb_resp[b] = from;
+        if s.sy_refresh_some && s.sy_refresh == q.height {
+            s.sy_refresh_some = false;
+        }
+    }
+}
+
+/// Rust `on_sync_response` (§6.9 rule 3): the answer to exactly one unanswered request of
+/// this node to `from`; entries must be well formed and consecutive (the first failing one is
+/// dropped with the rest); entries below the next height are skipped.
+fn on_sync_response(s: &mut Core, o: &mut Out, from: u32, ev: &[u64], c: &mut Cur) {
+    let count = rd(&ev, &mut c);
+    let mut peek = Cur { pos: c.pos, len: c.len, bad: c.bad, sig: c.sig };
+    let mut first: u64 = 0;
+    if count > 0 {
+        let _mhash = rd(&ev, &mut peek);
+        let _valid = rd_bool(&ev, &mut peek);
+        let _h = rd_header(&ev, &mut peek);
+        let q = rd_qc(&ev, &mut peek);
+        first = q.height;
+    }
+    if c.bad || peek.bad {
+        return;
+    }
+    let from_height = sync_take_request(&mut s, from, count > 0, first);
+    if from_height == 0xffff_ffff_ffff_ffff {
+        return;
+    }
+    if s.sy_out_some && s.sy_out_peer == from && s.sy_out_from == from_height {
+        s.sy_out_some = false;
+    }
+    let next = sadd(s.tip.height, 1);
+    sb_keep_contiguous(&mut s, next);
+    let mut has_previous = false;
+    let mut previous: u64 = 0;
+    let mut useful = false;
+    let max_entries = smul(2, s.local.sync_batch);
+    let max_bytes = smul(2, s.local.sync_max_bytes);
+    // The first failing entry drops itself and the rest (`stop`; the language has no `break`).
+    let mut stop = false;
+    let mut i: u64 = 0;
+    while i < count && !stop && i < 65536
+        decreases 65536 - i
+    {
+        let mhash = rd(&ev, &mut c);
+        let valid = rd_bool(&ev, &mut c);
+        let h = rd_header(&ev, &mut c);
+        let q = rd_qc(&ev, &mut c);
+        let charge = rd(&ev, &mut c);
+        if c.bad {
+            return;
+        }
+        let well = q.some
+            && sync_entry_well_formed(
+                q.commit,
+                q.height,
+                h.height,
+                has_previous,
+                previous,
+                q.bh,
+                mhash,
+                valid,
+            );
+        if !well {
+            stop = true;
+        } else {
+            previous = q.height;
+            has_previous = true;
+            useful = true;
+            let height = q.height;
+            let next_now = sadd(s.tip.height, 1);
+            if height >= next_now {
+                let b = sb_find(&s, height);
+                if b < 32 {
+                    sync_donor(&mut s, b, mhash, valid, q, from);
+                } else if s.sb_n as u64 >= max_entries || sadd(s.sb_bytes, charge) > max_bytes {
+                    stop = true;
+                } else {
+                    let inserted = sb_insert(&mut s, h, mhash, valid, q, from, charge);
+                    if !inserted {
+                        unsupported(&mut o, U_CAPACITY, 7);
+                        stop = true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if useful {
+        sync_add_source(&mut s, from);
+        sync_clear_empty(&mut s);
+    } else {
+        sync_note_empty(&mut s, from);
+    }
+}
+
+/// Rust `on_manifest_rejected`: rejected unsigned carrier bytes prove no signed leader defect
+/// (SR35); only the exact buffered sync carrier is dropped and requested again.
+fn on_manifest_rejected(s: &mut Core, o: &mut Out, mhash: u64, valid: bool, h: Header) {
+    let b = sb_find(&s, h.height);
+    let buffered = b < 32;
+    let named = if buffered { s.sb_bh[b] } else { 0 };
+    let named_valid = if buffered { s.sb_valid[b] } else { false };
+    if rejection_removes(buffered, named, named_valid, mhash, valid) {
+        sb_remove_at(&mut s, b);
+        let next = sadd(s.tip.height, 1);
+        sb_keep_contiguous(&mut s, next);
+        maybe_request_sync(&mut s, &mut o);
+    }
+}
+
+/// Rust `want_sync_responder`: keep a requested, fully verified current-height sync
+/// responder in the body retries and fetch once from it.
+fn want_sync_responder(s: &mut Core, o: &mut Out, bh: u64, responder: u32) {
+    if is_local(&s, responder) {
+        return;
+    }
+    let w = find_want(&s, bh);
+    if w >= 8 {
+        return;
+    }
+    if s.wa_h[w] != s.height || (s.wa_resp_some[w] && s.wa_resp[w] == responder) {
+        return;
+    }
+    let height = s.wa_h[w];
+    if !config_ready(&s, height) {
+        return;
+    }
+    let limit = s.n + 8;
+    if !want_has_source(&s, w, responder) {
+        if s.wa_nsrc[w] >= limit || s.wa_nsrc[w] >= 40 {
+            let mut victim: usize = 40;
+            let mut i: usize = 0;
+            while i < s.wa_nsrc[w] && i < 40
+                decreases 40 - i
+            {
+                if victim == 40 && s.wa_src[w * 40 + i] as usize >= s.n {
+                    victim = i;
+                }
+                i += 1;
+            }
+            if victim >= 40 {
+                return;
+            }
+            let mut j: usize = victim;
+            while j + 1 < s.wa_nsrc[w] && j + 1 < 40
+                decreases 40 - j
+            {
+                s.wa_src[w * 40 + j] = s.wa_src[w * 40 + j + 1];
+                j += 1;
+            }
+            s.wa_nsrc[w] -= 1;
+        }
+        s.wa_src[w * 40 + s.wa_nsrc[w]] = responder;
+        s.wa_nsrc[w] += 1;
+    }
+    s.wa_resp_some[w] = true;
+    s.wa_resp[w] = responder;
+    begin(&mut o, A_FETCH);
+    put(&mut o, height);
+    put(&mut o, bh);
+    put(&mut o, 1);
+    put(&mut o, responder as u64);
+    finish(&mut o);
+}
+
+/// Rust `process_sync_buffer`: commit buffered entries in height order; the entry for the
+/// current height needs a verified CommitQC and the parent link (SR22).
+fn process_sync_buffer(s: &mut Core, o: &mut Out) {
+    let mut rounds: usize = 0;
+    while rounds < 40
+        decreases 40 - rounds
+    {
+        rounds += 1;
+        let next = sadd(s.tip.height, 1);
+        while s.sb_n > 0 && s.sb_h[0] < next
+            decreases s.sb_n
+        {
+            sb_remove_at(&mut s, 0);
+        }
+        if s.awaiting || s.halted || s.height != next {
+            return;
+        }
+        let b = sb_find(&s, next);
+        if b >= 32 {
+            return;
+        }
+        let h = sb_header(&s, b);
+        let q = sb_qc(&s, b);
+        let mhash = s.sb_bh[b];
+        let valid = s.sb_valid[b];
+        let linked = sync_entry_linked(
+            h.parent,
+            h.parent_res,
+            h.epoch,
+            s.tip.bh,
+            s.tip.res,
+            s.epoch,
+        );
+        if !linked || !verify_qc(&s, q) {
+            sb_clear(&mut s);
+            return;
+        }
+        if !has_block(&s, q.bh) {
+            if s.sb_def_some[b] {
+                let mut d = q;
+                d.view = s.sb_def_view[b];
+                d.res = s.sb_def_res[b];
+                d.signers = s.sb_def_signers[b];
+                d.ok = s.sb_def_ok[b];
+                if verify_qc(&s, d) {
+                    s.sb_resp[b] = s.sb_def_resp[b];
+                    if s.sy_refresh_some && s.sy_refresh == next {
+                        s.sy_refresh_some = false;
+                    }
+                } else {
+                    s.sy_verified = max64(s.sy_verified, next);
+                    s.sy_refresh_some = true;
+                    s.sy_refresh = next;
+                }
+                s.sb_def_some[b] = false;
+            }
+            let responder = s.sb_resp[b];
+            let mut sources = no_keys();
+            let mut i: usize = 0;
+            while i < s.sy_nsrc && i < 64
+                decreases 64 - i
+            {
+                keys_push(&mut sources, s.sy_src[i]);
+                i += 1;
+            }
+            want(&mut s, &mut o, q.bh, next, sources);
+            want_sync_responder(&mut s, &mut o, q.bh, responder);
+            on_manifest(&mut s, &mut o, mhash, h, valid);
+            return;
+        }
+        sb_remove_at(&mut s, b);
+        let mut k = call(OP_COMMIT_HEIGHT);
+        k.qc = q;
+        k.a = V_SYNC;
+        go(&mut s, &mut o, k);
+    }
+}
+
 fn maybe_request_sync(s: &mut Core, o: &mut Out) {
     let next = sadd(s.tip.height, 1);
     if s.sy_refresh_some && s.sy_refresh != next {
@@ -4061,7 +4952,12 @@ fn maybe_request_sync(s: &mut Core, o: &mut Out) {
         }
         return;
     }
-    let from_height = if s.sy_refresh_some { s.sy_refresh } else { next };
+    sb_keep_contiguous(&mut s, next);
+    if !s.sy_refresh_some && s.sb_n as u64 >= s.local.sync_batch {
+        return;
+    }
+    let buffered_next = if s.sb_n > 0 && s.sb_n <= 32 { sadd(s.sb_h[s.sb_n - 1], 1) } else { next };
+    let from_height = if s.sy_refresh_some { s.sy_refresh } else { max64(buffered_next, next) };
     if from_height > sync_target(&s) {
         return;
     }
@@ -4091,7 +4987,8 @@ fn maybe_request_sync(s: &mut Core, o: &mut Out) {
     s.sy_out_some = true;
     s.sy_out_peer = to;
     s.sy_out_deadline = sadd(s.now, s.local.sync_retry);
-    unsupported(&mut o, U_SYNC, from_height);
+    s.sy_out_from = from_height;
+    sync_note_asked(&mut s, to, from_height);
     if !is_local(&s, to) {
         begin(&mut o, A_SEND);
         put(&mut o, to as u64);
@@ -4119,14 +5016,7 @@ fn sync_hint(s: &mut Core, o: &mut Out, q: Qc, from: u32) {
     } else if (from as usize) < s.n {
         if q.height > s.sy_hint {
             s.sy_hint = q.height;
-            s.sy_nempty = 0;
-            let mut m: usize = 0;
-            while m < 32
-                decreases 32 - m
-            {
-                s.sy_empty[m] = false;
-                m += 1;
-            }
+            sync_clear_empty(&mut s);
         }
         sync_add_source(&mut s, from);
     }
@@ -4136,24 +5026,8 @@ fn sync_hint(s: &mut Core, o: &mut Out, q: Qc, from: u32) {
 fn sync_tick(s: &mut Core, o: &mut Out) {
     if s.sy_out_some && s.now >= s.sy_out_deadline {
         s.sy_out_some = false;
-        let peer = s.sy_out_peer as usize;
-        if s.sy_hint > s.sy_verified && peer < 32 {
-            if !s.sy_empty[peer] {
-                s.sy_empty[peer] = true;
-                s.sy_nempty += 1;
-            }
-            if s.sy_nempty >= 2 {
-                s.sy_hint = 0;
-                s.sy_nempty = 0;
-                let mut m: usize = 0;
-                while m < 32
-                    decreases 32 - m
-                {
-                    s.sy_empty[m] = false;
-                    m += 1;
-                }
-            }
-        }
+        let peer = s.sy_out_peer;
+        sync_note_empty(&mut s, peer);
         maybe_request_sync(&mut s, &mut o);
     }
 }
@@ -4179,12 +5053,19 @@ fn monitor(s: &mut Core, o: &mut Out, q: Qc) {
     if !config_ready(&s, q.height) || !verify_qc(&s, q) {
         return;
     }
-    unsupported(&mut o, U_EVIDENCE, 4);
+    // ConflictingCertificates carries our own CommitQC of that height when we hold it.
+    let ours = if q.height == s.tip.height { s.tip.qc.some } else { s.tip.prev_qc.some };
+    if ours {
+        begin(&mut o, A_EVIDENCE);
+        put(&mut o, 4);
+        finish(&mut o);
+    }
     halt(&mut s, &mut o, 2, q.height);
 }
 
 fn finish_call(s: &mut Core, o: &mut Out) {
     if !s.halted {
+        process_sync_buffer(&mut s, &mut o);
         maybe_request_sync(&mut s, &mut o);
     }
     if !s.halted {
@@ -4596,14 +5477,17 @@ fn on_status(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur, from: u32) {
     let probe_some = rd_bool(&ev, &mut c);
     let nonce = if probe_some { rd(&ev, &mut c) } else { 0 };
     let echo_some = rd_bool(&ev, &mut c);
-    if echo_some {
-        let _echo_nonce = rd(&ev, &mut c);
-        let _echo_key = rd(&ev, &mut c);
-        if s.unanchored {
-            unsupported(&mut o, U_RECORD, 1);
-        }
+    let echo_nonce = if echo_some { rd(&ev, &mut c) } else { 0 };
+    let echo_key = if echo_some { rd_u32(&ev, &mut c) } else { 0 };
+    let echo_ok = if echo_some && c.sig { rd_bool(&ev, &mut c) } else { echo_some };
+    if c.bad {
+        return;
     }
-    if c.bad || from >= 32 {
+    // Step 1: a probe echo (relayed copies count).
+    if echo_some {
+        on_echo(&mut s, echo_nonce, echo_key, height, echo_ok);
+    }
+    if from >= 32 {
         return;
     }
     if want_p && height == s.height && view == s.view && !s.awaiting {
@@ -4704,6 +5588,7 @@ fn rd_vote(ev: &[u64], c: &mut Cur) -> Vote {
     v.bh = rd(&ev, &mut c);
     v.res = rd(&ev, &mut c);
     v.signer = rd_u32(&ev, &mut c);
+    v.ok = if c.sig { rd_bool(&ev, &mut c) } else { true };
     v
 }
 
@@ -4714,6 +5599,7 @@ fn rd_tmo(ev: &[u64], c: &mut Cur) -> Tmo {
     t.view = rd(&ev, &mut c);
     t.high = rd_qc(&ev, &mut c);
     t.signer = rd_u32(&ev, &mut c);
+    t.ok = if c.sig { rd_bool(&ev, &mut c) } else { true };
     t
 }
 
@@ -4793,6 +5679,23 @@ fn on_round_message(s: &mut Core, o: &mut Out, kind: u64, from: u32, c: Call) {
     }
 }
 
+/// Rust `serve_sync`: answer a sync request with at most the local batch and byte limits.
+/// Service messages are never height-filtered and are answered while halted.
+fn serve_sync(s: &Core, o: &mut Out, from: u32, ev: &[u64], c: &mut Cur) {
+    let from_height = rd(&ev, &mut c);
+    let max_count = rd(&ev, &mut c);
+    let max_bytes = rd(&ev, &mut c);
+    if c.bad {
+        return;
+    }
+    begin(&mut o, A_SERVE_BLOCKS);
+    put(&mut o, from as u64);
+    put(&mut o, from_height);
+    put(&mut o, min64(max_count, s.local.sync_batch));
+    put(&mut o, min64(max_bytes, s.local.sync_max_bytes));
+    finish(&mut o);
+}
+
 fn on_message(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur) {
     let from = rd_u32(&ev, &mut c);
     let kind = rd(&ev, &mut c);
@@ -4815,6 +5718,10 @@ fn on_message(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur) {
         on_round_message(&mut s, &mut o, kind, from, k);
     } else if kind == 5 {
         on_status(&mut s, &mut o, &ev, &mut c, from);
+    } else if kind == 6 {
+        serve_sync(&s, &mut o, from, &ev, &mut c);
+    } else if kind == 7 {
+        on_sync_response(&mut s, &mut o, from, &ev, &mut c);
     } else if kind == 8 {
         let h = rd(&ev, &mut c);
         let bh = rd(&ev, &mut c);
@@ -4843,9 +5750,16 @@ fn on_message(s: &mut Core, o: &mut Out, ev: &[u64], c: &mut Cur) {
             put(&mut o, index);
             finish(&mut o);
         }
+    } else if kind == 10 {
+        let h = rd(&ev, &mut c);
+        let parent = rd(&ev, &mut c);
+        let parent_res = rd(&ev, &mut c);
+        let len = rd(&ev, &mut c);
+        let bytes = rd(&ev, &mut c);
+        if !c.bad {
+            on_application_control(&mut s, &mut o, from, h, parent, parent_res, len, bytes);
+        }
     } else {
-        // Sync requests and responses and application control are outside the compared
-        // scope.
         unsupported(&mut o, U_INPUT, 100 + kind);
     }
 }
@@ -5152,6 +6066,10 @@ fn on_block_applied(s: &mut Core, o: &mut Out, a: u64, bh: u64, h: Header, cfg: 
     remember_header(&mut s, &mut o, h);
     let floor = ssub(s.tip.height, 1);
     config_retain_from(&mut s, floor);
+    // C_{tip.height+2} just became known: anchoring is re-checked (Rust E6).
+    if a == s.tip.height {
+        check_anchoring(&mut s);
+    }
     if s.awaiting {
         let next = sadd(s.tip.height, 1);
         if config_ready(&s, next) {
@@ -5333,6 +6251,11 @@ pub fn new_core() -> Core {
         ans_n: 0,
         ans_view: [0u64; 128],
         ans_signer: [0u32; 128],
+        ev_n: 0,
+        ev_kind: [0u8; 288],
+        ev_view: [0u64; 288],
+        ev_commit: [false; 288],
+        ev_signer: [0u32; 288],
         pl_used: [false; 8],
         pl_view: [0u64; 8],
         pl_commit: [false; 8],
@@ -5380,6 +6303,8 @@ pub fn new_core() -> Core {
         wa_cursor: [0usize; 8],
         wa_attempt: [0u32; 8],
         wa_next: [0u64; 8],
+        wa_resp_some: [false; 8],
+        wa_resp: [0u32; 8],
         pm: pm_new(empty_local(), 1),
         reported_t_req: 0,
         sy_verified: 0,
@@ -5392,6 +6317,38 @@ pub fn new_core() -> Core {
         sy_out_some: false,
         sy_out_peer: 0,
         sy_out_deadline: 0,
+        sy_out_from: 0,
+        sy_nask: 0,
+        sy_ask_peer: [0u32; 64],
+        sy_ask_from: [0u64; 64],
+        sb_n: 0,
+        sb_bytes: 0,
+        sb_h: [0u64; 32],
+        sb_bh: [0u64; 32],
+        sb_valid: [false; 32],
+        sb_view: [0u64; 32],
+        sb_proposer: [0u32; 32],
+        sb_parent: [0u64; 32],
+        sb_parent_res: [0u64; 32],
+        sb_payload: [0u64; 32],
+        sb_len: [0u64; 32],
+        sb_cw: [0u64; 32],
+        sb_avail: [0u64; 32],
+        sb_nskip: [0usize; 32],
+        sb_skip: [0u32; 1024],
+        sb_epoch: [0u64; 32],
+        sb_qc_view: [0u64; 32],
+        sb_qc_res: [0u64; 32],
+        sb_qc_signers: [0u64; 32],
+        sb_qc_ok: [false; 32],
+        sb_resp: [0u32; 32],
+        sb_def_some: [false; 32],
+        sb_def_view: [0u64; 32],
+        sb_def_res: [0u64; 32],
+        sb_def_signers: [0u64; 32],
+        sb_def_ok: [false; 32],
+        sb_def_resp: [0u32; 32],
+        sb_charge: [0u64; 32],
         sy_empty: [false; 32],
         sy_nempty: 0,
         pe_known: [false; 32],
@@ -5430,7 +6387,7 @@ fn has_round_certificates(r: Record) -> bool {
 /// fresh (`new_core`).
 pub fn start(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
     reset_out(&mut o);
-    let mut c = Cur { pos: 0, len: len, bad: false };
+    let mut c = Cur { pos: 0, len: len, bad: false, sig: false };
     let now = rd(&ev, &mut c);
     let n64 = rd(&ev, &mut c);
     let member = rd_bool(&ev, &mut c);
@@ -5627,7 +6584,7 @@ pub fn start(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
 /// Rust `Core::handle`: one event, then `finish_call`.
 pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
     reset_out(&mut o);
-    let mut c = Cur { pos: 0, len: len, bad: false };
+    let mut c = Cur { pos: 0, len: len, bad: false, sig: true };
     let now = rd(&ev, &mut c);
     let kind = rd(&ev, &mut c);
     if c.bad {
@@ -5636,7 +6593,7 @@ pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
     }
     s.now = max64(s.now, now);
     if s.halted {
-        // serve_only: payload requests are still served; sync is outside the scope.
+        // serve_only (Rust `intake.rs`): sync and payload requests are still served.
         if kind == 1 {
             let from = rd_u32(&ev, &mut c);
             let mk = rd(&ev, &mut c);
@@ -5649,7 +6606,7 @@ pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
                 put(&mut o, bh);
                 finish(&mut o);
             } else if mk == 6 {
-                unsupported(&mut o, U_SYNC, 6);
+                serve_sync(&s, &mut o, from, &ev, &mut c);
             }
         }
         return !o.full;
@@ -5713,14 +6670,29 @@ pub fn step(s: &mut Core, o: &mut Out, ev: &[u64], len: usize) -> bool {
         if !c.bad {
             on_block_applied(&mut s, &mut o, a, bh, h, cfg);
         }
+    } else if kind == 11 {
+        let mhash = rd(&ev, &mut c);
+        let valid = rd_bool(&ev, &mut c);
+        let h = rd_header(&ev, &mut c);
+        if !c.bad {
+            on_manifest_rejected(&mut s, &mut o, mhash, valid, h);
+        }
     } else if kind == 13 {
         let h = rd(&ev, &mut c);
         halt(&mut s, &mut o, 4, h);
     } else if kind == 14 {
         let h = rd(&ev, &mut c);
         halt(&mut s, &mut o, 3, h);
+    } else if kind == 5 {
+        let h = rd(&ev, &mut c);
+        let parent = rd(&ev, &mut c);
+        let parent_res = rd(&ev, &mut c);
+        let len = rd(&ev, &mut c);
+        let bytes = rd(&ev, &mut c);
+        if !c.bad {
+            on_application_control_built(&s, &mut o, h, parent, parent_res, len, bytes);
+        }
     } else {
-        // Application-control bytes and manifest rejection are outside the compared scope.
         unsupported(&mut o, U_INPUT, 200 + kind);
     }
     if c.bad {
@@ -5864,4 +6836,252 @@ fn genesis_start_drives_control_and_waits_for_status() {
     let height = out_word(&o, 2);
     let wake = next_wakeup(&s);
     assert ok && len == 5 && count == 4 && code == 5 && height == 1 && wake == 0;
+}
+
+#[test]
+fn evidence_is_reported_once_within_caps() {
+    let a = evidence_admitted(0, 4, 0, false);
+    let b = evidence_admitted(0, 4, 0, true);
+    let c = evidence_admitted(39, 4, 0, false);
+    let d = evidence_admitted(38, 4, 14, false);
+    let e = evidence_admitted(38, 4, 15, false);
+    assert a && !b && !c && d && !e;
+    let mut s = new_core();
+    let mut o = new_out();
+    s.n = 4;
+    report(&mut s, &mut o, EV_VOTE, 3, true, 2, 1);
+    report(&mut s, &mut o, EV_VOTE, 3, true, 2, 1);
+    report(&mut s, &mut o, EV_VOTE, 3, false, 2, 1);
+    report(&mut s, &mut o, EV_TIMEOUT, 2, false, 2, 2);
+    let len = out_len(&o);
+    let first = out_word(&o, 1);
+    let kind = out_word(&o, 2);
+    assert len == 9 && first == 20 && kind == 1 && s.ev_n == 3;
+    evidence_retain_from(&mut s, 3);
+    assert s.ev_n == 2;
+    reset_out(&mut o);
+    report(&mut s, &mut o, EV_TIMEOUT, 2, false, 2, 2);
+    let again = out_len(&o);
+    assert again == 3 && s.ev_n == 3;
+}
+
+#[test]
+fn sync_requests_are_served_live_and_halted() {
+    let mut s = new_core();
+    let mut o = new_out();
+    s.n = 4;
+    s.local.sync_batch = 64;
+    s.local.sync_max_bytes = 1000;
+    let live = [10u64, 1, 2, 6, 5, 500, 4000];
+    let ok = step(&mut s, &mut o, &live, 7);
+    let code = out_word(&o, 1);
+    let to = out_word(&o, 2);
+    let count = out_word(&o, 4);
+    let bytes = out_word(&o, 5);
+    assert ok && code == 18 && to == 2 && count == 64 && bytes == 1000;
+    let stop = [11u64, 13, 7];
+    let ok2 = step(&mut s, &mut o, &stop, 3);
+    let halt_code = out_word(&o, 2);
+    assert ok2 && s.halted && halt_code == 4;
+    let halted = [12u64, 1, 3, 6, 9, 8, 600];
+    let ok3 = step(&mut s, &mut o, &halted, 7);
+    let code3 = out_word(&o, 1);
+    let count3 = out_word(&o, 4);
+    let bytes3 = out_word(&o, 5);
+    assert ok3 && code3 == 18 && count3 == 8 && bytes3 == 600;
+}
+
+/// Whether a step's output holds an action with this code (the output buffer keeps stale words
+/// past its length, so tests look only within it).
+fn emitted(o: &Out, code: u64) -> bool {
+    let len = out_len(&o);
+    let mut found = false;
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        let count = out_word(&o, i) as usize;
+        if i + 1 < len && out_word(&o, i + 1) == code {
+            found = true;
+        }
+        if count + 1 > len - i {
+            i = len;
+        } else {
+            i += count + 1;
+        }
+    }
+    found
+}
+
+#[test]
+fn application_control_needs_the_current_source() {
+    let mut s = new_core();
+    let mut o = new_out();
+    s.n = 4;
+    s.me_some = true;
+    s.me_signs = true;
+    s.me_index = 0;
+    s.member = true;
+    s.member_index = 0;
+    s.tip.height = 3;
+    s.tip.bh = 30;
+    s.tip.res = 31;
+    s.applied = 3;
+    s.height = 4;
+    s.awaiting = false;
+    s.local.rebroadcast = 500;
+    // A member's partial for the exact source reaches the application.
+    let piece = [100u64, 1, 2, 10, 4, 30, 31, 5, 77];
+    let ok = step(&mut s, &mut o, &piece, 9);
+    let received = emitted(&o, 6);
+    let code = out_word(&o, 1);
+    let from = out_word(&o, 2);
+    let len = out_word(&o, 6);
+    assert ok && received && code == 6 && from == 2 && len == 5;
+    // The drive at the end of that step starts the interval for this source and clears the
+    // receipts from before it (Rust `finish_call` drives after intake), so the next copy is
+    // delivered once more; further copies within the interval are not, and one after it is.
+    let again = step(&mut s, &mut o, &piece, 9);
+    let twice = emitted(&o, 6);
+    let third = step(&mut s, &mut o, &piece, 9);
+    let thrice = emitted(&o, 6);
+    assert again && twice && third && !thrice;
+    let later_piece = [600u64, 1, 2, 10, 4, 30, 31, 5, 77];
+    let later = step(&mut s, &mut o, &later_piece, 9);
+    let after = emitted(&o, 6);
+    assert later && after;
+    // A stale source, empty bytes and a key outside the committee are dropped.
+    let stale = [101u64, 1, 3, 10, 4, 30, 32, 5, 78];
+    let ok3 = step(&mut s, &mut o, &stale, 9);
+    let got3 = emitted(&o, 6);
+    let empty = [102u64, 1, 1, 10, 4, 30, 31, 0, 79];
+    let ok4 = step(&mut s, &mut o, &empty, 9);
+    let got4 = emitted(&o, 6);
+    let outsider = [103u64, 1, 999, 10, 4, 30, 31, 5, 80];
+    let ok5 = step(&mut s, &mut o, &outsider, 9);
+    let got5 = emitted(&o, 6);
+    assert ok3 && ok4 && ok5 && !got3 && !got4 && !got5;
+    // A current completion goes to the three other members as message 10; a stale one does not.
+    let built = [104u64, 5, 4, 30, 31, 6, 81];
+    let ok6 = step(&mut s, &mut o, &built, 7);
+    let sent = emitted(&o, 3);
+    let code6 = out_word(&o, 1);
+    let nkeys = out_word(&o, 2);
+    let kind = out_word(&o, 6);
+    assert ok6 && sent && code6 == 3 && nkeys == 3 && kind == 10;
+    let prior = [105u64, 5, 3, 20, 21, 6, 82];
+    let ok7 = step(&mut s, &mut o, &prior, 7);
+    let sent7 = emitted(&o, 3);
+    assert ok7 && !sent7;
+}
+
+#[test]
+fn signature_verdicts_gate_certificates_and_signed_inputs() {
+    let c1 = certificate_counts(true, true, 3, 3, true);
+    let c2 = certificate_counts(true, true, 3, 3, false);
+    let c3 = certificate_counts(true, true, 4, 3, true);
+    let c4 = certificate_counts(false, true, 3, 3, true);
+    let c5 = certificate_counts(true, false, 3, 3, true);
+    assert c1 && !c2 && !c3 && !c4 && !c5;
+    let t1 = timeout_cert_counts(false, 4, 4, 3, 3, true, false, false);
+    let t2 = timeout_cert_counts(false, 4, 4, 3, 3, false, false, false);
+    let t3 = timeout_cert_counts(false, 4, 4, 3, 3, true, true, false);
+    let t4 = timeout_cert_counts(false, 4, 4, 3, 3, true, true, true);
+    let t5 = timeout_cert_counts(true, 4, 4, 3, 3, true, false, false);
+    let t6 = timeout_cert_counts(false, 4, 4, 2, 3, true, false, false);
+    let t7 = timeout_cert_counts(false, 5, 4, 3, 3, true, false, false);
+    assert t1 && !t2 && !t3 && t4 && !t5 && !t6 && !t7;
+    let s1 = signature_counts(true);
+    let s2 = signature_counts(false);
+    let p1 = proposal_signer_counts(false, 2, 2);
+    let p2 = proposal_signer_counts(false, 1, 2);
+    let p3 = proposal_signer_counts(true, 1, 2);
+    assert s1 && !s2 && p1 && !p2 && p3;
+}
+
+/// A signing member (seat 0 of seven) at height 4, view 0, with the tip at height 3 applied.
+fn current_core() -> Core {
+    let mut s = new_core();
+    s.n = 7;
+    s.me_some = true;
+    s.me_signs = true;
+    s.me_index = 0;
+    s.member = true;
+    s.member_index = 0;
+    s.tip.height = 3;
+    s.tip.bh = 30;
+    s.tip.res = 31;
+    s.applied = 3;
+    s.height = 4;
+    s.awaiting = false;
+    s.safety.some = true;
+    s.safety.height = 4;
+    s
+}
+
+#[test]
+fn forged_votes_and_timeouts_never_count_and_f_plus_one_timeouts_join() {
+    let mut s = current_core();
+    let mut o = new_out();
+    // A Commit vote whose signature verdict is invalid stays out of the pool; a valid one enters.
+    let forged = [100u64, 1, 1, 1, 1, 4, 0, 50, 51, 1, 0];
+    let ok1 = step(&mut s, &mut o, &forged, 11);
+    let held1 = pool_get(&s, 0, true, 1);
+    let genuine = [101u64, 1, 1, 1, 1, 4, 0, 50, 51, 1, 1];
+    let ok2 = step(&mut s, &mut o, &genuine, 11);
+    let held2 = pool_get(&s, 0, true, 1);
+    assert ok1 && ok2 && !held1.some && held2.some;
+    // A forged timeout is not stored. With f = 2, two genuine timeouts at view 3 leave the node
+    // in view 0; the third (f + 1) makes view 3 the (f + 1)-th highest and the node joins it.
+    let t0 = [102u64, 1, 1, 3, 4, 3, 0, 1, 0];
+    let ok3 = step(&mut s, &mut o, &t0, 9);
+    let stored0 = s.to_some[1];
+    assert ok3 && !stored0;
+    let t1 = [103u64, 1, 1, 3, 4, 3, 0, 1, 1];
+    let ok4 = step(&mut s, &mut o, &t1, 9);
+    let t2 = [104u64, 1, 2, 3, 4, 3, 0, 2, 1];
+    let ok5 = step(&mut s, &mut o, &t2, 9);
+    let joined_early = s.tv_some;
+    assert ok4 && ok5 && s.to_some[1] && s.to_some[2] && !joined_early && s.view == 0;
+    let t3 = [105u64, 1, 3, 3, 4, 3, 0, 3, 1];
+    let ok6 = step(&mut s, &mut o, &t3, 9);
+    let refused = emitted(&o, 99);
+    assert ok6 && !refused && s.tv_some && s.tv == 3 && s.view == 3 && s.to_some[0];
+}
+
+#[test]
+fn sync_entries_need_their_shape_and_the_current_tip() {
+    let a = sync_entry_well_formed(true, 5, 5, true, 4, 9, 9, true);
+    let b = sync_entry_well_formed(false, 5, 5, true, 4, 9, 9, true);
+    let c = sync_entry_well_formed(true, 5, 6, true, 4, 9, 9, true);
+    let d = sync_entry_well_formed(true, 5, 5, true, 3, 9, 9, true);
+    let e = sync_entry_well_formed(true, 5, 5, false, 0, 9, 9, true);
+    let g = sync_entry_well_formed(true, 5, 5, true, 4, 9, 8, true);
+    let h = sync_entry_well_formed(true, 5, 5, true, 4, 9, 9, false);
+    assert a && !b && !c && !d && e && !g && !h;
+    let l1 = sync_entry_linked(30, 31, 1, 30, 31, 1);
+    let l2 = sync_entry_linked(30, 32, 1, 30, 31, 1);
+    let l3 = sync_entry_linked(29, 31, 1, 30, 31, 1);
+    let l4 = sync_entry_linked(30, 31, 2, 30, 31, 1);
+    assert l1 && !l2 && !l3 && !l4;
+}
+
+#[test]
+fn r2_anchors_from_2f_plus_1_echoes() {
+    let a = anchors(3, 1);
+    let b = anchors(2, 1);
+    let c = anchors(5, 2);
+    let d = anchors(4, 2);
+    let e = anchors(21, 10);
+    let g = anchors(20, 10);
+    assert a && !b && c && !d && e && !g;
+}
+
+#[test]
+fn a_rejected_manifest_removes_only_the_entry_it_names() {
+    let a = rejection_removes(true, 9, true, 9, true);
+    let b = rejection_removes(false, 9, true, 9, true);
+    let c = rejection_removes(true, 8, true, 9, true);
+    let d = rejection_removes(true, 9, false, 9, true);
+    assert a && !b && !c && !d;
 }
