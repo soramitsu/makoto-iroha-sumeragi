@@ -26,6 +26,12 @@ pub struct Manifest {
 /// Authenticate exact table bytes against the independently selected height context,
 /// layout and PoP-admitted canonical roster. The caller must verify the consensus
 /// header hash, scheduled height range and local max_block_bytes before using it.
+/// The proposer signs the manifest statement and one statement per row. The decision is
+/// that of verifying each of these 1 + chunks signatures on its own, as Rust
+/// verify_availability does: every signature a canonical nonidentity subgroup point that
+/// satisfies the pairing relation for its statement. bls_min_pk::verify_same_key reaches
+/// it with one pairing product under weights derived from the key, every statement digest
+/// and every signature, and decides each signature separately when that product fails.
 pub fn verify(
     context: Context,
     origin_view: u64,

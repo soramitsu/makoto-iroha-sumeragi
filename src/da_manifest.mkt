@@ -141,20 +141,16 @@ fn statement(
     bytes
 }
 
-fn check_signature(data: &[u8], start: usize, digest: &[u8; 32], author: &[u8; 48]) -> bool {
-    if start > data.len() || 96 > data.len() - start {
-        return false;
-    }
-    let mut signature = [0u8; 96];
+// Digest slot 0 is the manifest statement; slot row + 1 is that row's statement.
+fn keep_digest(digests: &mut [u8], slot: usize, digest: &[u8; 32]) {
     let mut i: usize = 0;
-    while i < 96
-        invariant i <= 96
-        decreases 96 - i
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
     {
-        signature[i] = data[start + i];
+        digests[32 * slot + i] = digest[i];
         i += 1;
     }
-    bls_min_pk::verify_aggregate(&author, 48, &digest, &signature)
 }
 
 pub fn verify(
@@ -178,7 +174,7 @@ pub fn verify(
         }
     };
     let count = shape.chunks;
-    if start > end || end > data.len() || end - start != 100 + 128 * count {
+    if count > 1024 || start > end || end > data.len() || end - start != 100 + 128 * count {
         return None;
     }
     if data[start] != 0
@@ -213,10 +209,9 @@ pub fn verify(
     let prefix = statement(context, origin_view, &core_hash, &availability_digest, 0);
     let digest = sha2::digest(&prefix);
     let signatures = start + content_size;
-    let signed = check_signature(&data, signatures, &digest, &author);
-    if !signed {
-        return None;
-    }
+    // The manifest signature and one signature per row, all by the proposer.
+    let mut digests = [0u8; 32800];
+    keep_digest(&mut digests, 0, &digest);
     let row_prefix = statement(context, origin_view, &core_hash, &availability_digest, 1);
     let mut m = Manifest {
         chunks: count,
@@ -261,11 +256,14 @@ pub fn verify(
         sha2::update(&mut hash, &row_prefix);
         sha2::update(&mut hash, &suffix);
         let message = sha2::finalize(&hash);
-        let ok = check_signature(&data, signatures + 96 * (row + 1), &message, &author);
-        if !ok {
-            return None;
-        }
+        keep_digest(&mut digests, row + 1, &message);
         row += 1;
+    }
+    // Every signature is admitted and verified as Rust verifies each on its own; the
+    // library checks them together with transcript-derived weights.
+    let signed = bls_min_pk::verify_same_key(&author, &digests, &data, signatures, count + 1);
+    if !signed {
+        return None;
     }
     Some(m)
 }
