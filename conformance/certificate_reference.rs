@@ -21,6 +21,7 @@ fn prepare_vectors(directory: &Path) {
             .collect::<Vec<_>>();
         keys.sort_by(|a, b| a.public_key().to_bytes().1.cmp(b.public_key().to_bytes().1));
         let mut roster = (seats as u32).to_be_bytes().to_vec();
+        let mut proofs = Vec::new();
         let verified = keys
             .iter()
             .map(|pair| {
@@ -28,10 +29,12 @@ fn prepare_vectors(directory: &Path) {
                 roster.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
                 roster.extend_from_slice(bytes);
                 let pop = bls_normal_pop_prove(pair.private_key()).unwrap();
+                proofs.extend_from_slice(&pop);
                 BlsNormalPopVerifiedKey::new(pair.public_key(), &pop).unwrap()
             })
             .collect::<Vec<_>>();
         fs::write(directory.join(format!("roster-{seats}.bin")), roster).unwrap();
+        fs::write(directory.join(format!("pops-{seats}.bin")), proofs).unwrap();
         let quorum = seats - (seats - 1) / 3;
         let signers = (seats - quorum)..seats;
         let mut qc = Qc {

@@ -253,18 +253,8 @@ fn verify_signed(
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
 ) -> bool {
-    if cert.subject.kind != kind || cert.subject.context != expected {
+    if !subject_matches(kind, &cert, expected, &core_hash, &execution_result) {
         return false;
-    }
-    let mut i: usize = 0;
-    while i < 32
-        invariant i <= 32
-        decreases 32 - i
-    {
-        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] {
-            return false;
-        }
-        i += 1;
     }
     let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
         Some(a) => a,
@@ -338,6 +328,80 @@ pub fn admit_roster(
         seat += 1;
     }
     true
+}
+
+fn subject_matches(kind: VoteKind, cert: &Certificate, expected: Context,
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    if cert.subject.kind != kind || cert.subject.context != expected { return false; }
+    let mut i: usize = 0;
+    while i < 32 decreases 32 - i {
+        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
+    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster> {
+    if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) { return None; }
+    // The accepted global roster has exactly 4 + 50*n bytes and n <= 31.
+    let seats = (key_bytes - 4) / 50;
+    let mut points = bls_min_pk::empty_roster();
+    let mut original = [0u8; 1554];
+    let mut i: usize = 0;
+    while i < key_bytes decreases key_bytes - i {
+        original[i] = keys[i];
+        i += 1;
+    }
+    let mut seat: usize = 0;
+    while seat < seats decreases seats - seat {
+        let mut key = [0u8; 48];
+        i = 0;
+        while i < 48 decreases 48 - i {
+            key[i] = keys[6 + 50 * seat + i];
+            i += 1;
+        }
+        let added = bls_min_pk::push_key(&mut points, &key);
+        if !added {return None;}
+        seat += 1;
+    }
+    Some(AdmittedRoster { context: expected, seats: seats, keys: original, points: points })
+}
+
+fn same_epoch(a: Context, b: Context) -> bool {
+    a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
+}
+
+pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool {
+    if !same_epoch(roster.context, expected) || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {return false;}
+    let mut i: usize = 0;
+    while i < key_bytes decreases key_bytes - i {
+        if keys[i] != roster.keys[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn verify_admitted(kind: VoteKind, cert: &Certificate, expected: Context, roster: &AdmittedRoster,
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    if !same_epoch(roster.context, expected)
+        || !subject_matches(kind, &cert, expected, &core_hash, &execution_result)
+        || !sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes) {
+        return false;
+    }
+    let digest = vote_digest(&cert);
+    bls_min_pk::verify_selected(&roster.points, &cert.bitmap, cert.bitmap_bytes, &digest, &cert.signature)
+}
+
+pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    verify_admitted(VoteKind::Commit, &cert, expected, &roster, &core_hash, &execution_result)
+}
+
+pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
+    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    cert.subject.view == expected_view
+        && verify_admitted(VoteKind::Prepare, &cert, expected, &roster, &core_hash, &execution_result)
 }
 
 #[test]

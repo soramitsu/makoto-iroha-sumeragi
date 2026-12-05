@@ -32,6 +32,10 @@ caller supplies that canonical order so seat indices have a fixed meaning.
 These bytes are an existing preimage component. Full Norito message decoding
 belongs at the wire boundary.
 
+## Reusing a PoP-admitted epoch roster
+
+`qc_wire::prepare_roster` checks the canonical key order and each Iroha proof of possession, then records the decoded G1 points and the exact original key prefix in a private-field `AdmittedRoster`. Use `roster_matches` to tie the other consumers of those raw keys to the same instance, epoch number and epoch context. Each `verify_commit_admitted` or `verify_prepare_admitted` call checks the expected height and subject, exact quorum bitmap and the canonical aggregate signature. Prepare certificates also bind the selected view. Rebuild the in-memory roster from authenticated evidence at each epoch change or checkpoint load.
+
 ## Verifying a CommitQC
 
 1. Authenticate the global committee and its height range against the genesis

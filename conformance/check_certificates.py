@@ -55,7 +55,7 @@ def check_source(root, row):
 def fixture(row):
     # Constants in history_vectors.json include the independently replayed Rust vote digest.
     return f"""
-fn block_{row["height"]}(keys: &[u8], key_bytes: usize) -> u8 {{
+fn block_{row["height"]}(keys: &[u8], key_bytes: usize, proofs: &[u8], proof_bytes: usize) -> u8 {{
     let mut wire = {octets(row, "qc")};
     let mut table = {octets(row, "table")};
     let expected = Context {{
@@ -74,8 +74,14 @@ fn block_{row["height"]}(keys: &[u8], key_bytes: usize) -> u8 {{
     if body != Some(original) || qc_wire::vote_digest(&original) != digest {{ return 2; }}
     let authentic = qc_wire::verify_commit(&original, expected, &keys, key_bytes, &core_hash, &execution);
     if !authentic {{ return 3; }}
+    let cached = match qc_wire::prepare_roster(expected, &keys, key_bytes, &proofs, proof_bytes) {{
+        Some(v) => v, None => {{ return 23; }},
+    }};
+    if !qc_wire::roster_matches(&cached, expected, &keys, key_bytes) {{return 24;}}
+    if !qc_wire::verify_commit_admitted(&original, expected, &cached, &core_hash, &execution) {{return 25;}}
     let mut changed = original;
     changed.signature[93] ^= 1;
+    if qc_wire::verify_commit_admitted(&changed, expected, &cached, &core_hash, &execution) {{return 26;}}
     if qc_wire::verify_commit(&changed, expected, &keys, key_bytes, &core_hash, &execution) {{ return 4; }}
     changed = original;
     changed.subject.view ^= 1;
@@ -83,6 +89,7 @@ fn block_{row["height"]}(keys: &[u8], key_bytes: usize) -> u8 {{
     changed = original;
     // A different three-of-four quorum passes the structural bitmap count.
     changed.bitmap[0] = if original.bitmap[0] == 7 {{ 11 }} else {{ 7 }};
+    if qc_wire::verify_commit_admitted(&changed, expected, &cached, &core_hash, &execution) {{return 27;}}
     if qc_wire::verify_commit(&changed, expected, &keys, key_bytes, &core_hash, &execution) {{ return 6; }}
     changed = original;
     changed.subject.kind = VoteKind::Prepare;
@@ -192,10 +199,11 @@ fn main() -> u8 {{
     if !admitted {{ return 21; }}
     pops[96] ^= 1;
     if qc_wire::admit_roster(expected, &keys, {len(keys)}, &pops, {len(proofs)}) {{ return 22; }}
+    pops[96] ^= 1;
 """
         for row in rows:
             h = row["height"]
-            source += f"    let r{h} = block_{h}(&keys, {len(keys)}); if r{h} != 0 {{ return r{h}; }}\n"
+            source += f"    let r{h} = block_{h}(&keys, {len(keys)}, &pops, {len(proofs)}); if r{h} != 0 {{ return r{h}; }}\n"
         (package / "src/main.mkt").write_text(source + "    0\n}\n")
         subprocess.run([args.kamotsu.resolve(), "build"], cwd=package, check=True)
         subprocess.run([package / "target/debug/check_commit_qc"], check=True)

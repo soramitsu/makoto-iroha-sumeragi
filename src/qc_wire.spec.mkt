@@ -76,3 +76,25 @@ pub fn verify_timeout_frame(
     keys: &[u8],
     key_bytes: usize,
 ) -> Option<Timeout>;
+
+/// Authenticated canonical roster, bound to an instance, epoch and epoch context.
+/// Each candidate QC must still match the caller's expected height.
+#[derive(Copy)]
+pub struct AdmittedRoster {
+    context: Context,
+    seats: usize,
+    keys: [u8; 1554],
+    points: bls_min_pk::DecodedRoster,
+}
+
+/// Check all canonical keys and PoPs once and keep a process-local epoch roster.
+pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
+    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>;
+/// Compare the exact original key prefix and epoch identity without rechecking PoPs.
+pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool;
+/// Verify a CommitQC using the previously admitted epoch roster.
+pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+/// Verify a view-bound PrepareQC using the previously admitted epoch roster.
+pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
+    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
