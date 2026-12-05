@@ -3,6 +3,11 @@
 for byte with the frame Rust's `form_qc`/`form_tc` produced (corpus/expected.txt), then check
 that each mutation control makes the comparison fail.
 
+A second set (corpus/flood.bin, corpus/flood-expected.txt) crowds each certificate's valid
+votes with 32 arrivals that Rust's verification refuses (another seat's signature, a flipped
+byte), so more arrivals are decided than one intake batch holds. Its frames must match too,
+and the number of arrivals counted must be the number Rust counted.
+
     MAKOTO_BLST_PREFIX=... python3 check_formation.py [--no-mutants] [--binary B] [--bench R]
 """
 import argparse, os, re, shutil, struct, subprocess, sys, time
@@ -14,6 +19,8 @@ _TOOLCHAIN = os.path.join(LIBS, "..", ".toolchain", "target-observer", "release"
 KAMOTSU = os.environ.get("KAMOTSU") or (_TOOLCHAIN if os.path.exists(_TOOLCHAIN) else "kamotsu")
 CORPUS = os.path.join(HERE, "corpus", "corpus.bin")
 EXPECTED = os.path.join(HERE, "corpus", "expected.txt")
+FLOOD = os.path.join(HERE, "corpus", "flood.bin")
+FLOOD_EXPECTED = os.path.join(HERE, "corpus", "flood-expected.txt")
 
 # (name, rule, [(old, new)]) applied to src/certificate.mkt.
 MUTANTS = [
@@ -26,7 +33,9 @@ MUTANTS = [
     ("compress-sign-flipped", "compression: the sign flag of y is inverted",
      [("(if sign { 32u8 } else { 0u8 })", "(if sign { 0u8 } else { 32u8 })")]),
     ("vote-unverified", "intake: a vote is counted without its signature check",
-     [("            if vote_valid(c, &key, &sig) {\n", "            if true {\n")]),
+     [("            if decision.valid[p] {\n", "            if true {\n")]),
+    ("spill-forgotten", "intake: votes decided in an earlier batch are summed from the last one",
+     [("    if t.spilled {\n", "    if false {\n")]),
 ]
 
 
@@ -39,31 +48,41 @@ def build(pkg):
     return binary
 
 
-def run(binary, rounds=None):
-    data = open(CORPUS, "rb").read()
+def run(binary, rounds=None, corpus=CORPUS):
+    data = open(corpus, "rb").read()
     if rounds:
         data = struct.pack("<QQQ", 9, 1, rounds) + data
     p = subprocess.run([binary], input=data, capture_output=True)
     return p.returncode, p.stdout.decode().splitlines()
 
 
-def compare(binary, quiet=False):
-    code, lines = run(binary)
-    expected = [line.split() for line in open(EXPECTED)]
+def compare_set(binary, corpus, frames, title, quiet):
+    code, lines = run(binary, corpus=corpus)
+    expected = [line.split() for line in open(frames)]
     matched = 0
     for i, want in enumerate(expected):
         got = lines[i].split() if i < len(lines) else []
         bar = got.index("|") if "|" in got else len(got)
         frame, tail = got[:bar], got[bar + 1:]
-        ok = frame == want and tail[1:] == ["1"]
+        # An expected line may end with `| <arrivals Rust counted>`.
+        cut = want.index("|") if "|" in want else len(want)
+        ok = frame == want[:cut] and tail[1:] == ["1"] and (cut == len(want) or tail[:1] == want[cut + 1:])
         matched += ok
         if not ok and not quiet:
-            print(f"  case {i} {want[0]}: Rust {len(want) - 1} bytes, Makoto {max(len(frame) - 1, 0)}; valid/verified {tail}")
+            print(f"  case {i} {want[0]}: Rust {cut - 1} bytes{' counting ' + want[cut + 1] if cut < len(want) else ''}, "
+                  f"Makoto {max(len(frame) - 1, 0)}; valid/verified {tail}")
     if not quiet:
         qcs = sum(1 for w in expected if w[0] == "QC")
-        print(f"formed certificates matching Rust byte for byte: {matched}/{len(expected)} "
-              f"({qcs} QCs, {len(expected) - qcs} TCs; exit {code})")
+        print(f"{title}: {matched}/{len(expected)} ({qcs} QCs, {len(expected) - qcs} TCs; exit {code})")
     return code == 0 and matched == len(expected)
+
+
+def compare(binary, quiet=False):
+    plain = compare_set(binary, CORPUS, EXPECTED, "formed certificates matching Rust byte for byte", quiet)
+    crowded = compare_set(binary, FLOOD, FLOOD_EXPECTED,
+                          "certificates formed among refused arrivals matching Rust byte for byte and in the arrivals counted",
+                          quiet)
+    return plain and crowded
 
 
 def mutant_package(name, edits, scratch):

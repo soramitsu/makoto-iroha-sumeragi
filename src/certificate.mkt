@@ -1,13 +1,23 @@
 // Certificate formation and verification over real BLS12-381 (specs/sumeragi.md §3.4).
 //
 // Formation sums the q vote or timeout signatures of a certificate in G2 and compresses the sum,
-// as Rust's `form_qc`/`form_tc` do through `iroha_crypto::bls::consensus::aggregate`. The
-// `blst` library verifies but exports no G2 addition or compression and must not change, so the
-// field and G2 arithmetic below is copied unchanged from `libraries/blst/src/bls_min_pk.mkt`
-// (private there; Apache-2.0, see that library's UPSTREAM-COPYRIGHT), with compression added.
-// Votes, formed QCs and formed TCs are verified only through the existing entry points:
-// `qc_wire::vote_digest`, `qc_wire::decode_frame`, `qc_wire::verify_prepare`,
-// `qc_wire::verify_commit`, `qc_wire::verify_timeout_frame` and `bls_min_pk::verify_aggregate`.
+// as Rust's `form_qc`/`form_tc` do through `iroha_crypto::bls::consensus::aggregate`.
+//
+// Intake decides the votes of one certificate together (`bls_min_pk::VoteBatch`): each signed
+// statement is hashed to G2 once, each signer's key comes decoded from the committee admitted
+// once per epoch, and the votes that can complete the quorum are checked in one weighted
+// pairing product. When the product fails, `bls_min_pk::decide_votes` finds the refused votes,
+// so every vote's decision is the one separate verification gives (Rust `consensus::verify`),
+// up to that function's 2^-128 soundness bound. The sum of the counted votes is taken from the
+// batch's decoded points and compressed here.
+//
+// `aggregate` sums packed shares without a batch. `blst` exports no G2 arithmetic over bytes,
+// so the field and G2 arithmetic below is copied unchanged from
+// `libraries/blst/src/bls_min_pk.mkt` (private there; Apache-2.0, see that library's
+// UPSTREAM-COPYRIGHT). Formed certificates are verified under the committee's decoded keys
+// (`bls_min_pk::verify_selected`, `bls_min_pk::verify_batch`) and, by `form_case`, through
+// the wire verifier (`qc_wire::decode_frame`, `verify_prepare`, `verify_commit`,
+// `verify_timeout_frame`).
 use payload::Layout;
 use qc_wire::Certificate;
 use sumeragi::Qc;
@@ -251,17 +261,37 @@ fn reduce_once(a: Fp) -> Fp {
     if reduced[5] >> 63 != 0 { a } else { reduced }
 }
 
+// Each word under the mask, which is all ones or zero.
+fn masked(a: Fp, mask: u64) -> Fp {
+    [a[0] & mask, a[1] & mask, a[2] & mask, a[3] & mask, a[4] & mask, a[5] & mask]
+}
+
+// reduce_once of the sum, chosen by a mask. The choice follows the data, so a
+// branch here is mispredicted about half of the time on fresh inputs.
 fn plus(a: Fp, b: Fp) -> Fp {
-    reduce_once(add_words(a, b))
+    let sum = add_words(a, b);
+    let reduced = diff(sum, MODULUS);
+    // For 0 <= sum < 2p the high bit of sum-p is precisely its borrow.
+    let keep = 0u64 -% (reduced[5] >> 63);
+    let take = !keep;
+    [
+        (sum[0] & keep) | (reduced[0] & take),
+        (sum[1] & keep) | (reduced[1] & take),
+        (sum[2] & keep) | (reduced[2] & take),
+        (sum[3] & keep) | (reduced[3] & take),
+        (sum[4] & keep) | (reduced[4] & take),
+        (sum[5] & keep) | (reduced[5] & take),
+    ]
 }
 
 fn neg(a: Fp) -> Fp {
     if a == ZERO { ZERO } else { diff(MODULUS, a) }
 }
 
+// The modulus is added back under a mask when the difference borrowed.
 fn sub(a: Fp, b: Fp) -> Fp {
     let d = diff(a, b);
-    if d[5] >> 63 != 0 { add_words(d, MODULUS) } else { d }
+    add_words(d, masked(MODULUS, 0u64 -% (d[5] >> 63)))
 }
 
 // Upper word of the exact unsigned product, using half-word products.
@@ -466,11 +496,7 @@ fn f2_sq(a: Fp2) -> Fp2 {
     // [0,2p), so each product is below 8p² < pR even when its first
     // operand is almost 4p. Montgomery reduction still needs one subtraction.
     let diff_words = diff(a.a, a.b);
-    let delta = if diff_words[5] >> 63 != 0 {
-        add_words(diff_words, TWICE_MODULUS)
-    } else {
-        diff_words
-    };
+    let delta = add_words(diff_words, masked(TWICE_MODULUS, 0u64 -% (diff_words[5] >> 63)));
     Fp2 { a: mul(add_words(a.a, a.b), delta), b: mul(add_words(a.a, a.a), a.b) }
 }
 
@@ -743,8 +769,8 @@ fn decompress_signature(bytes: &[u8; 96]) -> Option<G2> {
 // ---------------------------------------------------------------------------------------
 // Compression and aggregation.
 
-fn fp_store(x: Fp, out: &mut [u8; 96], at: usize)
-    requires at <= 48
+fn fp_store(x: Fp, out: &mut [u8; 192], at: usize)
+    requires at <= 144
 {
     let v = raw(x);
     let mut i: usize = 0;
@@ -757,16 +783,44 @@ fn fp_store(x: Fp, out: &mut [u8; 96], at: usize)
     }
 }
 
-/// ZCash compressed form of a non-identity point: x.c1 then x.c0, big-endian, with the
-/// compression flag and the sign of y (the lexicographically larger root) in the first byte.
-fn compress(p: G2) -> [u8; 96] {
-    let a = g2_affine(p);
+/// ZCash compressed form of a non-identity point given as affine x.c1, x.c0, y.c1, y.c0
+/// (48 big-endian bytes each): x.c1 then x.c0 with the compression flag and the sign of y
+/// (the lexicographically larger root: by y.c1, or by y.c0 when y.c1 is zero) in the first
+/// byte. `None` when a coordinate of y is not below the modulus.
+fn compress_affine(point: &[u8; 192]) -> Option<[u8; 96]> {
+    let imaginary = match read_fp(&point, 96, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let real = match read_fp(&point, 144, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
     let mut out = [0u8; 96];
-    fp_store(a.x.b, &mut out, 0);
-    fp_store(a.x.a, &mut out, 48);
-    let sign = if a.y.b != ZERO { big(a.y.b) } else { big(a.y.a) };
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = point[i];
+        i += 1;
+    }
+    let sign = if imaginary != ZERO { big(imaginary) } else { big(real) };
     out[0] = out[0] | 128 | (if sign { 32u8 } else { 0u8 });
-    out
+    Some(out)
+}
+
+fn compress(p: G2) -> Option<[u8; 96]> {
+    let a = g2_affine(p);
+    let mut point = [0u8; 192];
+    fp_store(a.x.b, &mut point, 0);
+    fp_store(a.x.a, &mut point, 48);
+    fp_store(a.y.b, &mut point, 96);
+    fp_store(a.y.a, &mut point, 144);
+    compress_affine(&point)
 }
 
 pub fn aggregate(shares: &[u8], count: usize) -> Option<[u8; 96]> {
@@ -800,7 +854,7 @@ pub fn aggregate(shares: &[u8], count: usize) -> Option<[u8; 96]> {
     if bad || sum.z == f2_zero() {
         return None;
     }
-    Some(compress(sum))
+    compress(sum)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -942,19 +996,8 @@ pub fn qc_frame(c: Cert, out: &mut Frame) -> bool {
 // ---------------------------------------------------------------------------------------
 // Signed subjects.
 
-fn copied96(s: &[u8; 96]) -> [u8; 96] {
-    let mut out = [0u8; 96];
-    let mut k: usize = 0;
-    while k < 96
-        decreases 96 - k
-    {
-        out[k] = s[k];
-        k += 1;
-    }
-    out
-}
-
-pub fn vote_valid(c: Cert, key: &[u8; 48], sig: &[u8; 96]) -> bool {
+// The digest every vote on `c`'s subject signs (`qc_wire::vote_digest`).
+fn qc_digest(c: Cert) -> [u8; 32] {
     let subject = Qc {
         kind: if c.commit { VoteKind::Commit } else { VoteKind::Prepare },
         context: c.ctx,
@@ -966,9 +1009,13 @@ pub fn vote_valid(c: Cert, key: &[u8; 48], sig: &[u8; 96]) -> bool {
         execution_result: c.outcome,
         bitmap: [0u8; 4],
         bitmap_bytes: 0,
-        signature: copied96(&sig),
+        signature: [0u8; 96],
     };
-    let digest = qc_wire::vote_digest(&cert);
+    qc_wire::vote_digest(&cert)
+}
+
+pub fn vote_valid(c: Cert, key: &[u8; 48], sig: &[u8; 96]) -> bool {
+    let digest = qc_digest(c);
     bls_min_pk::verify_aggregate(&key, 48, &digest, &sig)
 }
 
@@ -1105,8 +1152,7 @@ fn put_tc(
 }
 
 // ---------------------------------------------------------------------------------------
-// Formation from recorded votes (the formation driver's records; FORMAT in
-// conformance/formation/README.md).
+// Records of the formation driver (FORMAT in conformance/formation/README.md).
 
 fn byte_of(w: &[u64], at: usize, i: usize) -> u8 {
     (w[at + i / 8] >> ((8 * (i % 8)) as u32)) as% u8
@@ -1194,7 +1240,209 @@ fn roster_of(w: &[u64], n: usize) -> [u8; 1554] {
     roster
 }
 
+// ---------------------------------------------------------------------------------------
+// Committees and the intake of votes.
+
+pub fn admit_committee(w: &[u64], len: usize) -> Option<Committee> {
+    if len < 13 || len > w.len() {
+        return None;
+    }
+    let n64 = w[1];
+    if n64 < 4 || n64 > 31 {
+        return None;
+    }
+    let n = n64 as usize;
+    if len < 13 + 6 * n {
+        return None;
+    }
+    let mut roster = bls_min_pk::empty_roster();
+    let mut seat: usize = 0;
+    while seat < n
+        decreases n - seat
+    {
+        let key = bytes48(&w, 13 + 6 * seat);
+        let pushed = bls_min_pk::push_key(&mut roster, &key);
+        if !pushed {
+            return None;
+        }
+        seat += 1;
+    }
+    let mut keys = [0u64; 186];
+    let mut i: usize = 0;
+    while i < 6 * n
+        decreases 6 * n - i
+    {
+        keys[i] = w[13 + i];
+        i += 1;
+    }
+    Some(Committee { n: n, keys: keys, roster: roster })
+}
+
+pub fn committee_of(m: &Committee, w: &[u64], len: usize) -> bool {
+    if len < 13 || len > w.len() {
+        return false;
+    }
+    if m.n < 4 || m.n > 31 || w[1] != m.n as u64 || len < 13 + 6 * m.n {
+        return false;
+    }
+    let mut same = true;
+    let mut i: usize = 0;
+    while i < 6 * m.n
+        decreases 6 * m.n - i
+    {
+        if m.keys[i] != w[13 + i] {
+            same = false;
+        }
+        i += 1;
+    }
+    same
+}
+
+// The votes of one certificate: those queued in the batch and not yet decided, and the valid
+// ones in arrival order.
+struct Tally {
+    // First undecided batch position and the number of undecided positions after it.
+    from: usize,
+    held: usize,
+    // Seats with an undecided vote.
+    pending: u64,
+    // A second batch was started, so positions no longer name every valid vote.
+    spilled: bool,
+    // The seat and the record offset of each batch position.
+    seats: [usize; 32],
+    marks: [usize; 32],
+    // Valid votes: their number, their seats as bits, and each one's seat, record offset and
+    // batch position.
+    valid: usize,
+    bits: u64,
+    v_seat: [usize; 31],
+    v_mark: [usize; 31],
+    v_place: [usize; 31],
+}
+
+fn no_votes() -> Tally {
+    Tally {
+        from: 0,
+        held: 0,
+        pending: 0,
+        spilled: false,
+        seats: [0usize; 32],
+        marks: [0usize; 32],
+        valid: 0,
+        bits: 0,
+        v_seat: [0usize; 31],
+        v_mark: [0usize; 31],
+        v_place: [0usize; 31],
+    }
+}
+
+// A vote of this seat can be queued now: the seat has no undecided vote and the batch has room.
+fn can_queue(t: &Tally, seat: usize) -> bool {
+    ((t.pending >> (seat as u32)) & 1) == 0 && t.from + t.held < 32
+}
+
+fn counted(t: &Tally, seat: usize) -> bool {
+    ((t.bits >> (seat as u32)) & 1) == 1
+}
+
+// Queue one vote of a seat that can_queue allowed; `mark` is the offset of its record, whose
+// first word is the seat and whose next twelve are the signature.
+fn queue(
+    batch: &mut bls_min_pk::VoteBatch,
+    t: &mut Tally,
+    m: &Committee,
+    seat: usize,
+    digest: &[u8; 32],
+    sig: &[u8; 96],
+    mark: usize,
+) {
+    let pushed = bls_min_pk::push_vote(&mut batch, &m.roster, seat, &digest, &sig);
+    if pushed && t.from + t.held < 32 {
+        t.seats[t.from + t.held] = seat;
+        t.marks[t.from + t.held] = mark;
+        t.held += 1;
+        t.pending = t.pending | (1u64 << (seat as u32));
+    }
+}
+
+// Decide every queued vote in one weighted product (bls_min_pk::decide_votes) and count the
+// valid ones in arrival order. A seat is counted once: a seat's second vote is queued only
+// after its first was decided.
+fn settle(batch: &bls_min_pk::VoteBatch, t: &mut Tally) {
+    let decision = bls_min_pk::decide_votes(&batch, t.from);
+    let end = t.from + t.held;
+    let mut p = t.from;
+    while p < end && p < 32
+        decreases end - p
+    {
+        let seat = t.seats[p];
+        if t.valid < 31 && seat < 31 {
+            if decision.valid[p] {
+                t.v_seat[t.valid] = seat;
+                t.v_mark[t.valid] = t.marks[p];
+                t.v_place[t.valid] = p;
+                t.bits = t.bits | (1u64 << (seat as u32));
+                t.valid += 1;
+            }
+        }
+        p += 1;
+    }
+    t.from = end;
+    t.held = 0;
+    t.pending = 0;
+}
+
+// The sum of the valid votes selected by `chosen` (indices into the tally's valid votes),
+// compressed: from the batch's decoded points, or from the recorded bytes when the votes
+// spilled into a second batch.
+fn sum_chosen(
+    batch: &bls_min_pk::VoteBatch,
+    t: &Tally,
+    chosen: &[bool; 31],
+    w: &[u64],
+) -> Option<[u8; 96]> {
+    if t.spilled {
+        let mut packed = [0u8; 2976];
+        let mut k: usize = 0;
+        let mut j: usize = 0;
+        while j < t.valid && j < 31
+            decreases t.valid - j
+        {
+            if chosen[j] {
+                let sig = bytes96(&w, t.v_mark[j] + 1);
+                copy96(&mut packed, k, &sig);
+                k += 1;
+            }
+            j += 1;
+        }
+        return aggregate(&packed, k);
+    }
+    let mut places: u32 = 0;
+    let mut j: usize = 0;
+    while j < t.valid && j < 31
+        decreases t.valid - j
+    {
+        if chosen[j] {
+            places = places | (1u32 << (t.v_place[j] as u32));
+        }
+        j += 1;
+    }
+    match bls_min_pk::sum_votes(&batch, places) {
+        Some(point) => compress_affine(&point),
+        None => None,
+    }
+}
+
+fn bitmap_of(bits: u64) -> [u8; 4] {
+    [bits as% u8, (bits >> 8) as% u8, (bits >> 16) as% u8, (bits >> 24) as% u8]
+}
+
+// ---------------------------------------------------------------------------------------
+// Formation from recorded votes (the formation driver's records; FORMAT in
+// conformance/formation/README.md).
+
 fn form_qc_case(
+    m: &Committee,
     w: &[u64],
     len: usize,
     n: usize,
@@ -1218,48 +1466,43 @@ fn form_qc_case(
         return r;
     }
     let q = sumeragi::quorum(n);
-    let mut by_seat = [0u8; 2976];
-    let mut valid: usize = 0;
+    let digest = qc_digest(c);
+    let mut batch = bls_min_pk::new_votes();
+    let mut t = no_votes();
     let mut i: usize = 0;
     while i < count
         decreases count - i
     {
         let at = p + 10 + 13 * i;
         let seat = w[at];
-        if qc_takes(valid, q) && seat < n as u64 && ((c.bits >> (seat as u32)) & 1) == 0 {
-            let sig = bytes96(&w, at + 1);
-            let key = bytes48(&w, 13 + 6 * (seat as usize));
-            if vote_valid(c, &key, &sig) {
-                c.bits = c.bits | (1u64 << (seat as u32));
-                copy96(&mut by_seat, seat as usize, &sig);
-                valid += 1;
+        if seat < n as u64 {
+            // The votes that can complete the quorum are decided together. A seat's second
+            // vote waits for the decision on its first, and a full batch is decided first.
+            if t.held > 0 && !can_queue(&t, seat as usize) {
+                settle(&batch, &mut t);
             }
+            if t.from == 32 {
+                batch = bls_min_pk::new_votes();
+                t.from = 0;
+                t.spilled = true;
+            }
+            if qc_takes(t.valid + t.held, q) && !counted(&t, seat as usize) {
+                let sig = bytes96(&w, at + 1);
+                queue(&mut batch, &mut t, &m, seat as usize, &digest, &sig, at);
+            }
+        }
+        if t.held > 0 && (i + 1 == count || !qc_takes(t.valid + t.held, q)) {
+            settle(&batch, &mut t);
         }
         i += 1;
     }
-    r.valid = valid;
-    if valid != q {
+    r.valid = t.valid;
+    if t.valid != q {
         return r;
     }
-    let mut packed = [0u8; 2976];
-    let mut k: usize = 0;
-    let mut seat: usize = 0;
-    while seat < n
-        decreases n - seat
-    {
-        if ((c.bits >> (seat as u32)) & 1) == 1 {
-            let mut b: usize = 0;
-            while b < 96
-                decreases 96 - b
-            {
-                packed[k * 96 + b] = by_seat[seat * 96 + b];
-                b += 1;
-            }
-            k += 1;
-        }
-        seat += 1;
-    }
-    match aggregate(&packed, k) {
+    c.bits = t.bits;
+    let all = [true; 31];
+    match sum_chosen(&batch, &t, &all, &w) {
         Some(sum) => {
             c.agg = sum;
         }
@@ -1272,31 +1515,13 @@ fn form_qc_case(
         return r;
     }
     r.kind = 1;
-    let roster = roster_of(&w, n);
-    let key_bytes = 4 + 50 * n;
-    let decoded = qc_wire::decode_frame(&out.bytes, out.len);
-    match decoded {
-        Some(cert) => {
-            r.verified = if c.commit {
-                qc_wire::verify_commit(&cert, ctx, &roster, key_bytes, &c.block_hash, &c.outcome)
-            } else {
-                qc_wire::verify_prepare(
-                    &cert,
-                    ctx,
-                    view,
-                    &roster,
-                    key_bytes,
-                    &c.block_hash,
-                    &c.outcome,
-                )
-            };
-        }
-        None => {}
-    }
+    let bitmap = bitmap_of(c.bits);
+    r.verified = bls_min_pk::verify_selected(&m.roster, &bitmap, c.bitmap_bytes, &digest, &c.agg);
     r
 }
 
 fn form_tc_case(
+    m: &Committee,
     w: &[u64],
     len: usize,
     n: usize,
@@ -1330,33 +1555,52 @@ fn form_tc_case(
         }
         i += 1;
     }
-    let mut v_off = [0usize; 31];
-    let mut v_signer = [0u32; 31];
-    let mut v_present = [false; 31];
-    let mut v_hq = [0u64; 31];
-    let mut nv: usize = 0;
-    let mut seen: u64 = 0;
+    // Every timeout of a seat without a valid one is decided; all of them share one product.
+    let mut batch = bls_min_pk::new_votes();
+    let mut t = no_votes();
     i = 0;
     while i < count
         decreases count - i
     {
         let o = offs[i];
         let seat = w[o];
-        let present = w[o + 13] == 1;
-        let hq = if present { w[o + 15] } else { 0 };
-        if seat < n as u64 && ((seen >> (seat as u32)) & 1) == 0 && nv < 31 {
-            let sig = bytes96(&w, o + 1);
-            let key = bytes48(&w, 13 + 6 * (seat as usize));
-            if timeout_valid(ctx, view, present, hq, &key, &sig) {
-                v_off[nv] = o;
-                v_signer[nv] = seat as u32;
-                v_present[nv] = present;
-                v_hq[nv] = hq;
-                seen = seen | (1u64 << (seat as u32));
-                nv += 1;
+        if seat < n as u64 {
+            if t.held > 0 && !can_queue(&t, seat as usize) {
+                settle(&batch, &mut t);
+            }
+            if t.from == 32 {
+                batch = bls_min_pk::new_votes();
+                t.from = 0;
+                t.spilled = true;
+            }
+            if !counted(&t, seat as usize) && t.valid + t.held < 31 {
+                let present = w[o + 13] == 1;
+                let hq = if present { w[o + 15] } else { 0 };
+                let digest = timeout_digest(ctx, view, present, hq);
+                let sig = bytes96(&w, o + 1);
+                queue(&mut batch, &mut t, &m, seat as usize, &digest, &sig, o);
             }
         }
+        if t.held > 0 && i + 1 == count {
+            settle(&batch, &mut t);
+        }
         i += 1;
+    }
+    let nv = t.valid;
+    let mut v_off = [0usize; 31];
+    let mut v_signer = [0u32; 31];
+    let mut v_present = [false; 31];
+    let mut v_hq = [0u64; 31];
+    let mut j: usize = 0;
+    while j < nv && j < 31
+        decreases nv - j
+    {
+        let o = t.v_mark[j];
+        v_off[j] = o;
+        v_signer[j] = t.v_seat[j] as u32;
+        v_present[j] = w[o + 13] == 1;
+        v_hq[j] = if v_present[j] { w[o + 15] } else { 0 };
+        j += 1;
     }
     r.valid = nv;
     let q = sumeragi::quorum(n);
@@ -1371,7 +1615,7 @@ fn form_tc_case(
         decreases q - k
     {
         let mut best: usize = 31;
-        let mut j: usize = 0;
+        j = 0;
         while j < nv
             decreases nv - j
         {
@@ -1397,17 +1641,20 @@ fn form_tc_case(
         }
         k += 1;
     }
-    // Entries and shares in signer order.
+    // Entries in signer order, and the signers of each distinct signed digest.
     let mut e_signer = [0u32; 31];
     let mut e_present = [false; 31];
     let mut e_hq = [0u64; 31];
-    let mut packed = [0u8; 2976];
+    let mut g_present = [false; 31];
+    let mut g_hq = [0u64; 31];
+    let mut g_bits = [0u64; 31];
+    let mut groups: usize = 0;
     let mut e: usize = 0;
     let mut seat: u32 = 0;
     while (seat as usize) < n
         decreases n - (seat as usize)
     {
-        let mut j: usize = 0;
+        j = 0;
         while j < nv
             decreases nv - j
         {
@@ -1415,15 +1662,27 @@ fn form_tc_case(
                 e_signer[e] = seat;
                 e_present[e] = v_present[j];
                 e_hq[e] = v_hq[j];
-                let sig = bytes96(&w, v_off[j] + 1);
-                copy96(&mut packed, e, &sig);
                 e += 1;
+                let mut g: usize = 0;
+                while g < groups && (g_present[g] != v_present[j] || g_hq[g] != v_hq[j])
+                    decreases groups - g
+                {
+                    g += 1;
+                }
+                if g == groups && groups < 31 {
+                    g_present[g] = v_present[j];
+                    g_hq[g] = v_hq[j];
+                    groups += 1;
+                }
+                if g < 31 {
+                    g_bits[g] = g_bits[g] | (1u64 << seat);
+                }
             }
             j += 1;
         }
         seat += 1;
     }
-    let agg = match aggregate(&packed, e) {
+    let agg = match sum_chosen(&batch, &t, &chosen, &w) {
         Some(sum) => sum,
         None => {
             return r;
@@ -1450,29 +1709,62 @@ fn form_tc_case(
         return r;
     }
     r.kind = 2;
-    let roster = roster_of(&w, n);
-    let key_bytes = 4 + 50 * n;
-    let checked = qc_wire::verify_timeout_frame(&out.bytes, out.len, ctx, view, &roster, key_bytes);
-    r.verified = match checked {
-        Some(_) => true,
-        None => false,
-    };
+    // The aggregate under the signers of each digest and the carried PrepareQC under its own
+    // signers, in one weighted product (bls_min_pk::verify_batch).
+    let mut bitmaps = [0u8; 124];
+    let mut digests = [0u8; 992];
+    let mut g: usize = 0;
+    while g < groups
+        decreases groups - g
+    {
+        let bitmap = bitmap_of(g_bits[g]);
+        let digest = timeout_digest(ctx, view, g_present[g], g_hq[g]);
+        let mut b: usize = 0;
+        while b < 4
+            decreases 4 - b
+        {
+            bitmaps[4 * g + b] = bitmap[b];
+            b += 1;
+        }
+        b = 0;
+        while b < 32
+            decreases 32 - b
+        {
+            digests[32 * g + b] = digest[b];
+            b += 1;
+        }
+        g += 1;
+    }
+    let mut checks = bls_min_pk::new_batch();
+    let queued = bls_min_pk::batch_groups(&mut checks, &m.roster, &bitmaps, &digests, groups, &agg);
+    let mut carried = true;
+    if high_some {
+        let bitmap = bitmap_of(high.bits);
+        let digest = qc_digest(high);
+        carried = high.bits < (1u64 << 32);
+        if carried {
+            carried = bls_min_pk::batch_groups(
+                &mut checks,
+                &m.roster,
+                &bitmap,
+                &digest,
+                1,
+                &high.agg,
+            );
+        }
+    }
+    let checked = bls_min_pk::verify_batch(&checks);
+    r.verified = queued && carried && checked.decisions[0] && (!high_some || checked.decisions[1]);
     r
 }
 
-pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed {
+pub fn form_case_with(m: &Committee, w: &[u64], len: usize, out: &mut Frame) -> Formed {
     let r = Formed { kind: 0, valid: 0, verified: false };
-    if len < 13 || len > w.len() {
+    let known = committee_of(&m, &w, len);
+    if !known {
         return r;
     }
-    let n64 = w[1];
-    if n64 < 4 || n64 > 31 {
-        return r;
-    }
-    let n = n64 as usize;
-    if len < 13 + 6 * n {
-        return r;
-    }
+    let n = m.n;
     let ctx = Context {
         instance: bytes32(&w, 5),
         epoch: w[2],
@@ -1480,11 +1772,87 @@ pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed {
         height: w[3],
     };
     if w[0] == 1 {
-        form_qc_case(&w, len, n, ctx, w[4], &mut out)
+        form_qc_case(&m, &w, len, n, ctx, w[4], &mut out)
     } else if w[0] == 2 {
-        form_tc_case(&w, len, n, ctx, w[4], &mut out)
+        form_tc_case(&m, &w, len, n, ctx, w[4], &mut out)
     } else {
         r
+    }
+}
+
+pub fn frame_verifies(w: &[u64], len: usize, frame: &Frame, kind: u64) -> bool {
+    if len < 13 || len > w.len() {
+        return false;
+    }
+    let n64 = w[1];
+    if n64 < 4 || n64 > 31 {
+        return false;
+    }
+    let n = n64 as usize;
+    let p = 13 + 6 * n;
+    if len < p {
+        return false;
+    }
+    let ctx = Context {
+        instance: bytes32(&w, 5),
+        epoch: w[2],
+        epoch_context: bytes32(&w, 9),
+        height: w[3],
+    };
+    let view = w[4];
+    let roster = roster_of(&w, n);
+    let key_bytes = 4 + 50 * n;
+    let mut passed = false;
+    if kind == 1 && w[0] == 1 && len >= p + 10 {
+        let block_hash = bytes32(&w, p + 1);
+        let outcome = bytes32(&w, p + 5);
+        let decoded = qc_wire::decode_frame(&frame.bytes, frame.len);
+        match decoded {
+            Some(cert) => {
+                passed = if w[p] == 1 {
+                    qc_wire::verify_commit(&cert, ctx, &roster, key_bytes, &block_hash, &outcome)
+                } else {
+                    qc_wire::verify_prepare(
+                        &cert,
+                        ctx,
+                        view,
+                        &roster,
+                        key_bytes,
+                        &block_hash,
+                        &outcome,
+                    )
+                };
+            }
+            None => {}
+        }
+    } else if kind == 2 && w[0] == 2 {
+        let checked = qc_wire::verify_timeout_frame(
+            &frame.bytes,
+            frame.len,
+            ctx,
+            view,
+            &roster,
+            key_bytes,
+        );
+        passed = match checked {
+            Some(_) => true,
+            None => false,
+        };
+    }
+    passed
+}
+
+pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed {
+    match admit_committee(&w, len) {
+        Some(m) => {
+            let mut r = form_case_with(&m, &w, len, &mut out);
+            if r.kind != 0 {
+                let wire = frame_verifies(&w, len, &out, r.kind);
+                r.verified = r.verified && wire;
+            }
+            r
+        }
+        None => Formed { kind: 0, valid: 0, verified: false },
     }
 }
 

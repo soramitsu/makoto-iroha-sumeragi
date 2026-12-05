@@ -24,8 +24,9 @@ pub struct Cert {
 }
 
 /// One formation: `kind` 1 for a QC, 2 for a TC, 0 when none formed; the number of arriving
-/// votes or timeouts that verified (up to the quorum for a QC); whether the formed frame passed
-/// the existing `qc_wire` verification under the roster.
+/// votes or timeouts that verified (up to the quorum for a QC); whether the formed certificate
+/// verified (under the committee's decoded keys for `form_case_with`, and also through the
+/// `qc_wire` frame verification for `form_case`).
 #[derive(Copy)]
 pub struct Formed {
     pub kind: u64,
@@ -34,6 +35,23 @@ pub struct Formed {
 }
 
 pub fn empty_frame() -> Frame;
+
+/// A committee admitted once per epoch: the roster of a formation record with every key
+/// decoded, in the prime-order subgroup, nonidentity and distinct
+/// (`bls_min_pk::DecodedRoster`). Proofs of possession are the admitting caller's duty.
+#[derive(Copy)]
+pub struct Committee {
+    n: usize,
+    keys: [u64; 186],
+    roster: bls_min_pk::DecodedRoster,
+}
+
+/// The committee of a formation record; `None` when the record is short, its size is outside
+/// 4..=31 or a key is not admissible.
+pub fn admit_committee(w: &[u64], len: usize) -> Option<Committee>;
+
+/// The record names exactly this committee: the same size and the same key bytes in seat order.
+pub fn committee_of(m: &Committee, w: &[u64], len: usize) -> bool;
 
 /// Formation (§3.4): the sum of canonical, in-subgroup, non-identity compressed G2 shares
 /// (`count` packed 96-byte values), compressed; `None` for no share, more than 31, an
@@ -81,7 +99,24 @@ pub fn tc_precedes(
             || (a_present && b_present && a_hq > b_hq)
             || (a_present == b_present && (!a_present || a_hq == b_hq) && a_signer < b_signer));
 
-/// Verify every arriving vote or timeout, form the certificate from the first q valid votes
-/// (QC) or the q valid timeouts that precede the rest (TC), encode it, and verify the frame
-/// with `qc_wire`.
+/// Decide every arriving vote or timeout that formation needs, form the certificate from the
+/// first q valid votes (QC) or the q valid timeouts that precede the rest (TC), encode it, and
+/// verify its aggregate under the committee's decoded keys: a QC under its signers, a TC under
+/// the signers of each signed digest together with its carried PrepareQC.
+///
+/// The votes that can complete a quorum are decided in one weighted product per batch of up
+/// to 32 (`bls_min_pk::decide_votes`); a vote is counted exactly when a separate verification
+/// under its seat's key accepts it, up to that function's soundness bound of 2^-128 per
+/// product. A QC queues a vote only while the valid and the undecided votes together are
+/// fewer than q, so no vote is decided that separate, in-order verification would not reach.
+/// Nothing is formed when `m` is not the record's committee.
+pub fn form_case_with(m: &Committee, w: &[u64], len: usize, out: &mut Frame) -> Formed;
+
+/// The formed frame of kind `kind` passes the wire verifier under the record's roster read
+/// from its bytes: `qc_wire::decode_frame` with `verify_prepare` or `verify_commit` for a QC,
+/// `qc_wire::verify_timeout_frame` for a TC.
+pub fn frame_verifies(w: &[u64], len: usize, frame: &Frame, kind: u64) -> bool;
+
+/// `form_case_with` under the record's own committee, admitted here, and `frame_verifies`:
+/// `verified` requires both.
 pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed;
