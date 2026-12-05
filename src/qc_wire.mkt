@@ -277,7 +277,7 @@ fn verify_signed(
         return false;
     }
     let mut selected = [0u8; 1488];
-    let mut used: usize = 0;
+    let mut signers = arrayvec::new(selected.len());
     let mut seat: usize = 0;
     while seat < n
         invariant seat <= n
@@ -286,19 +286,13 @@ fn verify_signed(
         if sumeragi::signer_bit(&cert.bitmap, seat as u32) {
             // The checked global roster has exactly 48 bytes after each be16 width.
             let start = 6 + 50 * seat;
-            i = 0;
-            while i < 48
-                invariant i <= 48
-                decreases 48 - i
-            {
-                selected[used + i] = keys[start + i];
-                i += 1;
-            }
-            used += 48;
+            let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
+            if !added { return false; }
         }
         seat += 1;
     }
     let digest = vote_digest(&cert);
+    let used = arrayvec::len(&signers);
     bls_min_pk::verify_aggregate(&selected, used, &digest, &cert.signature)
 }
 
@@ -532,7 +526,7 @@ fn timeout_signature(
     let mut sizes = [0usize; 31];
     let mut grouped = [false; 31];
     let mut groups: usize = 0;
-    let mut at: usize = 0;
+    let mut signers = arrayvec::new(selected.len());
     let mut i: usize = 0;
     while i < entries.count
         decreases entries.count - i
@@ -555,14 +549,8 @@ fn timeout_signature(
                     grouped[j] = true;
                     sizes[groups] += 1;
                     let start = 6 + 50 * (entries.signers[j] as usize);
-                    k = 0;
-                    while k < 48
-                        decreases 48 - k
-                    {
-                        selected[at + k] = keys[start + k];
-                        k += 1;
-                    }
-                    at += 48;
+                    let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
+                    if !added { return false; }
                 }
                 j += 1;
             }
@@ -570,7 +558,8 @@ fn timeout_signature(
         }
         i += 1;
     }
-    bls_min_pk::verify_groups(&selected, at, &sizes, groups, &digests, groups * 32, &sig)
+    let used = arrayvec::len(&signers);
+    bls_min_pk::verify_groups(&selected, used, &sizes, groups, &digests, groups * 32, &sig)
 }
 
 pub fn verify_timeout_frame(

@@ -10,6 +10,7 @@ makoto = "0.1.0"
 modules = ["sumeragi", "qc_wire", "da_manifest"]
 
 [dependencies]
+arrayvec = { path = "../arrayvec" }
 blst = { path = "../blst" }
 norito = { path = "../norito" }
 sha2 = { path = "../sha2" }

@@ -143,6 +143,7 @@ The Rust source `conformance/timeout_reference.rs` forms valid aggregates and ru
 This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `iroha_sumeragi`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.
 
 ```sh
+git clone https://github.com/soramitsu/makoto-arrayvec.git arrayvec
 git clone https://github.com/soramitsu/makoto-blake2.git blake2
 git clone https://github.com/soramitsu/makoto-blst.git blst
 git clone https://github.com/soramitsu/makoto-iroha-crypto.git iroha_crypto
