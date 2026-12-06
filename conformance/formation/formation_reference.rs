@@ -7,6 +7,20 @@
 //! A second set (`flood.bin`, `flood-expected.txt`) crowds each certificate's valid votes with
 //! arrivals that verification refuses; each of its expected lines ends with the number of
 //! arrivals Rust counted.
+//!
+//! A third set (`interleaved.bin`, `interleaved-expected.txt`) streams the votes of several pools
+//! of one height (Prepare and Commit, two views, competing values) in one interleaved arrival
+//! order, with refused, repeated and equivocating votes, through a model of the core's intake:
+//! `machine/votes.rs` `on_vote` step 3 (a seat whose pooled vote signs the same value is dropped
+//! unverified; a vote that fails `consensus::verify` is dropped; a valid vote of a seat pooled with
+//! another value is equivocation evidence and is not pooled), `pool_insert`'s insertion and
+//! `try_form_qc` (the first q matching votes in signer order, `form_qc`, at most one certificate
+//! per pool), and a formed CommitQC ends the height (`commit_height`), so the stream's later
+//! arrivals are not examined. Each expected line is `F <arrival> <pool> <frame bytes>` for a
+//! formed certificate, `E <arrival> <pool> <seat> <pooled value> <new value>` for each
+//! equivocation passed to `Core::report` (before its deduplication and caps), then
+//! `P <pool> <pooled seats as bits>` for every pool and `.`. `--bench-intake <rounds>` times that
+//! intake over the QC cases of the first two sets and the interleaved set.
 use iroha_crypto::{
     Algorithm, BlsNormalPopVerifiedKey, KeyPair, bls::consensus, bls_normal_pop_prove,
 };
@@ -437,11 +451,259 @@ fn write_set(dir: &Path, records: &str, frames: &str, all: &[Case], committees: 
     fs::write(dir.join(frames), expected).unwrap();
 }
 
+/// One interleaved case: pools `(kind, view)`, signed values `(block hash, result)`, and arrivals
+/// `(pool, value, seat, signature)`.
+struct Stream {
+    n: usize,
+    pools: Vec<(VoteKind, u64)>,
+    values: Vec<(Hash32, Hash32)>,
+    arrivals: Vec<(usize, usize, usize, Signature)>,
+}
+
+fn stream_vote(s: &Stream, a: &(usize, usize, usize, Signature)) -> Vote {
+    let (kind, view) = s.pools[a.0];
+    let (bh, res) = s.values[a.1];
+    Vote {
+        kind,
+        instance: INSTANCE,
+        epoch: EPOCH,
+        height: HEIGHT,
+        view,
+        block_hash: bh,
+        result: res,
+        signer: a.2 as u32,
+        sig: a.3,
+    }
+}
+
+/// The core's intake (see the module documentation) over one stream: the events in arrival order
+/// and every pool's pooled seats. Without `describe` (timing) an event is only its letter, so no
+/// frame is rendered as text.
+fn intake_model(c: &Committee, s: &Stream, describe: bool) -> (Vec<String>, Vec<u64>) {
+    let n = s.n;
+    let q = n - (n - 1) / 3;
+    let mut slots: Vec<Vec<Option<(usize, Vote)>>> = vec![vec![None; n]; s.pools.len()];
+    let mut formed = vec![false; s.pools.len()];
+    let mut events = Vec::new();
+    for (k, a) in s.arrivals.iter().enumerate() {
+        let (pool, value, seat) = (a.0, a.1, a.2);
+        if seat >= n {
+            continue;
+        }
+        let held = slots[pool][seat].as_ref().map(|(v, _)| *v);
+        if held == Some(value) {
+            continue;
+        }
+        let x = stream_vote(s, a);
+        if !consensus::verify(&c.admitted[seat], &digest_of(&x.preimage()), &x.sig.0) {
+            continue;
+        }
+        if let Some(old) = held {
+            events.push(if describe { format!("E {k} {pool} {seat} {old} {value}") } else { "E".to_string() });
+            continue;
+        }
+        slots[pool][seat] = Some((value, x));
+        if formed[pool] {
+            continue;
+        }
+        let mut matching: Vec<&Vote> = slots[pool].iter().flatten().filter(|(v, _)| *v == value).map(|(_, x)| x).collect();
+        if matching.len() >= q {
+            matching.truncate(q);
+            let qc = form_qc(&Bls, n, &matching).expect("formation");
+            let frame = norito::encode_canonical(&qc).unwrap();
+            if describe {
+                let text: Vec<String> = frame.iter().map(u8::to_string).collect();
+                events.push(format!("F {k} {pool} {}", text.join(" ")));
+            } else {
+                assert!(!frame.is_empty());
+                events.push("F".to_string());
+            }
+            formed[pool] = true;
+            if s.pools[pool].0 == VoteKind::Commit {
+                break;
+            }
+        }
+    }
+    let pooled = slots
+        .iter()
+        .map(|seats| seats.iter().enumerate().filter(|(_, x)| x.is_some()).map(|(i, _)| 1u64 << i).sum())
+        .collect();
+    (events, pooled)
+}
+
+/// Streams for each committee: Prepare votes of view 5 for two competing values, Commit votes of
+/// view 5, and Prepare votes of view 6 that stay one short of a quorum, shuffled together with
+/// refused arrivals (another seat's signature, a flipped byte), repeats of pooled votes, a repeat
+/// carrying a damaged signature, equivocations (a seat's vote for the other value, valid and
+/// refused), a vote whose earlier copy was refused, and a seat outside the committee.
+fn streams(committees: &[(usize, Committee)]) -> Vec<(usize, Stream)> {
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    let mut out = Vec::new();
+    for (n, c) in committees {
+        let n = *n;
+        let q = n - (n - 1) / 3;
+        let f = (n - 1) / 3;
+        for round in 0..3u64 {
+            let pools = vec![(VoteKind::Prepare, 5), (VoteKind::Commit, 5), (VoteKind::Prepare, 6)];
+            let values = vec![
+                (Hash32([0x81 + round as u8; 32]), Hash32([0x91; 32])),
+                (Hash32([0x82 + round as u8; 32]), Hash32([0x92; 32])),
+                (Hash32([0x83; 32]), Hash32([0x93; 32])),
+            ];
+            let sign = |pool: usize, value: usize, seat: usize| -> Signature {
+                let s = Stream { n, pools: pools.clone(), values: values.clone(), arrivals: Vec::new() };
+                let mut v = stream_vote(&s, &(pool, value, seat, Signature([0; 96])));
+                v.sig = Signature(consensus::sign_preimage(c.pairs[seat].private_key(), &v.preimage()).unwrap());
+                v.sig
+            };
+            let mut arrivals: Vec<(usize, usize, usize, Signature)> = Vec::new();
+            // Pool 0: the last f / 2 seats vote value 1, the others value 0; up to f seats also
+            // send the other value.
+            for seat in 0..n {
+                let value = usize::from(seat >= n - f / 2);
+                arrivals.push((0, value, seat, sign(0, value, seat)));
+                if seat % 3 == round as usize % 3 && seat < f.max(1) + round as usize {
+                    arrivals.push((0, 1 - value, seat, sign(0, 1 - value, seat)));
+                }
+            }
+            // Pool 1: every seat's Commit vote for value 0.
+            for seat in 0..n {
+                arrivals.push((1, 0, seat, sign(1, 0, seat)));
+            }
+            // Pool 2: q - 1 valid votes for value 2.
+            for seat in 0..q - 1 {
+                arrivals.push((2, 2, seat, sign(2, 2, seat)));
+            }
+            let valid = arrivals.clone();
+            // Refused arrivals: another seat's signature, a flipped byte.
+            for k in 0..n / 2 + 2 {
+                let a = valid[(k * 7 + round as usize) % valid.len()];
+                let b = valid[(k * 7 + round as usize + 1) % valid.len()];
+                let mut bad = a;
+                if k % 2 == 0 {
+                    bad.3 = b.3;
+                } else {
+                    bad.3 .0[95] ^= 1;
+                }
+                if bad.3 != a.3 {
+                    arrivals.push(bad);
+                }
+            }
+            // Repeats of valid votes, one with a damaged signature (dropped unverified once pooled).
+            for k in 0..3 {
+                arrivals.push(valid[(k * 5 + 2) % valid.len()]);
+            }
+            let mut damaged = valid[1];
+            damaged.3 .0[40] ^= 4;
+            arrivals.push(damaged);
+            // A seat outside the committee.
+            arrivals.push((1, 0, n, valid[0].3));
+            // The Commit votes arrive in the last third (rounds 0 and 1) or the second half (round
+            // 2), so the Prepare pools are mostly decided before the CommitQC ends the height, and
+            // in some streams it still cuts them short.
+            let (mut commits, mut rest): (Vec<_>, Vec<_>) = arrivals.into_iter().partition(|a| a.0 == 1 && a.2 < n);
+            rng.shuffle(&mut rest);
+            let cut = if round < 2 { 2 * rest.len() / 3 } else { rest.len() / 2 };
+            let mut late = rest.split_off(cut);
+            late.append(&mut commits);
+            rng.shuffle(&mut late);
+            rest.append(&mut late);
+            let arrivals = rest;
+            out.push((n, Stream { n, pools, values, arrivals }));
+        }
+    }
+    out
+}
+
+fn stream_words(s: &Stream, c: &Committee) -> Vec<u64> {
+    let mut out = Vec::new();
+    header(&mut out, 4, c, 0);
+    out.push(s.pools.len() as u64);
+    for (kind, view) in &s.pools {
+        out.push(u64::from(*kind == VoteKind::Commit));
+        out.push(*view);
+    }
+    out.push(s.values.len() as u64);
+    for (bh, res) in &s.values {
+        out.extend(words(&bh.0));
+        out.extend(words(&res.0));
+    }
+    out.push(s.arrivals.len() as u64);
+    for (pool, value, seat, sig) in &s.arrivals {
+        out.push(*pool as u64);
+        out.push(*value as u64);
+        out.push(*seat as u64);
+        out.extend(words(&sig.0));
+    }
+    out
+}
+
+fn write_streams(dir: &Path, all: &[(usize, Stream)], committees: &[(usize, Committee)]) {
+    let c = |n: usize| &committees.iter().find(|(m, _)| *m == n).unwrap().1;
+    let mut corpus = Vec::new();
+    let mut expected = String::new();
+    for (n, s) in all {
+        let w = stream_words(s, c(*n));
+        corpus.extend_from_slice(&3u64.to_le_bytes());
+        corpus.extend_from_slice(&(w.len() as u64).to_le_bytes());
+        for x in &w {
+            corpus.extend_from_slice(&x.to_le_bytes());
+        }
+        let (events, pooled) = intake_model(c(*n), s, true);
+        for e in events {
+            expected.push_str(&e);
+            expected.push('\n');
+        }
+        for (pool, bits) in pooled.iter().enumerate() {
+            expected.push_str(&format!("P {pool} {bits}\n"));
+        }
+        expected.push_str(".\n");
+    }
+    fs::write(dir.join("interleaved.bin"), corpus).unwrap();
+    fs::write(dir.join("interleaved-expected.txt"), expected).unwrap();
+}
+
+/// The QC cases of a formation set as single-pool streams, arrivals in their recorded order.
+fn qc_streams(all: &[Case]) -> Vec<(usize, Stream)> {
+    all.iter()
+        .filter_map(|case| match case {
+            Case::Qc { n, arrivals } => Some((
+                *n,
+                Stream {
+                    n: *n,
+                    pools: vec![(arrivals[0].kind, arrivals[0].view)],
+                    values: vec![(arrivals[0].block_hash, arrivals[0].result)],
+                    arrivals: arrivals.iter().map(|v| (0, 0, v.signer as usize, v.sig)).collect(),
+                },
+            )),
+            Case::Tc { .. } => None,
+        })
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let committees: Vec<(usize, Committee)> = [4usize, 7, 31].iter().map(|n| (*n, committee(*n))).collect();
     let all = cases(&committees);
     let c = |n: usize| &committees.iter().find(|(m, _)| *m == n).unwrap().1;
+    if args.first().map(String::as_str) == Some("--bench-intake") {
+        let rounds: usize = args.get(1).and_then(|r| r.parse().ok()).unwrap_or(10);
+        let mut work = qc_streams(&all);
+        work.extend(qc_streams(&flood_cases(&committees)));
+        work.extend(streams(&committees));
+        // One sample = every stream once through the intake model.
+        for _ in 0..rounds {
+            let t0 = Instant::now();
+            let cpu0 = cpu_ns();
+            let mut formed = 0usize;
+            for (n, s) in &work {
+                formed += intake_model(c(*n), s, false).0.iter().filter(|e| e.starts_with('F')).count();
+            }
+            assert!(formed > 0);
+            println!("{} {}", t0.elapsed().as_nanos(), cpu_ns() - cpu0);
+        }
+        return;
+    }
     if args.first().map(String::as_str) == Some("--bench") {
         let rounds: usize = args.get(1).and_then(|r| r.parse().ok()).unwrap_or(10);
         // One sample = every case once: verify arrivals, form, verify the formed certificate.
@@ -468,8 +730,14 @@ fn main() {
     let flood = flood_cases(&committees);
     write_set(dir, "corpus.bin", "expected.txt", &all, &committees, false);
     write_set(dir, "flood.bin", "flood-expected.txt", &flood, &committees, true);
+    write_streams(dir, &streams(&committees), &committees);
     std::io::stdout().flush().unwrap();
-    eprintln!("{} cases, {} crowded with refused arrivals", all.len(), flood.len());
+    eprintln!(
+        "{} cases, {} crowded with refused arrivals, {} interleaved streams",
+        all.len(),
+        flood.len(),
+        3 * committees.len()
+    );
 }
 
 /// Process CPU time (user + system) in nanoseconds.

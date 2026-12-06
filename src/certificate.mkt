@@ -1438,6 +1438,536 @@ fn bitmap_of(bits: u64) -> [u8; 4] {
 }
 
 // ---------------------------------------------------------------------------------------
+// Streaming intake: one vote pool of Rust's core (machine/votes.rs `Pools`, one (view, kind) of
+// the current height), fed one arriving vote at a time and decided in batches.
+
+const INTAKE_VALUES: usize = 32;
+const INTAKE_EVIDENCE: usize = 64;
+
+fn no_offer() -> Offer {
+    Offer { queued: false, decided: 0, inserted: 0, equivocations: 0, formed: false }
+}
+
+fn joined(a: Offer, b: Offer) -> Offer {
+    Offer {
+        queued: a.queued || b.queued,
+        decided: a.decided + b.decided,
+        inserted: a.inserted + b.inserted,
+        equivocations: a.equivocations + b.equivocations,
+        formed: a.formed || b.formed,
+    }
+}
+
+fn g2_store(words: &mut [u64], slot: usize, p: G2) {
+    let at = 36 * slot;
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        words[at + i] = p.x.a[i];
+        words[at + 6 + i] = p.x.b[i];
+        words[at + 12 + i] = p.y.a[i];
+        words[at + 18 + i] = p.y.b[i];
+        words[at + 24 + i] = p.z.a[i];
+        words[at + 30 + i] = p.z.b[i];
+        i += 1;
+    }
+}
+
+fn g2_load(words: &[u64], slot: usize) -> G2 {
+    let at = 36 * slot;
+    let mut p = g2_infinity();
+    let mut i: usize = 0;
+    while i < 6
+        decreases 6 - i
+    {
+        p.x.a[i] = words[at + i];
+        p.x.b[i] = words[at + 6 + i];
+        p.y.a[i] = words[at + 12 + i];
+        p.y.b[i] = words[at + 18 + i];
+        p.z.a[i] = words[at + 24 + i];
+        p.z.b[i] = words[at + 30 + i];
+        i += 1;
+    }
+    p
+}
+
+// An affine point as bls_min_pk::sum_votes gives it: x.c1, x.c0, y.c1, y.c0, 48 bytes each.
+fn affine_point(point: &[u8; 192]) -> Option<G2> {
+    let x1 = match read_fp(&point, 0, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let x0 = match read_fp(&point, 48, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let y1 = match read_fp(&point, 96, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let y0 = match read_fp(&point, 144, false) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(G2 { x: Fp2 { a: x0, b: x1 }, y: Fp2 { a: y0, b: y1 }, z: f2_one() })
+}
+
+pub fn open_intake(m: &Committee, commit: bool, ctx: Context, view: u64) -> Intake {
+    Intake {
+        commit: commit,
+        ctx: ctx,
+        view: view,
+        n: m.n,
+        q: sumeragi::quorum(m.n),
+        arrivals: 0,
+        values: 0,
+        hashes: [0u8; 1024],
+        outcomes: [0u8; 1024],
+        digests: [0u8; 1024],
+        verified: [0usize; 32],
+        queued: [0usize; 32],
+        sums: [0u64; 1152],
+        pooled: 0,
+        value_of: [0usize; 31],
+        sigs: [0u8; 2976],
+        waiting: 0,
+        batch: bls_min_pk::new_votes(),
+        held: 0,
+        p_seat: [0usize; 32],
+        p_value: [0usize; 32],
+        p_conflict: [false; 32],
+        p_arrival: [0u64; 32],
+        p_sigs: [0u8; 3072],
+        formed: false,
+        formed_value: 0,
+        formed_bits: 0,
+        formed_agg: [0u8; 96],
+        formed_arrival: 0,
+        found: 0,
+        e_seat: [0usize; 64],
+        e_arrival: [0u64; 64],
+        e_hashes: [0u8; 2048],
+        e_outcomes: [0u8; 2048],
+        e_sigs: [0u8; 6144],
+    }
+}
+
+fn value_at(table: &[u8], v: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut j: usize = 0;
+    while j < 32
+        decreases 32 - j
+    {
+        out[j] = table[32 * v + j];
+        j += 1;
+    }
+    out
+}
+
+// The index of the signed value (block hash, execution result), or INTAKE_VALUES when unseen.
+fn find_value(i: &Intake, block_hash: &[u8; 32], outcome: &[u8; 32]) -> usize {
+    let mut v: usize = 0;
+    while v < i.values
+        decreases i.values - v
+    {
+        if value_at(&i.hashes, v) == block_hash && value_at(&i.outcomes, v) == outcome {
+            return v;
+        }
+        v += 1;
+    }
+    INTAKE_VALUES
+}
+
+fn add_value(i: &mut Intake, block_hash: &[u8; 32], outcome: &[u8; 32]) -> usize {
+    let v = i.values;
+    let mut c = no_cert(i.ctx);
+    c.commit = i.commit;
+    c.view = i.view;
+    c.block_hash = block_hash;
+    c.outcome = outcome;
+    let digest = qc_digest(c);
+    let mut j: usize = 0;
+    while j < 32
+        decreases 32 - j
+    {
+        i.hashes[32 * v + j] = block_hash[j];
+        i.outcomes[32 * v + j] = outcome[j];
+        i.digests[32 * v + j] = digest[j];
+        j += 1;
+    }
+    i.verified[v] = 0;
+    i.queued[v] = 0;
+    g2_store(&mut i.sums, v, g2_infinity());
+    i.values = v + 1;
+    v
+}
+
+// With nothing undecided, keep only the values that a pooled vote signs (or the formed one), so
+// that a pool's at most 31 pooled values always leave room for an arriving one.
+fn compact_values(i: &mut Intake) {
+    let mut map = [INTAKE_VALUES; 32];
+    let mut kept: usize = 0;
+    let mut v: usize = 0;
+    while v < i.values
+        decreases i.values - v
+    {
+        let mut used = i.formed && i.formed_value == v;
+        let mut seat: usize = 0;
+        while seat < i.n && seat < 31
+            decreases i.n - seat
+        {
+            if ((i.pooled >> (seat as u32)) & 1) == 1 && i.value_of[seat] == v {
+                used = true;
+            }
+            seat += 1;
+        }
+        if used {
+            map[v] = kept;
+            let mut j: usize = 0;
+            while j < 32
+                decreases 32 - j
+            {
+                i.hashes[32 * kept + j] = i.hashes[32 * v + j];
+                i.outcomes[32 * kept + j] = i.outcomes[32 * v + j];
+                i.digests[32 * kept + j] = i.digests[32 * v + j];
+                j += 1;
+            }
+            i.verified[kept] = i.verified[v];
+            i.queued[kept] = 0;
+            let sum = g2_load(&i.sums, v);
+            g2_store(&mut i.sums, kept, sum);
+            kept += 1;
+        }
+        v += 1;
+    }
+    let mut seat: usize = 0;
+    while seat < i.n && seat < 31
+        decreases i.n - seat
+    {
+        if ((i.pooled >> (seat as u32)) & 1) == 1 {
+            i.value_of[seat] = map[i.value_of[seat]];
+        }
+        seat += 1;
+    }
+    if i.formed {
+        i.formed_value = map[i.formed_value];
+    }
+    i.values = kept;
+}
+
+// Add the batch positions in `places` (all accepted, all signing value v) to v's running sum.
+fn add_places(i: &mut Intake, v: usize, places: u32) {
+    if places == 0 {
+        return;
+    }
+    let mut sum = g2_load(&i.sums, v);
+    match bls_min_pk::sum_votes(&i.batch, places) {
+        Some(point) => {
+            match affine_point(&point) {
+                Some(p) => {
+                    sum = g2_add(sum, p);
+                }
+                None => {}
+            }
+        }
+        None => {
+            // The partial sum is the identity: add the votes one by one (none is the identity).
+            let mut k: u32 = 0;
+            while k < 32
+                decreases 32 - k
+            {
+                if ((places >> k) & 1) == 1 {
+                    match bls_min_pk::sum_votes(&i.batch, 1u32 << k) {
+                        Some(point) => {
+                            match affine_point(&point) {
+                                Some(p) => {
+                                    sum = g2_add(sum, p);
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    g2_store(&mut i.sums, v, sum);
+}
+
+// The formed certificate of value v: its q pooled votes (all of v's) and their sum.
+fn form_value(i: &mut Intake, v: usize) -> bool {
+    let mut bits: u64 = 0;
+    let mut seat: usize = 0;
+    while seat < i.n && seat < 31
+        decreases i.n - seat
+    {
+        if ((i.pooled >> (seat as u32)) & 1) == 1 && i.value_of[seat] == v {
+            bits = bits | (1u64 << (seat as u32));
+        }
+        seat += 1;
+    }
+    let sum = g2_load(&i.sums, v);
+    if sum.z == f2_zero() {
+        return false;
+    }
+    match compress(sum) {
+        Some(agg) => {
+            i.formed_agg = agg;
+        }
+        None => {
+            return false;
+        }
+    }
+    i.formed = true;
+    i.formed_value = v;
+    i.formed_bits = bits;
+    true
+}
+
+// Decide every undecided vote in one weighted product (bls_min_pk::decide_votes) and apply the
+// decisions in arrival order, as Rust's core applies each verification as the vote arrives: a
+// valid vote of an empty seat is pooled, a valid vote of a seat pooled with another value is an
+// equivocation (never pooled), and a refused vote is dropped. A certificate forms when a value
+// has q pooled votes; the first value to reach q in arrival order wins.
+fn decide_pending(i: &mut Intake) -> Offer {
+    let mut r = no_offer();
+    if i.held == 0 {
+        return r;
+    }
+    let verdicts = bls_min_pk::decide_votes(&i.batch, 0);
+    let mut places = [0u32; 32];
+    let mut forming = INTAKE_VALUES;
+    let mut arrival_formed: u64 = 0;
+    let mut p: usize = 0;
+    while p < i.held && p < 32
+        decreases i.held - p
+    {
+        let seat = i.p_seat[p];
+        let v = i.p_value[p];
+        let accepted = verdicts.valid[p];
+        r.decided += 1;
+        if i.p_conflict[p] {
+            if accepted {
+                let e = i.found;
+                if e < INTAKE_EVIDENCE {
+                    i.e_seat[e] = seat;
+                    i.e_arrival[e] = i.p_arrival[p];
+                    let mut j: usize = 0;
+                    while j < 96
+                        decreases 96 - j
+                    {
+                        if j < 32 {
+                            i.e_hashes[32 * e + j] = i.hashes[32 * v + j];
+                            i.e_outcomes[32 * e + j] = i.outcomes[32 * v + j];
+                        }
+                        i.e_sigs[96 * e + j] = i.p_sigs[96 * p + j];
+                        j += 1;
+                    }
+                }
+                i.found = e + 1;
+                r.equivocations += 1;
+            }
+        } else {
+            i.queued[v] -= 1;
+            if accepted {
+                i.pooled = i.pooled | (1u64 << (seat as u32));
+                i.value_of[seat] = v;
+                let mut j: usize = 0;
+                while j < 96
+                    decreases 96 - j
+                {
+                    i.sigs[96 * seat + j] = i.p_sigs[96 * p + j];
+                    j += 1;
+                }
+                i.verified[v] += 1;
+                places[v] = places[v] | (1u32 << (p as u32));
+                r.inserted += 1;
+                if !i.formed && forming == INTAKE_VALUES && !qc_takes(i.verified[v], i.q) {
+                    forming = v;
+                    arrival_formed = i.p_arrival[p];
+                }
+            }
+        }
+        p += 1;
+    }
+    let mut v: usize = 0;
+    while v < i.values
+        decreases i.values - v
+    {
+        add_places(&mut i, v, places[v]);
+        v += 1;
+    }
+    i.batch = bls_min_pk::new_votes();
+    i.held = 0;
+    i.waiting = 0;
+    if forming != INTAKE_VALUES {
+        let made = form_value(&mut i, forming);
+        if made {
+            i.formed_arrival = arrival_formed;
+            r.formed = true;
+        }
+    }
+    r
+}
+
+pub fn offer_vote(
+    i: &mut Intake,
+    m: &Committee,
+    block_hash: &[u8; 32],
+    outcome: &[u8; 32],
+    seat: usize,
+    sig: &[u8; 96],
+) -> Offer {
+    let mut r = no_offer();
+    let arrival = i.arrivals;
+    i.arrivals += 1;
+    if seat >= i.n || seat >= 31 {
+        return r;
+    }
+    // A seat's earlier vote is decided before its next one is examined, and a full batch first.
+    if ((i.waiting >> (seat as u32)) & 1) == 1 || i.held >= 32 {
+        let first = decide_pending(&mut i);
+        r = joined(r, first);
+    }
+    let pooled = ((i.pooled >> (seat as u32)) & 1) == 1;
+    let mut v = find_value(&i, &block_hash, &outcome);
+    // Rust's cheap reject: the seat's pooled vote signs the same value.
+    if pooled && v == i.value_of[seat] {
+        return r;
+    }
+    if v == INTAKE_VALUES {
+        if i.values == INTAKE_VALUES {
+            let cleared = decide_pending(&mut i);
+            r = joined(r, cleared);
+            compact_values(&mut i);
+        }
+        v = add_value(&mut i, &block_hash, &outcome);
+    }
+    let digest = value_at(&i.digests, v);
+    let pushed = bls_min_pk::push_vote(&mut i.batch, &m.roster, seat, &digest, &sig);
+    if !pushed {
+        return r;
+    }
+    let p = i.held;
+    i.p_seat[p] = seat;
+    i.p_value[p] = v;
+    i.p_conflict[p] = pooled;
+    i.p_arrival[p] = arrival;
+    let mut j: usize = 0;
+    while j < 96
+        decreases 96 - j
+    {
+        i.p_sigs[96 * p + j] = sig[j];
+        j += 1;
+    }
+    i.held = p + 1;
+    i.waiting = i.waiting | (1u64 << (seat as u32));
+    r.queued = true;
+    if !pooled {
+        i.queued[v] += 1;
+        // A quorum can be decided: settle now, so a certificate forms on the arrival that
+        // completes it, as in Rust.
+        if !i.formed && !qc_takes(i.verified[v] + i.queued[v], i.q) {
+            let settled = decide_pending(&mut i);
+            r = joined(r, settled);
+        }
+    }
+    r
+}
+
+pub fn settle_intake(i: &mut Intake) -> Offer {
+    let r = decide_pending(&mut i);
+    r
+}
+
+pub fn intake_cert(i: &Intake) -> Option<Cert> {
+    if !i.formed {
+        return None;
+    }
+    let mut c = no_cert(i.ctx);
+    c.commit = i.commit;
+    c.view = i.view;
+    c.block_hash = value_at(&i.hashes, i.formed_value);
+    c.outcome = value_at(&i.outcomes, i.formed_value);
+    c.bits = i.formed_bits;
+    c.bitmap_bytes = (i.n + 7) / 8;
+    c.agg = i.formed_agg;
+    Some(c)
+}
+
+pub fn intake_formed_at(i: &Intake) -> Option<u64> {
+    if i.formed { Some(i.formed_arrival) } else { None }
+}
+
+pub fn intake_evidence(i: &Intake, k: usize) -> Option<Equivocation> {
+    if k >= i.found || k >= INTAKE_EVIDENCE {
+        return None;
+    }
+    let seat = i.e_seat[k];
+    let held_value = i.value_of[seat];
+    let mut e = Equivocation {
+        seat: seat,
+        arrival: i.e_arrival[k],
+        old_hash: value_at(&i.hashes, held_value),
+        old_outcome: value_at(&i.outcomes, held_value),
+        old_sig: [0u8; 96],
+        new_hash: value_at(&i.e_hashes, k),
+        new_outcome: value_at(&i.e_outcomes, k),
+        new_sig: [0u8; 96],
+    };
+    let mut j: usize = 0;
+    while j < 96
+        decreases 96 - j
+    {
+        e.old_sig[j] = i.sigs[96 * seat + j];
+        e.new_sig[j] = i.e_sigs[96 * k + j];
+        j += 1;
+    }
+    Some(e)
+}
+
+pub fn intake_found(i: &Intake) -> usize {
+    i.found
+}
+
+pub fn intake_signers(i: &Intake) -> u64 {
+    i.pooled
+}
+
+pub fn intake_waiting(i: &Intake) -> u64 {
+    i.waiting
+}
+
+pub fn intake_value_signers(i: &Intake, block_hash: &[u8; 32], outcome: &[u8; 32]) -> u64 {
+    let v = find_value(&i, &block_hash, &outcome);
+    let mut bits: u64 = 0;
+    if v == INTAKE_VALUES {
+        return bits;
+    }
+    let mut seat: usize = 0;
+    while seat < i.n && seat < 31
+        decreases i.n - seat
+    {
+        if ((i.pooled >> (seat as u32)) & 1) == 1 && i.value_of[seat] == v {
+            bits = bits | (1u64 << (seat as u32));
+        }
+        seat += 1;
+    }
+    bits
+}
+
+// ---------------------------------------------------------------------------------------
 // Formation from recorded votes (the formation driver's records; FORMAT in
 // conformance/formation/README.md).
 
@@ -2006,4 +2536,72 @@ fn formation_takes_exactly_q_and_orders_timeouts() {
     let higher_index = tc_precedes(true, 4, 2, true, 4, 1);
     let both_absent = tc_precedes(false, 9, 1, false, 0, 2);
     assert carried && !absent && higher && lower_index && !higher_index && both_absent;
+}
+
+// A committee for intake tests that never reach a signature: its roster is empty, and no test
+// below queues a vote (push_vote decompresses the signature, past the interpreter's step limit).
+fn quiet_committee() -> Committee {
+    Committee { n: 4, keys: [0u64; 186], roster: bls_min_pk::empty_roster() }
+}
+
+#[test]
+fn intake_drops_outside_seats_and_pooled_repeats_unverified() {
+    let m = quiet_committee();
+    let ctx = Context { instance: [1u8; 32], epoch: 5, epoch_context: [2u8; 32], height: 67 };
+    let mut i = open_intake(&m, false, ctx, 3);
+    let sig = sample_share();
+    let h = [7u8; 32];
+    let r = [8u8; 32];
+    let other = [9u8; 32];
+    let outside = offer_vote(&mut i, &m, &h, &r, 4, &sig);
+    // Seat 1's pooled vote signs (h, r): Rust drops its repeat before verification.
+    let v = add_value(&mut i, &h, &r);
+    i.pooled = 2;
+    i.value_of[1] = v;
+    i.verified[v] = 1;
+    let repeat = offer_vote(&mut i, &m, &h, &r, 1, &sig);
+    assert !outside.queued && outside.decided == 0 && !repeat.queued && repeat.decided == 0;
+    assert i.arrivals == 2 && i.held == 0 && i.waiting == 0 && i.q == 3;
+    let signers = intake_signers(&i);
+    let of_value = intake_value_signers(&i, &h, &r);
+    let of_other = intake_value_signers(&i, &h, &other);
+    let found = intake_found(&i);
+    assert signers == 2 && of_value == 2 && of_other == 0 && found == 0;
+    let none = match intake_cert(&i) {
+        Some(_) => false,
+        None => true,
+    };
+    assert none;
+}
+
+#[test]
+fn intake_compaction_keeps_only_pooled_values() {
+    let m = quiet_committee();
+    let ctx = Context { instance: [1u8; 32], epoch: 5, epoch_context: [2u8; 32], height: 67 };
+    let mut i = open_intake(&m, true, ctx, 3);
+    let a = [1u8; 32];
+    let b = [2u8; 32];
+    let c = [3u8; 32];
+    let r = [9u8; 32];
+    let va = add_value(&mut i, &a, &r);
+    let vb = add_value(&mut i, &b, &r);
+    let vc = add_value(&mut i, &c, &r);
+    // Seat 0 pools c and seat 2 pools a; no pooled vote signs b.
+    i.pooled = 5;
+    i.value_of[0] = vc;
+    i.value_of[2] = va;
+    compact_values(&mut i);
+    let fa = find_value(&i, &a, &r);
+    let fb = find_value(&i, &b, &r);
+    let fc = find_value(&i, &c, &r);
+    assert vb == 1 && i.values == 2 && fa == 0 && fc == 1 && fb == INTAKE_VALUES;
+    assert i.value_of[0] == 1 && i.value_of[2] == 0;
+    // The kept value's digest moved with it: a Commit vote of view 3 on (c, r).
+    let mut subject = no_cert(ctx);
+    subject.commit = true;
+    subject.view = 3;
+    subject.block_hash = c;
+    subject.outcome = r;
+    let moved = value_at(&i.digests, 1) == qc_digest(subject);
+    assert moved;
 }

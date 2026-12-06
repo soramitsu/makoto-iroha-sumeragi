@@ -1,11 +1,24 @@
 // Forms certificates from recorded real-BLS votes. Input on stdin: little-endian u64 records
-// `[kind, len, word * len]`; kind 3 is one formation case (README.md), kind 9 with one word
-// repeats every following case that many times (timing; only the first pass prints). Output per
-// case: `QC` or `TC` and the frame's bytes, then `| valid verified`; `-` when none formed.
+// `[kind, len, word * len]`; kind 3 is one formation case (formation_reference.rs), kind 9 with
+// one word repeats every following case that many times (timing; only the first pass prints),
+// kind 8 with one word selects the mode. Output per case: `QC` or `TC` and the frame's bytes,
+// then `| valid verified`; `-` when none formed.
+//
+// Mode 0 forms each case from its recorded votes (`form_case_with`). Modes 1 and 2 feed the votes
+// one arrival at a time to the streaming intake (`open_intake`, `offer_vote`): mode 1 as a node
+// does, deciding waiting votes in batches; mode 2 settles after every offer, so each vote is
+// verified alone as it arrives (the per-vote path). In those modes a QC case stops at the
+// certificate (its `valid` is the number of pooled votes, q), a TC case prints nothing, and an
+// interleaved stream (first word 4) prints its events in arrival order, `F <arrival> <pool>
+// <frame>` and `E <arrival> <pool> <seat> <pooled value> <new value>`, then `P <pool> <pooled
+// seats>` per pool and `.`; a CommitQC ends the stream's height, so no later arrival is offered.
 //
 // A committee is admitted once (its keys decoded and checked) and kept for the cases that name
 // it, as a node keeps an epoch's roster and as the Rust reference keeps its admitted keys. The
-// first pass also requires each formed frame to pass the wire verifier under the raw roster.
+// first pass also requires each formed frame of a recorded case to pass the wire verifier under
+// the raw roster.
+
+use sumeragi::Context;
 
 fn read_word() -> Option<u64>
     uses io
@@ -76,6 +89,377 @@ fn form(
     }
 }
 
+fn hash_at(w: &[u64], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = (w[at + i / 8] >> ((8 * (i % 8)) as u32)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+fn sig_at(w: &[u64], at: usize) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = (w[at + i / 8] >> ((8 * (i % 8)) as u32)) as% u8;
+        i += 1;
+    }
+    out
+}
+
+fn context_of(w: &[u64]) -> Context {
+    Context { instance: hash_at(&w, 5), epoch: w[2], epoch_context: hash_at(&w, 9), height: w[3] }
+}
+
+fn ones(bits: u64) -> u64 {
+    let mut count: u64 = 0;
+    let mut k: u32 = 0;
+    while k < 64
+        decreases 64 - k
+    {
+        count += (bits >> k) & 1;
+        k += 1;
+    }
+    count
+}
+
+fn print_frame(f: &certificate::Frame)
+    uses io
+{
+    let mut i: usize = 0;
+    while i < f.len
+        decreases f.len - i
+    {
+        print_str(" ");
+        print_uint(f.bytes[i] as u64);
+        i += 1;
+    }
+}
+
+// Offer one vote; with `each`, decide it at once (the per-vote path). True when a certificate
+// formed during the call.
+fn offer_to(
+    i: &mut certificate::Intake,
+    m: &certificate::Committee,
+    block_hash: &[u8; 32],
+    outcome: &[u8; 32],
+    seat: usize,
+    sig: &[u8; 96],
+    each: bool,
+) -> bool {
+    let r = certificate::offer_vote(&mut i, &m, &block_hash, &outcome, seat, &sig);
+    let mut formed = r.formed;
+    if each {
+        let s = certificate::settle_intake(&mut i);
+        formed = formed || s.formed;
+    }
+    formed
+}
+
+// A recorded QC case through the intake, stopping at the certificate. Exit code 0, or 5 when a
+// repeated pass forms nothing.
+fn intake_qc(m: &certificate::Committee, w: &[u64], len: usize, each: bool, first: bool) -> u8
+    uses io
+{
+    // The slot holds this record's committee (committee_of), so w[1] is its size.
+    let n = w[1] as usize;
+    let p = 13 + 6 * n;
+    if len < p + 10 {
+        return 6;
+    }
+    let count = w[p + 9] as usize;
+    if count > 64 || len < p + 10 + 13 * count {
+        return 6;
+    }
+    let block_hash = hash_at(&w, p + 1);
+    let outcome = hash_at(&w, p + 5);
+    let mut i = certificate::open_intake(&m, w[p] == 1, context_of(&w), w[4]);
+    let mut formed = false;
+    let mut k: usize = 0;
+    while k < count && !formed
+        decreases count - k
+    {
+        let at = p + 10 + 13 * k;
+        let sig = sig_at(&w, at + 1);
+        formed = offer_to(&mut i, &m, &block_hash, &outcome, w[at] as usize, &sig, each);
+        k += 1;
+    }
+    let last = certificate::settle_intake(&mut i);
+    formed = formed || last.formed;
+    let mut frame = certificate::empty_frame();
+    let mut encoded = false;
+    match certificate::intake_cert(&i) {
+        Some(c) => {
+            encoded = certificate::qc_frame(c, &mut frame);
+        }
+        None => {}
+    }
+    if !first {
+        return if formed && encoded { 0 } else { 5 };
+    }
+    if encoded {
+        print_str("QC");
+        print_frame(&frame);
+    } else {
+        print_str("-");
+    }
+    print_str(" | ");
+    print_uint(ones(certificate::intake_signers(&i)));
+    let wire = encoded && certificate::frame_verifies(&w, len, &frame, 1);
+    print_str(" ");
+    print_uint(if wire { 1 } else { 0 });
+    println();
+    0
+}
+
+// The index of a stream value, or the number of values when it is not one of them.
+fn value_index(
+    w: &[u64],
+    at: usize,
+    values: usize,
+    block_hash: &[u8; 32],
+    outcome: &[u8; 32],
+) -> u64 {
+    let mut v: usize = 0;
+    while v < values
+        decreases values - v
+    {
+        if hash_at(&w, at + 8 * v) == block_hash && hash_at(&w, at + 8 * v + 4) == outcome {
+            return v as u64;
+        }
+        v += 1;
+    }
+    values as u64
+}
+
+// Record pool `pool`'s certificate and equivocations in the event table, by arrival.
+fn collect(
+    i: &certificate::Intake,
+    pool: usize,
+    w: &[u64],
+    vat: usize,
+    values: usize,
+    map: &[u64],
+    kinds: &mut [u8],
+    pools: &mut [usize],
+    facts: &mut [u64],
+) {
+    match certificate::intake_formed_at(&i) {
+        Some(a) => {
+            let k = map[256 * pool + a as usize] as usize;
+            kinds[k] = 1;
+            pools[k] = pool;
+        }
+        None => {}
+    }
+    let found = certificate::intake_found(&i);
+    let mut e: usize = 0;
+    while e < found && e < 64
+        decreases found - e
+    {
+        match certificate::intake_evidence(&i, e) {
+            Some(x) => {
+                let k = map[256 * pool + x.arrival as usize] as usize;
+                kinds[k] = 2;
+                pools[k] = pool;
+                facts[3 * k] = x.seat as u64;
+                facts[3 * k + 1] = value_index(&w, vat, values, &x.old_hash, &x.old_outcome);
+                facts[3 * k + 2] = value_index(&w, vat, values, &x.new_hash, &x.new_outcome);
+            }
+            None => {}
+        }
+        e += 1;
+    }
+}
+
+fn print_formed(i: &certificate::Intake, k: usize, pool: usize)
+    uses io
+{
+    let mut frame = certificate::empty_frame();
+    print_str("F ");
+    print_uint(k as u64);
+    print_str(" ");
+    print_uint(pool as u64);
+    match certificate::intake_cert(&i) {
+        Some(c) => {
+            let encoded = certificate::qc_frame(c, &mut frame);
+            if encoded {
+                print_frame(&frame);
+            }
+        }
+        None => {}
+    }
+    println();
+}
+
+// An interleaved stream of up to three pools (first word 4). Exit code 0, or 6 for a malformed
+// record.
+fn intake_stream(m: &certificate::Committee, w: &[u64], len: usize, each: bool, first: bool) -> u8
+    uses io
+{
+    // The slot holds this record's committee (committee_of), so w[1] is its size.
+    let n = w[1] as usize;
+    let ctx = context_of(&w);
+    let mut at = 13 + 6 * n;
+    if len < at + 1 {
+        return 6;
+    }
+    let npools = w[at] as usize;
+    if npools < 1 || npools > 3 || len < at + 1 + 2 * npools + 1 {
+        return 6;
+    }
+    let mut commit = [false; 3];
+    let mut i0 = certificate::open_intake(&m, w[at + 1] == 1, ctx, w[at + 2]);
+    let mut i1 = certificate::open_intake(&m, false, ctx, 0);
+    let mut i2 = certificate::open_intake(&m, false, ctx, 0);
+    commit[0] = w[at + 1] == 1;
+    if npools > 1 {
+        i1 = certificate::open_intake(&m, w[at + 3] == 1, ctx, w[at + 4]);
+        commit[1] = w[at + 3] == 1;
+    }
+    if npools > 2 {
+        i2 = certificate::open_intake(&m, w[at + 5] == 1, ctx, w[at + 6]);
+        commit[2] = w[at + 5] == 1;
+    }
+    at += 1 + 2 * npools;
+    let values = w[at] as usize;
+    let vat = at + 1;
+    at = vat + 8 * values;
+    if values > 32 || len < at + 1 {
+        return 6;
+    }
+    let arrivals = w[at] as usize;
+    at += 1;
+    if arrivals > 512 || len < at + 15 * arrivals {
+        return 6;
+    }
+    let mut map = [0u64; 768];
+    let mut offers = [0usize; 3];
+    let mut ended = false;
+    let mut k: usize = 0;
+    while k < arrivals && !ended
+        decreases arrivals - k
+    {
+        let a = at + 15 * k;
+        let pool = w[a] as usize;
+        let value = w[a + 1] as usize;
+        if pool >= npools || value >= values || offers[pool] >= 256 {
+            return 6;
+        }
+        let block_hash = hash_at(&w, vat + 8 * value);
+        let outcome = hash_at(&w, vat + 8 * value + 4);
+        let sig = sig_at(&w, a + 3);
+        map[256 * pool + offers[pool]] = k as u64;
+        offers[pool] += 1;
+        let seat = w[a + 2] as usize;
+        let mut formed = false;
+        if pool == 0 {
+            formed = offer_to(&mut i0, &m, &block_hash, &outcome, seat, &sig, each);
+        } else if pool == 1 {
+            formed = offer_to(&mut i1, &m, &block_hash, &outcome, seat, &sig, each);
+        } else {
+            formed = offer_to(&mut i2, &m, &block_hash, &outcome, seat, &sig, each);
+        }
+        // A CommitQC ends the height.
+        ended = formed && commit[pool];
+        k += 1;
+    }
+    let s0 = certificate::settle_intake(&mut i0);
+    let s1 = certificate::settle_intake(&mut i1);
+    let s2 = certificate::settle_intake(&mut i2);
+    if !first {
+        return if s0.decided + s1.decided + s2.decided <= 3 * 32 { 0 } else { 7 };
+    }
+    let mut kinds = [0u8; 512];
+    let mut pools = [0usize; 512];
+    let mut facts = [0u64; 1536];
+    collect(&i0, 0, &w, vat, values, &map, &mut kinds, &mut pools, &mut facts);
+    if npools > 1 {
+        collect(&i1, 1, &w, vat, values, &map, &mut kinds, &mut pools, &mut facts);
+    }
+    if npools > 2 {
+        collect(&i2, 2, &w, vat, values, &map, &mut kinds, &mut pools, &mut facts);
+    }
+    let mut e: usize = 0;
+    while e < arrivals
+        decreases arrivals - e
+    {
+        if kinds[e] == 1 {
+            if pools[e] == 0 {
+                print_formed(&i0, e, 0);
+            } else if pools[e] == 1 {
+                print_formed(&i1, e, 1);
+            } else {
+                print_formed(&i2, e, 2);
+            }
+        } else if kinds[e] == 2 {
+            print_str("E ");
+            print_uint(e as u64);
+            print_str(" ");
+            print_uint(pools[e] as u64);
+            print_str(" ");
+            print_uint(facts[3 * e]);
+            print_str(" ");
+            print_uint(facts[3 * e + 1]);
+            print_str(" ");
+            print_uint(facts[3 * e + 2]);
+            println();
+        }
+        e += 1;
+    }
+    let mut pool: usize = 0;
+    while pool < npools
+        decreases npools - pool
+    {
+        print_str("P ");
+        print_uint(pool as u64);
+        print_str(" ");
+        let bits = if pool == 0 {
+            certificate::intake_signers(&i0)
+        } else if pool == 1 {
+            certificate::intake_signers(&i1)
+        } else {
+            certificate::intake_signers(&i2)
+        };
+        print_uint(bits);
+        println();
+        pool += 1;
+    }
+    print_str(".");
+    println();
+    0
+}
+
+// A case in mode 1 (batched intake) or 2 (per-vote) under the slot's committee.
+fn intake_case(
+    slot: &Option<certificate::Committee>,
+    w: &[u64],
+    len: usize,
+    mode: u64,
+    first: bool,
+) -> u8
+    uses io
+{
+    match slot {
+        Some(m) => {
+            if w[0] == 1 {
+                intake_qc(&m, &w, len, mode == 2, first)
+            } else if w[0] == 4 {
+                intake_stream(&m, &w, len, mode == 2, first)
+            } else {
+                0
+            }
+        }
+        None => 6,
+    }
+}
+
 fn main() -> u8
     uses io
 {
@@ -87,6 +471,7 @@ fn main() -> u8
     let mut ncases: usize = 0;
     let mut used: usize = 0;
     let mut rounds: u64 = 1;
+    let mut mode: u64 = 0;
     let mut reading = true;
     while reading && ncases < 256
         decreases 256 - ncases
@@ -121,6 +506,8 @@ fn main() -> u8
                 }
                 if kind == 9 && len == 1 {
                     rounds = cases[used];
+                } else if kind == 8 && len == 1 {
+                    mode = cases[used];
                 } else if kind == 3 {
                     offsets[ncases] = used;
                     lens[ncases] = len;
@@ -180,23 +567,38 @@ fn main() -> u8
                 }
                 next = (next + 1) % 4;
             }
-            let mut r = if slot == 1 {
-                form(&m0, &words, len, &mut frame)
-            } else if slot == 2 {
-                form(&m1, &words, len, &mut frame)
-            } else if slot == 3 {
-                form(&m2, &words, len, &mut frame)
-            } else {
-                form(&m3, &words, len, &mut frame)
-            };
-            if round == 0 {
-                if r.kind != 0 {
-                    let wire = certificate::frame_verifies(&words, len, &frame, r.kind);
-                    r.verified = r.verified && wire;
+            if mode != 0 {
+                let code = if slot == 1 {
+                    intake_case(&m0, &words, len, mode, round == 0)
+                } else if slot == 2 {
+                    intake_case(&m1, &words, len, mode, round == 0)
+                } else if slot == 3 {
+                    intake_case(&m2, &words, len, mode, round == 0)
+                } else {
+                    intake_case(&m3, &words, len, mode, round == 0)
+                };
+                if code != 0 {
+                    return code;
                 }
-                emit(&frame, r);
-            } else if r.kind == 0 || !r.verified {
-                return 5;
+            } else {
+                let mut r = if slot == 1 {
+                    form(&m0, &words, len, &mut frame)
+                } else if slot == 2 {
+                    form(&m1, &words, len, &mut frame)
+                } else if slot == 3 {
+                    form(&m2, &words, len, &mut frame)
+                } else {
+                    form(&m3, &words, len, &mut frame)
+                };
+                if round == 0 {
+                    if r.kind != 0 {
+                        let wire = certificate::frame_verifies(&words, len, &frame, r.kind);
+                        r.verified = r.verified && wire;
+                    }
+                    emit(&frame, r);
+                } else if r.kind == 0 || !r.verified {
+                    return 5;
+                }
             }
             c += 1;
         }

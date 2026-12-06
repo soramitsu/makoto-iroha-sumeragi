@@ -120,3 +120,119 @@ pub fn frame_verifies(w: &[u64], len: usize, frame: &Frame, kind: u64) -> bool;
 /// `form_case_with` under the record's own committee, admitted here, and `frame_verifies`:
 /// `verified` requires both.
 pub fn form_case(w: &[u64], len: usize, out: &mut Frame) -> Formed;
+
+/// One vote pool of Rust's core (`machine/votes.rs` `Pools`: one (view, kind) of the current
+/// height, at most one verified vote per seat) over a committee admitted once per epoch, fed one
+/// arriving vote at a time. It replaces `on_vote` step 3, `pool_insert`'s insertion and
+/// `try_form_qc`; the window, height and seat checks before it, contagion, evidence reporting
+/// (`Core::report` and its caps) and what the node does with a formed certificate stay with the
+/// reducer. Votes are not verified on arrival: they wait, and the waiting votes are decided in
+/// one weighted product (`bls_min_pk::decide_votes`, exact per vote up to its 2^-128 bound) when
+/// a value's pooled and waiting votes together reach q, when a seat with a waiting vote sends
+/// another, when 32 wait, or when the caller settles. The decisions are applied in arrival order,
+/// so the pool, the certificate (formed on the arrival that completes the quorum, from exactly the
+/// q pooled votes) and the equivocations found are the ones per-vote verification gives. The
+/// caller passes the same committee to every offer. All fields are private.
+pub struct Intake {
+    commit: bool,
+    ctx: Context,
+    view: u64,
+    n: usize,
+    q: usize,
+    arrivals: u64,
+    values: usize,
+    hashes: [u8; 1024],
+    outcomes: [u8; 1024],
+    digests: [u8; 1024],
+    verified: [usize; 32],
+    queued: [usize; 32],
+    sums: [u64; 1152],
+    pooled: u64,
+    value_of: [usize; 31],
+    sigs: [u8; 2976],
+    waiting: u64,
+    batch: bls_min_pk::VoteBatch,
+    held: usize,
+    p_seat: [usize; 32],
+    p_value: [usize; 32],
+    p_conflict: [bool; 32],
+    p_arrival: [u64; 32],
+    p_sigs: [u8; 3072],
+    formed: bool,
+    formed_value: usize,
+    formed_bits: u64,
+    formed_agg: [u8; 96],
+    formed_arrival: u64,
+    found: usize,
+    e_seat: [usize; 64],
+    e_arrival: [u64; 64],
+    e_hashes: [u8; 2048],
+    e_outcomes: [u8; 2048],
+    e_sigs: [u8; 6144],
+}
+
+/// What one offer or settle did: whether the arriving vote now waits (false: a seat outside the
+/// committee, or the seat's pooled vote signs the same value, which Rust drops unverified), and
+/// what the decisions made during the call found.
+#[derive(Copy)]
+pub struct Offer {
+    pub queued: bool,
+    pub decided: usize,
+    pub inserted: usize,
+    pub equivocations: usize,
+    pub formed: bool,
+}
+
+/// A valid vote by a seat whose pooled vote signs another value (Rust
+/// `Evidence::VoteEquivocation(old, new)`); `arrival` counts offers from 0.
+#[derive(Copy)]
+pub struct Equivocation {
+    pub seat: usize,
+    pub arrival: u64,
+    pub old_hash: [u8; 32],
+    pub old_outcome: [u8; 32],
+    pub old_sig: [u8; 96],
+    pub new_hash: [u8; 32],
+    pub new_outcome: [u8; 32],
+    pub new_sig: [u8; 96],
+}
+
+/// An empty pool for Prepare (`commit` false) or Commit votes of `view` in context `ctx`.
+pub fn open_intake(m: &Committee, commit: bool, ctx: Context, view: u64) -> Intake;
+
+/// Offer one arriving vote by `seat` for the value (`block_hash`, `outcome`).
+pub fn offer_vote(
+    i: &mut Intake,
+    m: &Committee,
+    block_hash: &[u8; 32],
+    outcome: &[u8; 32],
+    seat: usize,
+    sig: &[u8; 96],
+) -> Offer;
+
+/// Decide every waiting vote now (the reducer settles before it needs the pool's contents, for
+/// example for contagion or when the view ends).
+pub fn settle_intake(i: &mut Intake) -> Offer;
+
+/// The certificate formed in this pool, at most one (Rust forms none after the first: a PrepareQC
+/// raises `high_pqc` to this view and a CommitQC ends the height). Encode it with `qc_frame`.
+pub fn intake_cert(i: &Intake) -> Option<Cert>;
+
+/// The offer (counted from 0) whose vote completed the formed certificate.
+pub fn intake_formed_at(i: &Intake) -> Option<u64>;
+
+/// The k-th equivocation found, in the order the decisions were applied (arrival order within a
+/// settle); the first 64 are kept, `intake_found` counts all.
+pub fn intake_evidence(i: &Intake, k: usize) -> Option<Equivocation>;
+
+pub fn intake_found(i: &Intake) -> usize;
+
+/// Seats with a pooled (verified) vote, any value, as bits.
+pub fn intake_signers(i: &Intake) -> u64;
+
+/// Seats with a waiting (undecided) vote, as bits. With `intake_signers` this bounds what a
+/// settle can add, so the reducer knows when contagion (more than f signers in a view) needs one.
+pub fn intake_waiting(i: &Intake) -> u64;
+
+/// Seats whose pooled vote signs this value, as bits.
+pub fn intake_value_signers(i: &Intake, block_hash: &[u8; 32], outcome: &[u8; 32]) -> u64;
