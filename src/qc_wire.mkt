@@ -473,6 +473,91 @@ pub fn verify_commit_admitted(
     verify_admitted(VoteKind::Commit, &cert, expected, &roster, &core_hash, &execution_result)
 }
 
+pub fn verify_commit_with_rows(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    if seat >= roster.seats
+        || !matches_admitted(
+            VoteKind::Commit,
+            &cert,
+            expected,
+            &roster,
+            &core_hash,
+            &execution_result,
+        ) {
+        return false;
+    }
+    let digest = vote_digest(&cert);
+    bls_min_pk::verify_certified_rows(
+        &roster.points,
+        seat,
+        &digests,
+        &signatures,
+        start,
+        count,
+        &cert.bitmap,
+        cert.bitmap_bytes,
+        &digest,
+        &cert.signature,
+    )
+}
+
+pub fn queue_commit_with_rows(
+    batch: &mut bls_min_pk::CertifiedBatch,
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool {
+    if seat >= roster.seats
+        || !matches_admitted(
+            VoteKind::Commit,
+            &cert,
+            expected,
+            &roster,
+            &core_hash,
+            &execution_result,
+        ) {
+        return false;
+    }
+    let digest = vote_digest(&cert);
+    let queued = bls_min_pk::push_certified(
+        &mut batch,
+        seat,
+        &digests,
+        &signatures,
+        start,
+        count,
+        &cert.bitmap,
+        cert.bitmap_bytes,
+        &digest,
+        &cert.signature,
+    );
+    queued
+}
+
+pub fn decide_commits(
+    batch: &bls_min_pk::CertifiedBatch,
+    roster: &AdmittedRoster,
+) -> bls_min_pk::CertifiedDecisions {
+    bls_min_pk::decide_certified(&batch, &roster.points)
+}
+
 pub fn verify_prepare_admitted(
     cert: &Certificate,
     expected: Context,
@@ -554,6 +639,76 @@ fn vote_digest_preserves_full_width_epoch_height_and_view() {
     ];
     let digest = vote_digest(&cert);
     assert digest == expected;
+}
+
+// A certificate is queued only after its subject and seat are checked: a PrepareQC, another
+// epoch's certificate and a proposer seat outside the roster are refused before the batch is
+// touched, so deciding the batch afterwards has nothing to accept.
+#[test]
+fn queued_commits_require_the_subject_and_a_seat_of_the_roster() {
+    let ctx = Context { instance: [0x12u8; 32], epoch: 3, epoch_context: [0x34u8; 32], height: 70 };
+    let roster = AdmittedRoster {
+        context: ctx,
+        seats: 4,
+        keys: [0u8; 1554],
+        points: bls_min_pk::empty_roster(),
+    };
+    let mut cert = Certificate {
+        subject: Qc { kind: VoteKind::Prepare, context: ctx, view: 2 },
+        block_hash: [0x56u8; 32],
+        execution_result: [0x78u8; 32],
+        bitmap: [7u8, 0, 0, 0],
+        bitmap_bytes: 1,
+        signature: [0u8; 96],
+    };
+    let digests = [1u8; 64];
+    let signatures = [0u8; 192];
+    let mut batch = bls_min_pk::new_certified_batch();
+    let prepare = queue_commit_with_rows(
+        &mut batch,
+        &cert,
+        ctx,
+        &roster,
+        &cert.block_hash,
+        &cert.execution_result,
+        0,
+        &digests,
+        &signatures,
+        0,
+        2,
+    );
+    cert.subject.kind = VoteKind::Commit;
+    let mut later = ctx;
+    later.epoch = 4;
+    let other_epoch = queue_commit_with_rows(
+        &mut batch,
+        &cert,
+        later,
+        &roster,
+        &cert.block_hash,
+        &cert.execution_result,
+        0,
+        &digests,
+        &signatures,
+        0,
+        2,
+    );
+    let outside = queue_commit_with_rows(
+        &mut batch,
+        &cert,
+        ctx,
+        &roster,
+        &cert.block_hash,
+        &cert.execution_result,
+        4,
+        &digests,
+        &signatures,
+        0,
+        2,
+    );
+    let decisions = decide_commits(&batch, &roster);
+    assert !prepare && !other_epoch && !outside;
+    assert !decisions.combined && !decisions.valid[0];
 }
 
 #[derive(Copy)]

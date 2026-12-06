@@ -110,6 +110,47 @@ pub fn verify_commit_admitted(
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
 ) -> bool;
+/// Verify a CommitQC using the previously admitted epoch roster together with `count`
+/// signatures by roster seat `seat` over 32-byte digests (`signatures[start + 96 * i ..]` signs
+/// digest i). The decision is exactly verify_commit_admitted and every row verified on its own
+/// under that seat's admitted key; bls_min_pk::verify_certified_rows reaches it with one pairing
+/// product whose weights cover the roster, the rows and the certificate's signers, digest and
+/// signature, and decides each part separately when that product fails.
+pub fn verify_commit_with_rows(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool;
+/// verify_commit_with_rows deferred: check the CommitQC's subject, epoch and exact signer prefix
+/// now and queue its signature with the seat's statements in `batch`. False means the
+/// certificate is refused (its decision is false) or the batch had no room
+/// (bls_min_pk::certified_room, which the caller checks first); nothing was queued.
+pub fn queue_commit_with_rows(
+    batch: &mut bls_min_pk::CertifiedBatch,
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+    seat: usize,
+    digests: &[u8],
+    signatures: &[u8],
+    start: usize,
+    count: usize,
+) -> bool;
+/// Decide every certificate queued under this roster, in queue order (bls_min_pk::decide_certified):
+/// valid[i] is exactly verify_commit_with_rows for the i-th queued block.
+pub fn decide_commits(
+    batch: &bls_min_pk::CertifiedBatch,
+    roster: &AdmittedRoster,
+) -> bls_min_pk::CertifiedDecisions;
 /// Verify a view-bound PrepareQC using the previously admitted epoch roster.
 pub fn verify_prepare_admitted(
     cert: &Certificate,

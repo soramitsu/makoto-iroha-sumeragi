@@ -153,19 +153,20 @@ fn keep_digest(digests: &mut [u8], slot: usize, digest: &[u8; 32]) {
     }
 }
 
-pub fn verify(
+// The table's structure, content digest and commitments under the epoch layout, and the digests
+// of the manifest statement (slot 0) and of each row statement (slot row + 1). The signatures
+// start at `start + 4 + 32 * chunks`.
+fn statements(
     context: Context,
     origin_view: u64,
-    proposer: usize,
     core_hash: &[u8; 32],
     availability_digest: &[u8; 32],
     payload_len: usize,
     layout: DaLayout,
-    keys: &[u8],
-    key_bytes: usize,
     data: &[u8],
     start: usize,
     end: usize,
+    digests: &mut [u8],
 ) -> Option<Manifest> {
     let shape = match geometry(payload_len, layout) {
         Some(g) => g,
@@ -174,7 +175,11 @@ pub fn verify(
         }
     };
     let count = shape.chunks;
-    if count > 1024 || start > end || end > data.len() || end - start != 100 + 128 * count {
+    if count > 1024
+        || digests.len() < 32 * (count + 1)
+        || start > end
+        || end > data.len()
+        || end - start != 100 + 128 * count {
         return None;
     }
     if data[start] != 0
@@ -183,34 +188,13 @@ pub fn verify(
         || data[start + 3] != (count & 255) as u8 {
         return None;
     }
-    let authority = match sumeragi::global_authority_prefix(context, &keys, key_bytes) {
-        Some(a) => a,
-        None => {
-            return None;
-        }
-    };
-    if proposer >= sumeragi::seats(authority) {
-        return None;
-    }
     let content_size = 4 + 32 * count;
     let same = content_matches(&data, start, content_size, &availability_digest);
     if !same {
         return None;
     }
-    let mut author = [0u8; 48];
-    let mut i: usize = 0;
-    while i < 48
-        invariant i <= 48
-        decreases 48 - i
-    {
-        author[i] = keys[6 + 50 * proposer + i];
-        i += 1;
-    }
     let prefix = statement(context, origin_view, &core_hash, &availability_digest, 0);
     let digest = sha2::digest(&prefix);
-    let signatures = start + content_size;
-    // The manifest signature and one signature per row, all by the proposer.
-    let mut digests = [0u8; 32800];
     keep_digest(&mut digests, 0, &digest);
     let row_prefix = statement(context, origin_view, &core_hash, &availability_digest, 1);
     let mut m = Manifest {
@@ -231,7 +215,7 @@ pub fn verify(
             }
         };
         let mut suffix = [0u8; 40];
-        i = 0;
+        let mut i: usize = 0;
         while i < 4
             invariant i <= 4
             decreases 4 - i
@@ -259,10 +243,205 @@ pub fn verify(
         keep_digest(&mut digests, row + 1, &message);
         row += 1;
     }
+    Some(m)
+}
+
+pub fn verify(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Manifest> {
+    let authority = match sumeragi::global_authority_prefix(context, &keys, key_bytes) {
+        Some(a) => a,
+        None => {
+            return None;
+        }
+    };
+    if proposer >= sumeragi::seats(authority) {
+        return None;
+    }
+    // The manifest signature and one signature per row, all by the proposer.
+    let mut digests = [0u8; 32800];
+    let prepared = statements(
+        context,
+        origin_view,
+        &core_hash,
+        &availability_digest,
+        payload_len,
+        layout,
+        &data,
+        start,
+        end,
+        &mut digests,
+    );
+    let m = match prepared {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut author = [0u8; 48];
+    let mut i: usize = 0;
+    while i < 48
+        invariant i <= 48
+        decreases 48 - i
+    {
+        author[i] = keys[6 + 50 * proposer + i];
+        i += 1;
+    }
+    let signatures = start + 4 + 32 * m.chunks;
     // Every signature is admitted and verified as Rust verifies each on its own; the
     // library checks them together with transcript-derived weights.
-    let signed = bls_min_pk::verify_same_key(&author, &digests, &data, signatures, count + 1);
+    let signed = bls_min_pk::verify_same_key(&author, &digests, &data, signatures, m.chunks + 1);
     if !signed {
+        return None;
+    }
+    Some(m)
+}
+
+pub fn verify_with_commit(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    roster: &qc_wire::AdmittedRoster,
+    certificate: &qc_wire::Certificate,
+    execution_result: &[u8; 32],
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Manifest> {
+    let authority = match sumeragi::global_authority_prefix(context, &keys, key_bytes) {
+        Some(a) => a,
+        None => {
+            return None;
+        }
+    };
+    // The admitted roster holds exactly these keys, so its seat `proposer` is the author.
+    if proposer >= sumeragi::seats(authority)
+        || !qc_wire::roster_matches(&roster, context, &keys, key_bytes) {
+        return None;
+    }
+    let mut digests = [0u8; 32800];
+    let prepared = statements(
+        context,
+        origin_view,
+        &core_hash,
+        &availability_digest,
+        payload_len,
+        layout,
+        &data,
+        start,
+        end,
+        &mut digests,
+    );
+    let m = match prepared {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let signatures = start + 4 + 32 * m.chunks;
+    let signed = qc_wire::verify_commit_with_rows(
+        &certificate,
+        context,
+        &roster,
+        &core_hash,
+        &execution_result,
+        proposer,
+        &digests,
+        &data,
+        signatures,
+        m.chunks + 1,
+    );
+    if !signed {
+        return None;
+    }
+    Some(m)
+}
+
+pub fn queue_with_commit(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    roster: &qc_wire::AdmittedRoster,
+    certificate: &qc_wire::Certificate,
+    execution_result: &[u8; 32],
+    data: &[u8],
+    start: usize,
+    end: usize,
+    batch: &mut bls_min_pk::CertifiedBatch,
+    full: &mut bool,
+) -> Option<Manifest> {
+    full = false;
+    let authority = match sumeragi::global_authority_prefix(context, &keys, key_bytes) {
+        Some(a) => a,
+        None => {
+            return None;
+        }
+    };
+    if proposer >= sumeragi::seats(authority)
+        || !qc_wire::roster_matches(&roster, context, &keys, key_bytes) {
+        return None;
+    }
+    let mut digests = [0u8; 32800];
+    let prepared = statements(
+        context,
+        origin_view,
+        &core_hash,
+        &availability_digest,
+        payload_len,
+        layout,
+        &data,
+        start,
+        end,
+        &mut digests,
+    );
+    let m = match prepared {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if !bls_min_pk::certified_room(&batch, m.chunks + 2) {
+        full = true;
+        return None;
+    }
+    let signatures = start + 4 + 32 * m.chunks;
+    let queued = qc_wire::queue_commit_with_rows(
+        &mut batch,
+        &certificate,
+        context,
+        &roster,
+        &core_hash,
+        &execution_result,
+        proposer,
+        &digests,
+        &data,
+        signatures,
+        m.chunks + 1,
+    );
+    if !queued {
         return None;
     }
     Some(m)

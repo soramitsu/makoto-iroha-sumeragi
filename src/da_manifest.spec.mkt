@@ -47,5 +47,58 @@ pub fn verify(
     end: usize,
 ) -> Option<Manifest>;
 
+/// verify, with the commit certificate of the same block decided together with the
+/// availability signatures: the decision is exactly that of
+/// qc_wire::verify_commit_admitted(certificate, context, roster, core_hash, execution_result)
+/// and of verify with the same arguments. The roster must hold exactly `keys[..key_bytes]` for
+/// this context (qc_wire::roster_matches); its seat `proposer` is then the author whose admitted
+/// key verifies the 1 + chunks statements. qc_wire::verify_commit_with_rows checks the
+/// certificate and the statements with one pairing product whose weights cover the roster, every
+/// statement digest and signature, and the certificate's signers, digest and signature (the
+/// certificate keeps weight one), and decides each part on its own when that product fails.
+pub fn verify_with_commit(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    roster: &qc_wire::AdmittedRoster,
+    certificate: &qc_wire::Certificate,
+    execution_result: &[u8; 32],
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<Manifest>;
+
+/// verify_with_commit with the pairing decision deferred: every other check runs now, and the
+/// certificate with the 1 + chunks statements is queued in `batch` for
+/// qc_wire::decide_commits under the same roster. The manifest may be used only once that
+/// decision accepts this block. None with `full` set means the batch had no room and nothing was
+/// checked against it: decide the batch and call again. None with `full` clear means the block
+/// is refused.
+pub fn queue_with_commit(
+    context: Context,
+    origin_view: u64,
+    proposer: usize,
+    core_hash: &[u8; 32],
+    availability_digest: &[u8; 32],
+    payload_len: usize,
+    layout: DaLayout,
+    keys: &[u8],
+    key_bytes: usize,
+    roster: &qc_wire::AdmittedRoster,
+    certificate: &qc_wire::Certificate,
+    execution_result: &[u8; 32],
+    data: &[u8],
+    start: usize,
+    end: usize,
+    batch: &mut bls_min_pk::CertifiedBatch,
+    full: &mut bool,
+) -> Option<Manifest>;
+
 pub fn row_length(m: &Manifest, index: usize) -> Option<usize>;
 pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>;
