@@ -71,8 +71,20 @@ pub fn initial(
     key_bytes: usize,
     leader_seed: [u8; 32],
 ) -> Option<Round> {
-    if context.epoch != 0
-        || context.height != 2
+    if context.epoch != 0 || context.height != 2 {
+        return None;
+    }
+    epoch_round(context, &admitted, &keys, key_bytes, leader_seed)
+}
+
+pub fn epoch_round(
+    context: Context,
+    admitted: &AdmittedRoster,
+    keys: &[u8],
+    key_bytes: usize,
+    leader_seed: [u8; 32],
+) -> Option<Round> {
+    if context.height < 2
         || leader_seed == [0u8; 32]
         || key_bytes < 4
         || !qc_wire::roster_matches(&admitted, context, &keys, key_bytes) {
@@ -104,14 +116,16 @@ pub fn initial(
     }
     let seed = finish(&t);
     let perm = shuffle(&seed, seats);
-    let quorum = sumeragi::quorum(seats);
-    let mut mask = 0u32;
-    let mut i: usize = 0;
-    while i < quorum
-        decreases quorum - i
-    {
-        mask |= 1u32 << (perm[(2 + i) % seats] as u32);
-        i += 1;
-    }
-    Some(Round { seats: seats, permutation: perm, leader: perm[2] as usize, set_a: mask })
+    let roles = match round_parent::roles(&perm, seats, context.height, 0, 0) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(Round {
+        seats: seats,
+        permutation: perm,
+        leader: roles.leader as usize,
+        set_a: roles.set_a,
+    })
 }

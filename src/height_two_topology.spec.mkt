@@ -19,3 +19,14 @@ pub fn initial(
     key_bytes: usize,
     leader_seed: [u8; 32],
 ) -> Option<Round>;
+
+/// Opening view with an empty demotion set at an authenticated Global height.
+/// The caller must authenticate the epoch's complete admitted roster and exact
+/// leader seed against the incumbent-authorized context before invoking this function.
+pub fn epoch_round(
+    context: Context,
+    admitted: &AdmittedRoster,
+    keys: &[u8],
+    key_bytes: usize,
+    leader_seed: [u8; 32],
+) -> Option<Round>;
