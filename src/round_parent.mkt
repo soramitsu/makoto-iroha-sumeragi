@@ -1,0 +1,144 @@
+fn feed(s: &mut blake2::Stream, data: &[u8], n: usize) {
+    let ok = blake2::update(&mut s, &data, 0, n);
+    assert ok;
+}
+fn word(s: &mut blake2::Stream, value: u64, n: usize)
+    requires n <= 8
+{
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let b = ((value >> (((n - i - 1) * 8) as u32)) & 255) as u8;
+        let ok = blake2::push(&mut s, b);
+        assert ok;
+        i += 1;
+    }
+}
+fn marked(s: &blake2::Stream) -> [u8; 32] {
+    let mut h = blake2::finish(&s);
+    h[31] |= 1;
+    h
+}
+
+fn set_a(permutation: &[u8; 31], seats: usize, first: usize) -> u32
+    requires 4 <= seats && seats <= 31 && first < seats
+{
+    let q = sumeragi::quorum(seats);
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < q
+        decreases q - i
+    {
+        mask |= 1u32 << (permutation[(first + i) % seats] as u32);
+        i += 1;
+    }
+    mask
+}
+
+// A local parent CommitQC promotes the next round exactly when Set B supplied a vote.
+fn stage(signers: u32, previous: u32) -> u8
+    ensures result <= 1
+    ensures (result == 1) == ((signers & previous) != signers)
+{
+    if (signers & previous) != signers { 1 } else { 0 }
+}
+
+pub fn successor(
+    permutation: &[u8; 31],
+    seats: usize,
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    local_qc: &Certificate,
+) -> Option<Opening> {
+    if parent.height != 2 || parent.epoch != 0 || !sumeragi::global_size(seats) {
+        return None;
+    }
+    if qc_wire::roster_key(&admitted, (seats - 1) as u32) == None
+        || qc_wire::roster_key(&admitted, seats as u32) != None {
+        return None;
+    }
+    let mut all = 0u32;
+    let mut i: usize = 0;
+    while i < seats
+        decreases seats - i
+    {
+        let seat = permutation[i] as usize;
+        if seat >= seats {
+            return None;
+        }
+        let bit = 1u32 << (seat as u32);
+        if (all & bit) != 0 {
+            return None;
+        }
+        all |= bit;
+        i += 1;
+    }
+    if !qc_wire::verify_commit_admitted(&local_qc, parent, &admitted, &block, &result_hash) {
+        return None;
+    }
+    let parent_first = (2 + ((local_qc.subject.view % (seats as u64)) as usize)) % seats;
+    let previous = set_a(&permutation, seats, parent_first);
+    let active = set_a(&permutation, seats, 3);
+    let mut signers = 0u32;
+    i = 0;
+    while i < local_qc.bitmap_bytes
+        decreases local_qc.bitmap_bytes - i
+    {
+        signers |= (local_qc.bitmap[i] as u32) << ((8 * i) as u32);
+        i += 1;
+    }
+    let selected = stage(signers, previous);
+    Some(Opening {
+        leader: permutation[3] as usize,
+        set_a: active,
+        stage: selected,
+        eligible_mask: if selected == 1 { all } else { active },
+    })
+}
+
+pub fn attachment(
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    has_justify: bool,
+    attached: Option<Certificate>,
+) -> Option<[u8; 32]> {
+    if has_justify || parent.height != 2 || parent.epoch != 0 {
+        return None;
+    }
+    let qc = match attached {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if !qc_wire::verify_commit_admitted(&qc, parent, &admitted, &block, &result_hash) {
+        return None;
+    }
+    let mut s = blake2::start();
+    let tag = b"sumeragi/qc";
+    feed(&mut s, &tag, tag.len());
+    word(&mut s, 3, 1);
+    feed(&mut s, &parent.instance, 32);
+    word(&mut s, parent.epoch, 8);
+    feed(&mut s, &parent.epoch_context, 32);
+    word(&mut s, parent.height, 8);
+    word(&mut s, qc.subject.view, 8);
+    feed(&mut s, &block, 32);
+    feed(&mut s, &result_hash, 32);
+    word(&mut s, qc.bitmap_bytes as u64, 4);
+    feed(&mut s, &qc.bitmap, qc.bitmap_bytes);
+    feed(&mut s, &qc.signature, 96);
+    let id = marked(&s);
+    let mut a = blake2::start();
+    let name = b"sumeragi/attach";
+    feed(&mut a, &name, name.len());
+    let options = [0u8, 1];
+    feed(&mut a, &options, 2);
+    feed(&mut a, &id, 32);
+    Some(marked(&a))
+}

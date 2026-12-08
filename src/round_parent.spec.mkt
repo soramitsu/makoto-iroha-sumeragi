@@ -1,0 +1,37 @@
+use qc_wire::Certificate;
+use qc_wire::AdmittedRoster;
+use sumeragi::Context;
+
+/// Initial stage and permitted canonical seats in the height-three opening view.
+#[derive(Copy)]
+pub struct Opening {
+    pub leader: usize,
+    pub set_a: u32,
+    pub eligible_mask: u32,
+    pub stage: u8,
+}
+
+/// The supplied epoch permutation must come from the authenticated genesis epoch.
+/// Verify the locally held H2 CommitQC for the stored tuple. The parent voting set
+/// uses the certificate's actual view. Every member can vote at stage one.
+pub fn successor(
+    permutation: &[u8; 31],
+    seats: usize,
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    local_qc: &Certificate,
+) -> Option<Opening>;
+
+/// View-zero proposal attachments are None for the justify TC and Some for the
+/// exact independently reverified parent CommitQC. Compute the signed attachment
+/// digest from the attached QC, which may differ from the locally held quorum.
+pub fn attachment(
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    has_justify: bool,
+    attached: Option<Certificate>,
+) -> Option<[u8; 32]>;
