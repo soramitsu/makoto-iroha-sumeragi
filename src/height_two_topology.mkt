@@ -1,0 +1,117 @@
+fn finish(state: &blake2::Stream) -> [u8; 32] {
+    let mut digest = blake2::finish(&state);
+    digest[31] |= 1;
+    digest
+}
+
+fn big_endian(value: u64) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out[7 - i] = ((value >> ((8 * i) as u32)) & 255) as u8;
+        i += 1;
+    }
+    out
+}
+
+// Each PRF draw selects a live position before the last remaining slot replaces it.
+fn remaining_slot(word: u64, remaining: usize) -> usize
+    requires 0 < remaining && remaining <= 31
+    ensures result < remaining
+    ensures result == (word % (remaining as u64)) as usize
+{
+    (word % (remaining as u64)) as usize
+}
+
+fn shuffle(seed: &[u8; 32], seats: usize) -> [u8; 31]
+    requires seats > 0 && seats <= 31
+{
+    let mut available = [0u8; 31];
+    let mut out = [0u8; 31];
+    let mut i: usize = 0;
+    while i < seats
+        decreases seats - i
+    {
+        available[i] = i as u8;
+        i += 1;
+    }
+    i = 0;
+    while i < seats
+        decreases seats - i
+    {
+        let mut h = blake2::start();
+        let a = blake2::update(&mut h, &seed, 0, 32);
+        let counter = big_endian(i as u64);
+        let b = blake2::update(&mut h, &counter, 0, 8);
+        assert a && b;
+        let digest = finish(&h);
+        let mut word = 0u64;
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            word = (word << 8) | (digest[j] as u64);
+            j += 1;
+        }
+        let remaining = seats - i;
+        let chosen = remaining_slot(word, remaining);
+        out[i] = available[chosen];
+        available[chosen] = available[remaining - 1];
+        i += 1;
+    }
+    out
+}
+
+pub fn initial(
+    context: Context,
+    admitted: &AdmittedRoster,
+    keys: &[u8],
+    key_bytes: usize,
+    leader_seed: [u8; 32],
+) -> Option<Round> {
+    if context.epoch != 0
+        || context.height != 2
+        || leader_seed == [0u8; 32]
+        || key_bytes < 4
+        || !qc_wire::roster_matches(&admitted, context, &keys, key_bytes) {
+        return None;
+    }
+    let seats = (key_bytes - 4) / 50;
+    if !sumeragi::global_size(seats) {
+        return None;
+    }
+    let mut c = blake2::start();
+    let committee_tag = b"sumeragi/committee";
+    let a = blake2::update(&mut c, &committee_tag, 0, committee_tag.len());
+    let b = blake2::update(&mut c, &keys, 0, key_bytes);
+    if !a || !b {
+        return None;
+    }
+    let committee = finish(&c);
+    let mut t = blake2::start();
+    let tag = b"sumeragi/topology";
+    let epoch = big_endian(context.epoch);
+    let a = blake2::update(&mut t, &tag, 0, tag.len());
+    let b = blake2::update(&mut t, &context.instance, 0, 32);
+    let c = blake2::update(&mut t, &epoch, 0, 8);
+    let d = blake2::update(&mut t, &context.epoch_context, 0, 32);
+    let e = blake2::update(&mut t, &leader_seed, 0, 32);
+    let f = blake2::update(&mut t, &committee, 0, 32);
+    if !a || !b || !c || !d || !e || !f {
+        return None;
+    }
+    let seed = finish(&t);
+    let perm = shuffle(&seed, seats);
+    let quorum = sumeragi::quorum(seats);
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < quorum
+        decreases quorum - i
+    {
+        mask |= 1u32 << (perm[(2 + i) % seats] as u32);
+        i += 1;
+    }
+    Some(Round { seats: seats, permutation: perm, leader: perm[2] as usize, set_a: mask })
+}

@@ -1,0 +1,21 @@
+use sumeragi::Context;
+use qc_wire::AdmittedRoster;
+
+/// Global round (2,0). Slots and masks use the canonical admitted roster indices.
+#[derive(Copy)]
+pub struct Round {
+    pub seats: usize,
+    pub permutation: [u8; 31],
+    pub leader: usize,
+    pub set_a: u32,
+}
+
+/// Genesis is height one. The committed-header demotion window for height two is empty.
+/// The caller authenticates the original epoch leader seed together with its context ID.
+pub fn initial(
+    context: Context,
+    admitted: &AdmittedRoster,
+    keys: &[u8],
+    key_bytes: usize,
+    leader_seed: [u8; 32],
+) -> Option<Round>;
