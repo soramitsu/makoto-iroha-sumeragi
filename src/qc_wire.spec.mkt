@@ -311,3 +311,25 @@ pub fn read_anchored_record(
 /// Hash the actual whole CommitQC as the sole parent attachment of a fresh proposal.
 /// Verification against the committed tip and its committee is the caller's responsibility.
 pub fn commit_attachment_digest(qc: &Certificate) -> Option<[u8; 32]>;
+
+/// The checksummed envelope's claimed height is a selector. The complete active
+/// key record and its certified links must be verified independently before signing.
+pub fn record_height(data: &[u8], used: usize) -> Option<u64>;
+/// Resolve a canonical key in the actual historical committee. It can occupy
+/// a different seat in a different authenticated epoch.
+pub fn key_seat(roster: &AdmittedRoster, key: &[u8; 48]) -> Option<u32>;
+/// Verify the opening record with the scheduled committees of the current
+/// and preceding heights. All local and parent values come from verified history.
+pub fn read_scheduled_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    parent: Option<Certificate>,
+    parent_roster: &AdmittedRoster,
+) -> Option<PrepareRecord>;

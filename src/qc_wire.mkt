@@ -1355,11 +1355,10 @@ pub fn anchored_record(
 ) -> Option<usize> {
     match parent {
         Some(cert) => {
-            if ctx.height != 3
-                || ctx.epoch != 0
+            if ctx.height < 3
                 || cert.subject.kind != VoteKind::Commit
-                || cert.subject.context.height != 2
-                || !same_epoch(ctx, cert.subject.context) {
+                || cert.subject.context.height != ctx.height - 1
+                || ctx.instance != cert.subject.context.instance {
                 return None;
             }
         }
@@ -1529,6 +1528,33 @@ pub fn read_anchored_record(
     lock: Option<Certificate>,
     parent: Option<Certificate>,
 ) -> Option<PrepareRecord> {
+    read_scheduled_record(
+        &data,
+        used,
+        ctx,
+        &roster,
+        seat,
+        &block,
+        &execution,
+        proposal,
+        lock,
+        parent,
+        &roster,
+    )
+}
+pub fn read_scheduled_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    parent: Option<Certificate>,
+    parent_roster: &AdmittedRoster,
+) -> Option<PrepareRecord> {
     match lock {
         Some(cert) => {
             if !verify_prepare_admitted(&cert, ctx, 0, &roster, &block, &execution) {
@@ -1622,7 +1648,7 @@ pub fn read_anchored_record(
             if !verify_commit_admitted(
                 &cert,
                 cert.subject.context,
-                &roster,
+                &parent_roster,
                 &cert.block_hash,
                 &cert.execution_result,
             ) {
@@ -1950,7 +1976,9 @@ fn first_successor_reservation_matches_stock_h2_commit() {
     assert digest
         == b"\x84\x49\xf9\x3f\xf0\xaf\xc3\x67\xac\x65\x2d\x9d\x74\xe2\x20\x7b\x12\x6b\xb1\xa2\x0c\x2d\x83\x34\x47\x20\x5c\x8c\x7a\x3f\x7a\xed";
     let retained = record_parent(&out, 662);
-    assert retained == Some(parent);
+    let observed = record_height(&out, 662);
+    let shortened = record_height(&out, 631);
+    assert retained == Some(parent) && observed == Some(3) && shortened == None;
     let absent = anchored_record(
         ctx,
         &key,
@@ -1977,4 +2005,46 @@ fn first_successor_reservation_matches_stock_h2_commit() {
         &mut out,
     );
     assert invalid == None;
+}
+
+pub fn record_height(data: &[u8], used: usize) -> Option<u64> {
+    let mut fields = match current_envelope(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let a = field(&data, &mut fields);
+    let b = field(&data, &mut fields);
+    let c = field(&data, &mut fields);
+    let height = word(&data, &mut fields, 8);
+    if fields.failed || height == 0 { None } else { Some(height) }
+}
+pub fn key_seat(roster: &AdmittedRoster, key: &[u8; 48]) -> Option<u32> {
+    let mut i: usize = 0;
+    while i < roster.seats
+        decreases roster.seats - i
+    {
+        let candidate = match roster_key(&roster, i as u32) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let mut same = true;
+        let mut j: usize = 0;
+        while j < 48
+            decreases 48 - j
+        {
+            if candidate[j] != key[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return Some(i as u32);
+        }
+        i += 1;
+    }
+    None
 }
