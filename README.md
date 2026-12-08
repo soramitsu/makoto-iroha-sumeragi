@@ -181,3 +181,7 @@ iroha_sumeragi = { path = "../iroha_sumeragi" }
 ## License
 
 [Apache License 2.0](LICENSE).
+
+## Recovering a persisted initial Commit lock
+
+`qc_wire::recover_initial_lock` accepts the current stock SafetyRecordEnvelope at Global height two and view zero. It checks the protocol identities, checksum, scheduled key and epoch, successful local Prepare signature, and the exact PrepareQC retained in the lock. This recovery path requires that seat in the PrepareQC and empty parent, proposal, timeout and high-TC entries. A lock containing the local seat either includes a set-A member or supplies the set-B vote that raises the recovered stage. The caller authenticates the active store, committed genesis tip, durable body and worker-owned execution before signing a Commit. The wire encoder and individual verifier allow direct comparison with the vote emitted by Rust on restart.

@@ -163,3 +163,25 @@ pub fn form_votes(pool: &VotePool) -> Option<Certificate>;
 
 /// Encode a Global certificate with a 1..4-byte bitmap as a compact Norito root.
 pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize>;
+
+/// Authenticate the canonical first post-genesis SafetyRecordEnvelope for recovery
+/// at Global height two, view zero. Require an exact successful local Prepare,
+/// its seat in the retained PrepareQC, absent timeout, proposal and parent entries,
+/// and a lock matching the expected independently executed block and result.
+/// The bytes must come from the active key's current durable record.
+pub fn recover_initial_lock(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+) -> Option<Certificate>;
+
+/// Authenticate one individual vote for its exact subject under the assigned seat.
+pub fn verify_vote_admitted(vote: &SignedVote, roster: &AdmittedRoster) -> bool;
+pub fn encode_vote_frame(vote: &SignedVote, out: &mut [u8]) -> Option<usize>;
+
+/// Original compressed public key of an authenticated seat.
+pub fn roster_key(roster: &AdmittedRoster, seat: u32) -> Option<[u8; 48]>;

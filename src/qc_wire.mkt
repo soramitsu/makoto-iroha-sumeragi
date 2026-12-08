@@ -985,18 +985,8 @@ pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
     if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
         return None;
     }
-    let ctx = cert.subject.context;
     let mut w = encoder::start(Layout::Compact, 1);
-    encode_word(&mut w, &mut out, 4, if cert.subject.kind == VoteKind::Prepare { 0 } else { 1 });
-    encode_wrapped(&mut w, &mut out, &ctx.instance);
-    let epoch = encoder::begin_field(&mut w, &mut out);
-    encode_word(&mut w, &mut out, 8, ctx.epoch);
-    encode_wrapped(&mut w, &mut out, &ctx.epoch_context);
-    encoder::finish_field(&mut w, &mut out, epoch);
-    encode_word(&mut w, &mut out, 8, ctx.height);
-    encode_word(&mut w, &mut out, 8, cert.subject.view);
-    encode_wrapped(&mut w, &mut out, &cert.block_hash);
-    encode_wrapped(&mut w, &mut out, &cert.execution_result);
+    encode_subject(&mut w, &mut out, cert.subject, &cert.block_hash, &cert.execution_result);
     let bitmap = encoder::begin_field(&mut w, &mut out);
     let vec = encoder::begin_field(&mut w, &mut out);
     encoder::write_count(&mut w, &mut out, cert.bitmap_bytes as u64);
@@ -1037,4 +1027,240 @@ fn canonical_certificate_round_trip_and_distinct_vote_schema() {
     let restored = decode_frame(&wire, used);
     let vote = decode_vote_frame(&wire, used);
     assert restored == Some(cert) && vote == None;
+}
+
+fn encode_subject(
+    w: &mut encoder::Writer,
+    out: &mut [u8],
+    subject: Qc,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+) {
+    let ctx = subject.context;
+    encode_word(&mut w, &mut out, 4, if subject.kind == VoteKind::Prepare { 0 } else { 1 });
+    encode_wrapped(&mut w, &mut out, &ctx.instance);
+    let epoch = encoder::begin_field(&mut w, &mut out);
+    encode_word(&mut w, &mut out, 8, ctx.epoch);
+    encode_wrapped(&mut w, &mut out, &ctx.epoch_context);
+    encoder::finish_field(&mut w, &mut out, epoch);
+    encode_word(&mut w, &mut out, 8, ctx.height);
+    encode_word(&mut w, &mut out, 8, subject.view);
+    encode_wrapped(&mut w, &mut out, &block);
+    encode_wrapped(&mut w, &mut out, &execution);
+}
+
+pub fn encode_vote_frame(vote: &SignedVote, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 1);
+    encode_subject(&mut w, &mut out, vote.subject, &vote.block_hash, &vote.execution_result);
+    encode_word(&mut w, &mut out, 4, vote.signer as u64);
+    encode_wrapped(&mut w, &mut out, &vote.signature);
+    let name = b"iroha_sumeragi::Vote";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}
+
+pub fn verify_vote_admitted(vote: &SignedVote, roster: &AdmittedRoster) -> bool {
+    let seat = vote.signer as usize;
+    if !same_epoch(roster.context, vote.subject.context) || seat >= roster.seats || seat >= 31 {
+        return false;
+    }
+    let cert = blank_certificate(vote.subject, vote.block_hash, vote.execution_result);
+    let digest = vote_digest(&cert);
+    let mut selected = [0u8; 4];
+    selected[seat / 8] = 1u8 << ((seat % 8) as u32);
+    bls_min_pk::verify_selected(
+        &roster.points,
+        &selected,
+        (roster.seats + 7) / 8,
+        &digest,
+        &vote.signature,
+    )
+}
+
+fn bare_some(data: &[u8], record: &mut Cursor) -> Cursor {
+    let opt = field(&data, &mut record);
+    let failed = Cursor { at: 0, end: 0, failed: true };
+    if record.failed {
+        return failed;
+    }
+    match payload::read_option(&data, opt.start, opt.end, Layout::Compact) {
+        Some(v) => if v.tag == 1 && v.end == opt.end {
+            Cursor { at: v.start, end: v.end, failed: false }
+        } else {
+            failed
+        },
+        None => failed,
+    }
+}
+
+fn no_entry(data: &[u8], record: &mut Cursor) -> bool {
+    let s = field(&data, &mut record);
+    !record.failed && s.end - s.start == 1 && data[s.start] == 0
+}
+
+fn current_envelope(data: &[u8], used: usize) -> Option<Cursor> {
+    if used < 72 || used > data.len() || used > 4096 {
+        return None;
+    }
+    let end = used - 32;
+    let checksum = iroha_hash::hash_prefix(&data, end);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if checksum[i] != data[end + i] {
+            return None;
+        }
+        i += 1;
+    }
+    let name = b"iroha_sumeragi::SafetyRecordEnvelope";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, end, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.start != 40 || f.layout != Layout::Compact {
+        return None;
+    }
+    let mut outer = Cursor { at: f.start, end: end, failed: false };
+    let suite = hash32(&data, &mut outer);
+    let contract = hash32(&data, &mut outer);
+    let span = field(&data, &mut outer);
+    let suite_tag = b"sumeragi/safety/signature-suite/v1\x00SHA-256(preimage)\x00BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\x00consensus-and-rs16-allowlist/v1";
+    let result_tag = b"sumeragi/safety/certified-result/v1\x00SHA-256(RESULT_TAG||SccpFinalityHeaderV1||H_iroha(RESULT_BODY_TAG||ExecutionResultCommitment))";
+    if outer.failed
+        || outer.at != outer.end
+        || suite != iroha_hash::hash_prefix(&suite_tag, suite_tag.len())
+        || contract != iroha_hash::hash_prefix(&result_tag, result_tag.len()) {
+        return None;
+    }
+    Some(Cursor { at: span.start, end: span.end, failed: false })
+}
+
+pub fn recover_initial_lock(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+) -> Option<Certificate> {
+    let index = seat as usize;
+    if ctx.height != 2 || !same_epoch(ctx, roster.context) || index >= roster.seats || index >= 31 {
+        return None;
+    }
+    let mut record = match current_envelope(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let instance = hash32(&data, &mut record);
+    let epoch = field(&data, &mut record);
+    let mut id = Cursor { at: epoch.start, end: epoch.end, failed: record.failed };
+    let number = word(&data, &mut id, 8);
+    let context = hash32(&data, &mut id);
+    let key = wrapped(&data, &mut record);
+    let count = match payload::read_count(&data, key.start, key.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let height = word(&data, &mut record, 8);
+    if record.failed
+        || id.failed
+        || id.at != id.end
+        || ctx.instance != instance
+        || ctx.epoch != number
+        || ctx.epoch_context != context
+        || height != ctx.height
+        || count.value != 48
+        || key.end - count.next != 48 {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        if data[count.next + i] != roster.keys[6 + index * 50 + i] {
+            return None;
+        }
+        i += 1;
+    }
+    let parent_none = no_entry(&data, &mut record);
+    let proposal_none = no_entry(&data, &mut record);
+    let proposal_sig_none = no_entry(&data, &mut record);
+    let mut prepare = bare_some(&data, &mut record);
+    let view = word(&data, &mut prepare, 8);
+    let bh = hash32(&data, &mut prepare);
+    let r = hash32(&data, &mut prepare);
+    let mut signed = bare_some(&data, &mut record);
+    let sig_span = field(&data, &mut signed);
+    let timeout_none = no_entry(&data, &mut record);
+    let lock = bare_some(&data, &mut record);
+    let tc_none = no_entry(&data, &mut record);
+    if record.failed
+        || record.at != record.end
+        || !parent_none
+        || !proposal_none
+        || !proposal_sig_none
+        || !timeout_none
+        || !tc_none
+        || prepare.failed
+        || prepare.at != prepare.end
+        || view != 0
+        || bh != block
+        || r != execution
+        || signed.failed
+        || signed.at != signed.end
+        || sig_span.end - sig_span.start != 96
+        || lock.failed {
+        return None;
+    }
+    let qc = match decode(&data, lock.at, lock.end) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if !sumeragi::signer_bit(&qc.bitmap, seat)
+        || !verify_prepare_admitted(&qc, ctx, 0, &roster, &block, &execution) {
+        return None;
+    }
+    let mut sig = [0u8; 96];
+    i = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        sig[i] = data[sig_span.start + i];
+        i += 1;
+    }
+    let vote = SignedVote {
+        subject: qc.subject,
+        block_hash: bh,
+        execution_result: r,
+        signer: seat,
+        signature: sig,
+    };
+    if verify_vote_admitted(&vote, &roster) { Some(qc) } else { None }
+}
+
+pub fn roster_key(roster: &AdmittedRoster, seat: u32) -> Option<[u8; 48]> {
+    let index = seat as usize;
+    if index >= roster.seats || index >= 31 {
+        return None;
+    }
+    let mut key = [0u8; 48];
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        key[i] = roster.keys[6 + index * 50 + i];
+        i += 1;
+    }
+    Some(key)
 }
