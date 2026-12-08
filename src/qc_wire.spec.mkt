@@ -220,3 +220,34 @@ pub fn read_initial_prepare(
     block: &[u8; 32],
     execution: &[u8; 32],
 ) -> Option<PrepareRecord>;
+
+/// Encode this slot's complete H2 record. Preserve the original elected leader's
+/// proposal and successful signature, and any authenticated initial PrepareQC.
+pub fn round_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Compare the complete durable envelope with the original proposal signature from the
+/// checked worker, if this seat is the leader. Verify both the stored successful Prepare
+/// and the entire provided current lock against this exact block, result, roster and view.
+pub fn read_round_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+) -> Option<PrepareRecord>;
+
+/// Extract a candidate lock from the on-disk record for subsequent read_round_record verification.
+pub fn record_lock(data: &[u8], used: usize) -> Option<Certificate>;

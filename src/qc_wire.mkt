@@ -981,11 +981,7 @@ fn encode_wrapped(w: &mut encoder::Writer, out: &mut [u8], bytes: &[u8]) {
     encoder::finish_field(&mut w, &mut out, m);
 }
 
-pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
-    if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
-        return None;
-    }
-    let mut w = encoder::start(Layout::Compact, 1);
+fn encode_certificate(w: &mut encoder::Writer, out: &mut [u8], cert: &Certificate) {
     encode_subject(&mut w, &mut out, cert.subject, &cert.block_hash, &cert.execution_result);
     let bitmap = encoder::begin_field(&mut w, &mut out);
     let vec = encoder::begin_field(&mut w, &mut out);
@@ -1000,6 +996,14 @@ pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
     encoder::finish_field(&mut w, &mut out, vec);
     encoder::finish_field(&mut w, &mut out, bitmap);
     encode_wrapped(&mut w, &mut out, &cert.signature);
+}
+
+pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
+    if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
+        return None;
+    }
+    let mut w = encoder::start(Layout::Compact, 1);
+    encode_certificate(&mut w, &mut out, &cert);
     let name = b"iroha_sumeragi::Qc";
     let schema = sha256::schema_hash(&name);
     encoder::seal(&w, &mut out, &schema)
@@ -1277,12 +1281,32 @@ fn empty_option(w: &mut encoder::Writer, out: &mut [u8]) {
     encoder::write_field(&mut w, &mut out, &none);
 }
 
+fn encode_share(w: &mut encoder::Writer, out: &mut [u8], share: &[u8; 96]) {
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 1, 1);
+    encode_wrapped(&mut w, &mut out, &share);
+    encoder::finish_field(&mut w, &mut out, outer);
+}
+
 pub fn initial_record(
     ctx: Context,
     key: &[u8; 48],
     block: &[u8; 32],
     execution: &[u8; 32],
     record: &PrepareRecord,
+    out: &mut [u8],
+) -> Option<usize> {
+    round_record(ctx, &key, &block, &execution, &record, None, None, &mut out)
+}
+
+pub fn round_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
     out: &mut [u8],
 ) -> Option<usize> {
     if ctx.height != 2 {
@@ -1306,8 +1330,23 @@ pub fn initial_record(
     encoder::finish_field(&mut w, &mut out, pk);
     encode_word(&mut w, &mut out, 8, ctx.height);
     empty_option(&mut w, &mut out);
-    empty_option(&mut w, &mut out);
-    empty_option(&mut w, &mut out);
+    match proposal {
+        Some(share) => {
+            let outer = encoder::begin_field(&mut w, &mut out);
+            encoder::write_word(&mut w, &mut out, 1, 1);
+            let inner = encoder::begin_field(&mut w, &mut out);
+            encode_word(&mut w, &mut out, 8, 0);
+            encode_wrapped(&mut w, &mut out, &block);
+            empty_option(&mut w, &mut out);
+            encoder::finish_field(&mut w, &mut out, inner);
+            encoder::finish_field(&mut w, &mut out, outer);
+            encode_share(&mut w, &mut out, &share);
+        }
+        None => {
+            empty_option(&mut w, &mut out);
+            empty_option(&mut w, &mut out);
+        }
+    };
     if record.state == Preparation::Fresh {
         empty_option(&mut w, &mut out);
     } else {
@@ -1321,15 +1360,27 @@ pub fn initial_record(
         encoder::finish_field(&mut w, &mut out, outer);
     }
     if record.state == Preparation::Signed {
-        let outer = encoder::begin_field(&mut w, &mut out);
-        encoder::write_word(&mut w, &mut out, 1, 1);
-        encode_wrapped(&mut w, &mut out, &record.signature);
-        encoder::finish_field(&mut w, &mut out, outer);
+        encode_share(&mut w, &mut out, &record.signature);
     } else {
         empty_option(&mut w, &mut out);
     }
     empty_option(&mut w, &mut out);
-    empty_option(&mut w, &mut out);
+    match lock {
+        Some(cert) => {
+            if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
+                return None;
+            }
+            let outer = encoder::begin_field(&mut w, &mut out);
+            encoder::write_word(&mut w, &mut out, 1, 1);
+            let inner = encoder::begin_field(&mut w, &mut out);
+            encode_certificate(&mut w, &mut out, &cert);
+            encoder::finish_field(&mut w, &mut out, inner);
+            encoder::finish_field(&mut w, &mut out, outer);
+        }
+        None => {
+            empty_option(&mut w, &mut out);
+        }
+    };
     empty_option(&mut w, &mut out);
     encoder::finish_field(&mut w, &mut out, root);
     let name = b"iroha_sumeragi::SafetyRecordEnvelope";
@@ -1364,6 +1415,28 @@ pub fn read_initial_prepare(
     block: &[u8; 32],
     execution: &[u8; 32],
 ) -> Option<PrepareRecord> {
+    read_round_record(&data, used, ctx, &roster, seat, &block, &execution, None, None)
+}
+
+pub fn read_round_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+) -> Option<PrepareRecord> {
+    match lock {
+        Some(cert) => {
+            if !verify_prepare_admitted(&cert, ctx, 0, &roster, &block, &execution) {
+                return None;
+            }
+        }
+        None => {}
+    };
     if !same_epoch(roster.context, ctx) || ctx.height != 2 {
         return None;
     }
@@ -1421,7 +1494,7 @@ pub fn read_initial_prepare(
     // Compare the entire canonical envelope. This also refuses newer views, other slots,
     // any additional certificates, different values, and malformed non-absent wrappers.
     let mut expected = [0u8; 1024];
-    let n = initial_record(ctx, &key, &block, &execution, &record, &mut expected);
+    let n = round_record(ctx, &key, &block, &execution, &record, proposal, lock, &mut expected);
     if n != Some(used) || used > expected.len() {
         return None;
     }
@@ -1482,4 +1555,72 @@ fn canonical_first_prepare_records_match_stock() {
     let mut short = [0u8; 100];
     let missing = initial_record(ctx, &key, &block, &result_digest, &record, &mut short);
     assert missing == None;
+}
+
+// Extract a candidate from the canonical envelope. Its exact context, signature
+// and entire enclosing record must still pass read_round_record.
+pub fn record_lock(data: &[u8], used: usize) -> Option<Certificate> {
+    let mut fields = match current_envelope(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut i: usize = 0;
+    while i < 10
+        decreases 10 - i
+    {
+        let ignored = field(&data, &mut fields);
+        i += 1;
+    }
+    let retained = bare_some(&data, &mut fields);
+    if fields.failed || retained.failed {
+        return None;
+    }
+    decode(&data, retained.at, retained.end)
+}
+
+// Original leader seat from the captured certified Global fixture. Both signatures
+// and the exact PrepareQC remain in the record that backs its first Commit.
+#[test]
+fn retained_proposal_and_prepare_qc_match_stock_locked_record() {
+    let ctx = Context {
+        instance: b"\xae\x92\x40\x94\x47\x55\x1c\x6a\x3b\xf0\xeb\x2a\xb9\x38\x3b\x7b\x12\xad\x77\x45\x55\xe3\x4f\x7d\x34\x8a\x45\xa0\xa5\xfe\x3d\x2b",
+        epoch: 0,
+        epoch_context: b"\x81\x8f\x29\x75\x37\x69\xa1\x93\x86\xe0\x44\x44\x90\xe4\x8f\xfb\x1f\x13\x88\x18\xae\x5e\x36\xcc\x9e\xed\x14\xf8\xa5\xf8\xcc\x1b",
+        height: 2,
+    };
+    let key = b"\xad\x6c\x0a\x98\xd6\x84\x84\x70\x0e\x8f\x69\x14\x3d\x02\xad\x5c\x63\x05\x4a\xcb\x95\x93\x53\xff\xa6\x4c\x5b\x61\x78\x39\x00\x90\xd5\xaa\xc7\x8a\x50\xbf\x84\x99\xba\xa3\x2f\x97\x97\x03\x7b\x87";
+    let block = b"\x9c\x87\x8e\xc4\x50\x25\xa5\x62\x02\xec\xb1\xed\x51\x6a\x02\x03\xfc\x7c\x30\xd9\xce\x35\x4b\x58\xaa\x3b\x78\xa2\x84\xd7\xce\x73";
+    let execution = b"\x28\x6a\xaa\x54\x20\xe0\x27\xea\x4e\x1c\xfe\xf2\x98\xc3\x88\x3c\xea\x69\x55\x05\x9c\xfb\xd7\x09\x4a\xad\x81\x00\x48\xf8\xc2\x62";
+    let proposal = b"\xb9\x8f\xe5\x74\x88\x12\x30\x8e\xda\xab\x96\x6b\x6b\xe7\x1b\x15\xba\x5d\x35\x49\xd3\x95\xc9\xa0\x17\x04\x13\x49\x7d\x28\x28\xa3\x9a\xe0\x4c\x06\xe6\x93\xe6\x7b\x10\xa1\xe4\x45\xa7\x3f\xc6\xb8\x0c\x32\xdd\xaa\x07\x2b\x1d\x99\xfb\xcd\x8b\xb8\x36\xfd\xa5\x2c\x3b\x08\x69\xa1\x29\x9c\xe3\xa9\x2f\xc1\xc6\xef\xb3\xfa\x77\xe6\x24\x39\xfe\x7a\x16\xad\xcf\xdd\xa9\xbc\xbe\x44\xb8\x44\x73\x41";
+    let record = PrepareRecord {
+        state: Preparation::Signed,
+        signature: b"\x90\xca\x75\xbd\x2e\x12\x3c\x18\x7c\x06\xf0\xef\x23\xfd\x54\x6a\xc4\x84\x42\x19\x24\x9c\x5f\xc9\x3e\xe1\x2a\x5e\xc2\xbe\xcb\xd7\x0f\x7d\x51\x38\x45\xa0\x96\xee\xb3\x5e\xb2\x1d\x17\x5c\xbd\x73\x0a\x1a\x4a\x49\x9b\x5c\x28\xba\xb5\x09\x75\x5e\x7d\x57\x83\xb8\x05\xc9\xd0\xac\x7d\x03\xcd\x4a\xc5\x08\xee\x40\x7f\x54\x61\x5b\xbe\x0d\x88\x8f\xca\x38\xc1\xd4\x92\x97\x91\x07\x53\xc4\xe1\xf6",
+    };
+    let certificate = Certificate {
+        subject: Qc { kind: VoteKind::Prepare, context: ctx, view: 0 },
+        block_hash: block,
+        execution_result: execution,
+        bitmap: [14u8, 0u8, 0u8, 0u8],
+        bitmap_bytes: 1,
+        signature: b"\xa7\x99\x49\x26\xd8\xf8\x9a\xae\xbd\x19\x78\xb5\x87\x94\x3a\x1b\xc6\xbd\x76\xb0\x23\x40\x25\x4c\xe5\x5a\x59\x2b\xcb\xdf\xb8\x4d\x40\xcd\x57\xf5\x22\xde\xb1\x84\x45\xc8\x1b\x1d\x46\xf0\xe5\xf8\x12\x23\xcf\xcc\xaf\x3b\x1e\x2d\xa9\x98\xaf\xf5\xc3\x0b\xc5\xb2\xf0\x44\xde\x68\xad\x0d\x60\xe7\xdf\x36\xf8\xab\xc1\x17\x3a\x2f\x29\xd2\x0b\x7c\x7b\x65\x68\xae\x43\x2e\xa3\x30\x26\xf8\x0a\xa7",
+    };
+    let mut frame = [0u8; 1024];
+    let n = round_record(
+        ctx,
+        &key,
+        &block,
+        &execution,
+        &record,
+        Some(proposal),
+        Some(certificate),
+        &mut frame,
+    );
+    assert n == Some(904);
+    let opened = record_lock(&frame, 904);
+    assert opened == Some(certificate);
+    let hashed = iroha_hash::hash_prefix(&frame, 904);
+    assert hashed
+        == b"\x35\x14\x9a\x9c\xf5\x29\xdf\xa6\xb5\x3b\xdc\xe7\x6d\xf4\x37\xe7\x08\x1f\x46\xf2\x93\x78\x7a\x53\xa0\x2f\xec\xd7\x32\x60\x59\x55";
 }
