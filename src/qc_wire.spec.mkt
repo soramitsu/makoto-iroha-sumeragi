@@ -262,3 +262,52 @@ pub fn installed_genesis(
     roster: &AdmittedRoster,
     seat: u32,
 ) -> bool;
+
+/// Verify the original view-zero proposal signature, including its authenticated attachments.
+pub fn verify_opening_share(
+    ctx: Context,
+    block: &[u8; 32],
+    key: &[u8; 48],
+    signature: &[u8; 96],
+    attachments: &[u8; 32],
+) -> bool;
+
+/// Candidate optional fields in the physical slot. Before granting authority the
+/// caller must verify the complete enclosing record against its authenticated cut.
+pub fn record_parent(data: &[u8], used: usize) -> Option<Certificate>;
+pub fn record_proposal_signature(data: &[u8], used: usize) -> Option<[u8; 96]>;
+
+/// Encode an exact opening-view record at H2 or H3. At H3 every new reservation
+/// retains its local H2 CommitQC. At H2 the genesis parent has no certificate.
+pub fn anchored_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    parent: Option<Certificate>,
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Verify the entire record against an independently supplied slot and value.
+/// Validate the local proposal signature against its own parent certificate,
+/// as well as the Prepare share, the retained lock and the parent quorum. An
+/// H3 caller must independently bind the parent certificate's value to its committed tip.
+pub fn read_anchored_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    parent: Option<Certificate>,
+) -> Option<PrepareRecord>;
+
+/// Hash the actual whole CommitQC as the sole parent attachment of a fresh proposal.
+/// Verification against the committed tip and its committee is the caller's responsibility.
+pub fn commit_attachment_digest(qc: &Certificate) -> Option<[u8; 32]>;
