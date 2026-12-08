@@ -1,39 +1,39 @@
--- @goal height_two_topology::remaining_slot#d.spec_wf.1 sha256:5339bfcdb58171f34189064b9acf14feec8051cac5573fb19f5376dc99104454
+-- @goal height_two_topology::remaining_slot#d.spec_wf.1 sha256:fc70d9cef62265ce78c970d9bf3af2dc8f5e0fbf6d8187ed412e8f8c86b6978a
 intros
 subst_vars
 simp_all <;> omega
 
--- @goal height_two_topology::remaining_slot#d.spec_wf.2 sha256:5ab9c922045a85b1e658f12a4cc91d92a78cb1bea34026a1d82c243384847aa2
+-- @goal height_two_topology::remaining_slot#d.spec_wf.2 sha256:b3aaf32fd07f0820537733b9830e1a0c25cbd39b2eec22aad2316d8d4cde051a
 intros
 subst_vars
 simp_all <;> omega
 
--- @goal height_two_topology::remaining_slot#d.spec_wf.3 sha256:a964249a81629effcd1615f3e669583e8cf0b5d5d163039345f125c4d442a690
+-- @goal height_two_topology::remaining_slot#d.spec_wf.3 sha256:b5fe267a1f02f457e7fece7b0825119d847476a3c471d061d318644a3664f5ee
 intro word remaining result h1 h2 h3 h4 h5
 have lo := Int.emod_nonneg word (by omega : remaining ≠ 0)
 have hi := Int.emod_lt_of_pos word h3.1
 omega
 
--- @goal height_two_topology::remaining_slot#s0.overflow.1 sha256:fc2eb409de8f39c9e7cf2c3775ae0cc5e5b5997b5d8b5d834a10084d81009487
+-- @goal height_two_topology::remaining_slot#s0.overflow.1 sha256:0b2152ffcbb3686824a37c1b75b0f71ce291b745c1942f9c93e938970c232500
 intros
 subst_vars
 simp_all <;> omega
 
--- @goal height_two_topology::remaining_slot#s1.div_zero.1 sha256:174fcce18d010dc7e100617c6ae54552680bb913f5cce72f50fb3e7bc04e1621
+-- @goal height_two_topology::remaining_slot#s1.div_zero.1 sha256:1badd51c8d39ee32ec20b992419725ef08262d58176397996ce8ddf663ef3840
 intros
 subst_vars
 simp_all <;> omega
 
--- @goal height_two_topology::remaining_slot#s2.overflow.1 sha256:6271c0fabe7bbcd8f6520cec114a014cbba9664704b46025de3c5a974164bace
+-- @goal height_two_topology::remaining_slot#s2.overflow.1 sha256:31648f54119f618ebcfc2e65667038f512afbd0004010801be8800a329068ff3
 intros
 assumption
 
--- @goal height_two_topology::remaining_slot#s3.postcondition.1 sha256:a4bf157756ac16224d9a3e76901755b0f128d530508eb0cbba5e1c6760108a67
+-- @goal height_two_topology::remaining_slot#s3.postcondition.1 sha256:63906a5008888199e3bc02e3f0a8acb393cb51856746cdfd78815cae99c5264a
 intro word remaining bound value result h1 h2 h3 h4 h5 h6 h7 h8 h9
 rw [h8, h6, h4]
 exact Int.emod_lt_of_pos word h3.1
 
--- @goal height_two_topology::remaining_slot#s3.postcondition.2 sha256:f1d1ad3df24034d2274a23de384ee17cd2b2842cfff67f3497cf0324de5297a9
+-- @goal height_two_topology::remaining_slot#s3.postcondition.2 sha256:099a2a9002367d03858df792a65c14126abeb738bfb3760c1b1c0c6b6cd4418f
 intros
 subst_vars
 simp_all <;> omega

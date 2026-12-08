@@ -36,3 +36,43 @@ pub fn attachment(
     has_justify: bool,
     attached: Option<Certificate>,
 ) -> Option<[u8; 32]>;
+
+/// Commit heights of the last skipped origin for each canonical validator seat.
+/// An omitted seat retains its previous height.
+pub fn remember(last: [u64; 31], height: u64, skipped: u32) -> [u64; 31];
+
+/// At height h consider only committed originals in [max(2,h-1-W),h-2].
+/// Select at most f candidates, latest skipped origin first and smaller seat on ties.
+pub fn demotions(last: &[u64; 31], seats: usize, height: u64, window: u64) -> Option<u32>;
+
+/// Origin leaders, ordered from view zero, with the demoted seats removed
+/// and the first surviving height-mod-n slot substituted for a demoted slot.
+#[derive(Copy)]
+pub struct Roles {
+    pub leader: u32,
+    pub set_a: u32,
+    pub order: [u8; 31],
+    pub skipped: u32,
+    pub skipped_len: usize,
+}
+pub fn roles(
+    permutation: &[u8; 31],
+    seats: usize,
+    height: u64,
+    view: u64,
+    demoted: u32,
+) -> Option<Roles>;
+
+/// Authenticate the local CommitQC and derive the successor leader, Set A and
+/// voting stage from independently derived parent and successor demotion sets.
+pub fn with_demotion(
+    parent_demoted: u32,
+    next_demoted: u32,
+    permutation: &[u8; 31],
+    seats: usize,
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    local_qc: &Certificate,
+) -> Option<Opening>;

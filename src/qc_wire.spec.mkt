@@ -59,6 +59,8 @@ pub fn admit_roster(
 /// The authenticated timeout's greatest carried PrepareQC, if any. A timeout does not finalize a block.
 #[derive(Copy)]
 pub struct Timeout {
+    /// Exact tc_digest for a verified timeout with no carried PrepareQC.
+    pub fresh_digest: [u8; 32],
     pub has_high: bool,
     pub high_view: u64,
     /// Offsets in the original frame of the authenticated high PrepareQC, both zero when absent.
@@ -333,3 +335,29 @@ pub fn read_scheduled_record(
     parent: Option<Certificate>,
     parent_roster: &AdmittedRoster,
 ) -> Option<PrepareRecord>;
+
+/// Verify a canonical embedded no-high-PQC timeout quorum for the exact original
+/// height and timed-out view, returning its signed attachment digest.
+pub fn fresh_timeout_digest(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<[u8; 32]>;
+/// Hash canonical option tags and both certificate digests after separate verification.
+pub fn proposal_attachments(
+    timeout: Option<[u8; 32]>,
+    parent: Option<Certificate>,
+) -> Option<[u8; 32]>;
+/// Verify the elected origin author's BLS signature at the supplied original view.
+pub fn verify_origin_share(
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    key: &[u8; 48],
+    signature: &[u8; 96],
+    attachments: &[u8; 32],
+) -> bool;

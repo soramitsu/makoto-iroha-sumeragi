@@ -1,18 +1,3 @@
-fn set_a(permutation: &[u8; 31], seats: usize, first: usize) -> u32
-    requires 4 <= seats && seats <= 31 && first < seats
-{
-    let q = sumeragi::quorum(seats);
-    let mut mask = 0u32;
-    let mut i: usize = 0;
-    while i < q
-        decreases q - i
-    {
-        mask |= 1u32 << (permutation[(first + i) % seats] as u32);
-        i += 1;
-    }
-    mask
-}
-
 // A local parent CommitQC promotes the next round exactly when Set B supplied a vote.
 fn stage(signers: u32, previous: u32) -> u8
     ensures result <= 1
@@ -31,7 +16,147 @@ fn rotate(slot: usize, offset: usize, seats: usize) -> usize
     if offset >= tail { offset - tail } else { slot + offset }
 }
 
+/// Record the verified skipped leaders of one original after its one-height lag.
+pub fn remember(last: [u64; 31], height: u64, skipped: u32) -> [u64; 31] {
+    let mut out = last;
+    let mut i: usize = 0;
+    while i < 31
+        decreases 31 - i
+    {
+        if skipped & (1u32 << i as u32) != 0 {
+            out[i] = height;
+        }
+        i += 1;
+    }
+    out
+}
+
+// The consensus window excludes the immediate predecessor. A large W clamps
+// to the first ordinary height without subtracting a larger unsigned integer.
+fn in_window(last: u64, height: u64, window: u64) -> bool
+    requires height >= 2 && window > 0
+    ensures result == (last >= 2 && last < height - 1 && height - 1 - last <= window)
+{
+    let prior = height - 1;
+    if last < 2 || last >= prior {
+        return false;
+    }
+    prior - last <= window
+}
+
+pub fn demotions(last: &[u64; 31], seats: usize, height: u64, window: u64) -> Option<u32> {
+    if !sumeragi::global_size(seats) || height < 2 || window == 0 {
+        return None;
+    }
+    let high = height - 2;
+    let f = (seats - 1) / 3;
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < seats
+        decreases seats - i
+    {
+        if last[i] > high {
+            return None;
+        }
+        if in_window(last[i], height, window) {
+            let mut rank: usize = 0;
+            let mut j: usize = 0;
+            while j < seats
+                decreases seats - j
+            {
+                if last[j] > last[i] || (last[j] == last[i] && j < i) {
+                    rank += 1;
+                }
+                j += 1;
+            }
+            if rank < f {
+                mask |= 1u32 << i as u32;
+            }
+        }
+        i += 1;
+    }
+    Some(mask)
+}
+
+pub fn roles(
+    permutation: &[u8; 31],
+    seats: usize,
+    height: u64,
+    view: u64,
+    demoted: u32,
+) -> Option<Roles> {
+    if !sumeragi::global_size(seats) || height < 2 {
+        return None;
+    }
+    let slot = (height % seats as u64) as usize;
+    let mut order = [0u8; 31];
+    let mut active: usize = 0;
+    let mut all = 0u32;
+    let mut i: usize = 0;
+    while i < seats
+        decreases seats - i
+    {
+        let seat = permutation[rotate(slot, i, seats)] as usize;
+        if seat >= seats {
+            return None;
+        }
+        let bit = 1u32 << seat as u32;
+        if (all & bit) != 0 {
+            return None;
+        }
+        all |= bit;
+        if (demoted & bit) == 0 {
+            order[active] = seat as u8;
+            active += 1;
+        }
+        i += 1;
+    }
+    let q = sumeragi::quorum(seats);
+    if active < q || demoted & all != demoted {
+        return None;
+    }
+    let start = (view % active as u64) as usize;
+    let mut mask = 0u32;
+    i = 0;
+    while i < q
+        decreases q - i
+    {
+        mask |= 1u32 << order[(start + i) % active] as u32;
+        i += 1;
+    }
+    let length = if view < active as u64 { view as usize } else { active };
+    let mut skipped = 0u32;
+    i = 0;
+    while i < length
+        decreases length - i
+    {
+        skipped |= 1u32 << order[i] as u32;
+        i += 1;
+    }
+    Some(Roles {
+        leader: order[start] as u32,
+        set_a: mask,
+        order: order,
+        skipped: skipped,
+        skipped_len: length,
+    })
+}
+
 pub fn successor(
+    permutation: &[u8; 31],
+    seats: usize,
+    parent: Context,
+    admitted: &AdmittedRoster,
+    block: [u8; 32],
+    result_hash: [u8; 32],
+    local_qc: &Certificate,
+) -> Option<Opening> {
+    with_demotion(0, 0, &permutation, seats, parent, &admitted, block, result_hash, &local_qc)
+}
+
+pub fn with_demotion(
+    parent_demoted: u32,
+    next_demoted: u32,
     permutation: &[u8; 31],
     seats: usize,
     parent: Context,
@@ -50,44 +175,42 @@ pub fn successor(
         || qc_wire::roster_key(&admitted, seats as u32) != None {
         return None;
     }
-    let mut all = 0u32;
-    let mut i: usize = 0;
-    while i < seats
-        decreases seats - i
-    {
-        let seat = permutation[i] as usize;
-        if seat >= seats {
-            return None;
-        }
-        let bit = 1u32 << (seat as u32);
-        if (all & bit) != 0 {
-            return None;
-        }
-        all |= bit;
-        i += 1;
-    }
     if !qc_wire::verify_commit_admitted(&local_qc, parent, &admitted, &block, &result_hash) {
         return None;
     }
-    let slot = (parent.height % (seats as u64)) as usize;
-    let parent_first = rotate(slot, (local_qc.subject.view % (seats as u64)) as usize, seats);
-    let previous = set_a(&permutation, seats, parent_first);
-    let first = rotate(slot, 1, seats);
-    let active = set_a(&permutation, seats, first);
+    let prior = match roles(
+        &permutation,
+        seats,
+        parent.height,
+        local_qc.subject.view,
+        parent_demoted,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let next = match roles(&permutation, seats, parent.height + 1, 0, next_demoted) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let all = (1u32 << seats as u32) - 1;
     let mut signers = 0u32;
-    i = 0;
+    let mut i: usize = 0;
     while i < local_qc.bitmap_bytes
         decreases local_qc.bitmap_bytes - i
     {
         signers |= (local_qc.bitmap[i] as u32) << ((8 * i) as u32);
         i += 1;
     }
-    let selected = stage(signers, previous);
+    let selected = stage(signers, prior.set_a);
     Some(Opening {
-        leader: permutation[first] as usize,
-        set_a: active,
+        leader: next.leader as usize,
+        set_a: next.set_a,
         stage: selected,
-        eligible_mask: if selected == 1 { all } else { active },
+        eligible_mask: if selected == 1 { all } else { next.set_a },
     })
 }
 

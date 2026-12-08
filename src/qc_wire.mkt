@@ -288,7 +288,18 @@ pub fn verify_opening_share(
     signature: &[u8; 96],
     attachments: &[u8; 32],
 ) -> bool {
-    let digest = signing_digest(1, ctx, 0, &block, &attachments);
+    verify_origin_share(ctx, 0, &block, &key, &signature, &attachments)
+}
+
+pub fn verify_origin_share(
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    key: &[u8; 48],
+    signature: &[u8; 96],
+    attachments: &[u8; 32],
+) -> bool {
+    let digest = signing_digest(1, ctx, view, &block, &attachments);
     bls_min_pk::verify_aggregate(&key, 48, &digest, &signature)
 }
 
@@ -807,12 +818,6 @@ pub fn verify_timeout_frame(
     keys: &[u8],
     key_bytes: usize,
 ) -> Option<Timeout> {
-    let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
-        Some(v) => v,
-        None => {
-            return None;
-        }
-    };
     let name = b"iroha_sumeragi::TimeoutCert";
     let schema = sha256::schema_hash(&name);
     let f = match frame::open_frame(&data, used, &schema, 1) {
@@ -824,7 +829,54 @@ pub fn verify_timeout_frame(
     if f.layout != Layout::Compact || f.start != 40 {
         return None;
     }
-    let mut cursor = Cursor { at: f.start, end: used, failed: false };
+    verify_timeout_body(&data, f.start, used, expected, expected_view, &keys, key_bytes)
+}
+
+pub fn fresh_timeout_digest(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<[u8; 32]> {
+    let checked = match verify_timeout_body(
+        &data,
+        start,
+        end,
+        expected,
+        expected_view,
+        &keys,
+        key_bytes,
+    ) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if checked.has_high { None } else { Some(checked.fresh_digest) }
+}
+
+fn verify_timeout_body(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    expected: Context,
+    expected_view: u64,
+    keys: &[u8],
+    key_bytes: usize,
+) -> Option<Timeout> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let authority = match sumeragi::global_authority_prefix(expected, &keys, key_bytes) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut cursor = Cursor { at: start, end: end, failed: false };
     let instance = hash32(&data, &mut cursor);
     let epoch = field(&data, &mut cursor);
     let mut id = Cursor { at: epoch.start, end: epoch.end, failed: cursor.failed };
@@ -893,7 +945,31 @@ pub fn verify_timeout_frame(
     if !timeout_signature(&entries, expected, view, &keys, &signature) {
         return None;
     }
+    let mut fresh = [0u8; 32];
+    if !entries.has_high {
+        let mut h = blake2::start();
+        let domain = b"sumeragi/tc";
+        hash_feed(&mut h, &domain, domain.len());
+        hash_feed(&mut h, &instance, 32);
+        hash_word(&mut h, number, 8);
+        hash_feed(&mut h, &context, 32);
+        hash_word(&mut h, height, 8);
+        hash_word(&mut h, view, 8);
+        hash_word(&mut h, entries.count as u64, 4);
+        let mut seat: usize = 0;
+        while seat < entries.count
+            decreases entries.count - seat
+        {
+            hash_word(&mut h, entries.signers[seat] as u64, 4);
+            hash_word(&mut h, 0, 1);
+            seat += 1;
+        }
+        hash_feed(&mut h, &signature, 96);
+        hash_word(&mut h, 0, 1);
+        fresh = hash_marked(&h);
+    }
     Some(Timeout {
+        fresh_digest: fresh,
         has_high: entries.has_high,
         high_view: entries.max_view,
         high_start: high_start,
@@ -1912,7 +1988,7 @@ fn hash_marked(s: &blake2::Stream) -> [u8; 32] {
     h
 }
 
-pub fn commit_attachment_digest(qc: &Certificate) -> Option<[u8; 32]> {
+fn commit_digest(qc: &Certificate) -> Option<[u8; 32]> {
     if qc.subject.kind != VoteKind::Commit || qc.bitmap_bytes == 0 || qc.bitmap_bytes > 4 {
         return None;
     }
@@ -1931,14 +2007,61 @@ pub fn commit_attachment_digest(qc: &Certificate) -> Option<[u8; 32]> {
     hash_word(&mut s, qc.bitmap_bytes as u64, 4);
     hash_feed(&mut s, &qc.bitmap, qc.bitmap_bytes);
     hash_feed(&mut s, &qc.signature, 96);
-    let id = hash_marked(&s);
+    Some(hash_marked(&s))
+}
+
+pub fn proposal_attachments(
+    timeout: Option<[u8; 32]>,
+    parent: Option<Certificate>,
+) -> Option<[u8; 32]> {
+    let id: Option<[u8; 32]> = match parent {
+        Some(qc) => {
+            let h = match commit_digest(&qc) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            Some(h)
+        },
+        None => None,
+    };
+    Some(attachment_ids(timeout, id))
+}
+
+fn attachment_ids(timeout: Option<[u8; 32]>, parent: Option<[u8; 32]>) -> [u8; 32] {
     let mut a = blake2::start();
-    let name = b"sumeragi/attach";
-    hash_feed(&mut a, &name, name.len());
-    let options = [0u8, 1];
-    hash_feed(&mut a, &options, 2);
-    hash_feed(&mut a, &id, 32);
-    Some(hash_marked(&a))
+    let domain = b"sumeragi/attach";
+    hash_feed(&mut a, &domain, domain.len());
+    match timeout {
+        Some(id) => {
+            hash_word(&mut a, 1, 1);
+            hash_feed(&mut a, &id, 32);
+        },
+        None => {
+            hash_word(&mut a, 0, 1);
+        }
+    }
+    match parent {
+        Some(id) => {
+            hash_word(&mut a, 1, 1);
+            hash_feed(&mut a, &id, 32);
+        },
+        None => {
+            hash_word(&mut a, 0, 1);
+        }
+    }
+    hash_marked(&a)
+}
+
+pub fn commit_attachment_digest(qc: &Certificate) -> Option<[u8; 32]> {
+    let id = match commit_digest(&qc) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    Some(attachment_ids(None, Some(id)))
 }
 
 // Stock Core restored a previously inactive seat at H3 and persisted this
