@@ -236,3 +236,8 @@ pub fn attachment(
     }
     qc_wire::commit_attachment_digest(&qc)
 }
+
+// A fresh nonzero view consumes exactly its immediate predecessor's timeout.
+pub fn preceding_view(view: u64) -> u64 {
+    view - 1
+}

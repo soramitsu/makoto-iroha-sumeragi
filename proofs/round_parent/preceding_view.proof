@@ -1,0 +1,14 @@
+-- @goal round_parent::preceding_view#s0.overflow.1 sha256:19bedd89c776f0aa340dcfd4aa208d94a7532cfda4f0c5bf4de5acc938519e4f
+intros
+subst_vars
+simp_all <;> omega
+
+-- @goal round_parent::preceding_view#s1.postcondition.1 sha256:cbba1de7b9292ebb51fef0097a8359a26e362a8a07fa450b4803ca4119a616bd
+intros
+subst_vars
+simp_all <;> omega
+
+-- @goal round_parent::preceding_view#s1.postcondition.2 sha256:bce394a1e38dade9a0072efa0114922304b625187b5903528bb20d8f8faef01f
+intros
+subst_vars
+simp_all <;> omega

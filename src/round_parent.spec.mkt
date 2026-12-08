@@ -76,3 +76,9 @@ pub fn with_demotion(
     result_hash: [u8; 32],
     local_qc: &Certificate,
 ) -> Option<Opening>;
+
+// A fresh nonzero view consumes exactly its immediate predecessor's timeout.
+pub fn preceding_view(view: u64) -> u64
+    requires view > 0
+    ensures result < view
+    ensures result + 1 == view;
