@@ -88,13 +88,78 @@ pub struct AdmittedRoster {
 }
 
 /// Check all canonical keys and PoPs once and keep a process-local epoch roster.
-pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>;
+pub fn prepare_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> Option<AdmittedRoster>;
 /// Compare the exact original key prefix and epoch identity without rechecking PoPs.
-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool;
+pub fn roster_matches(
+    roster: &AdmittedRoster,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+) -> bool;
 /// Verify a CommitQC using the previously admitted epoch roster.
-pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+pub fn verify_commit_admitted(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
 /// Verify a view-bound PrepareQC using the previously admitted epoch roster.
-pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+pub fn verify_prepare_admitted(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool;
+
+/// Original individually signed Prepare or Commit. Authenticate before counting its seat.
+#[derive(Copy)]
+pub struct SignedVote {
+    pub subject: Qc,
+    pub block_hash: [u8; 32],
+    pub execution_result: [u8; 32],
+    pub signer: u32,
+    pub signature: [u8; 96],
+}
+
+pub fn decode_vote(data: &[u8], start: usize, end: usize) -> Option<SignedVote>;
+pub fn decode_vote_frame(data: &[u8], used: usize) -> Option<SignedVote>;
+
+/// Receiver state for one independently selected height, view, phase and executed value.
+/// The roster must come from the authenticated epoch assignment. Local lock and durable
+/// prepare/commit signing decisions belong to the validator producing individual votes.
+#[derive(Copy)]
+pub struct VotePool {
+    roster: AdmittedRoster,
+    certificate: Certificate,
+    digest: [u8; 32],
+    shares: [u8; 2976],
+    count: usize,
+}
+
+pub fn start_votes(
+    roster: &AdmittedRoster,
+    subject: Qc,
+    block_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> Option<VotePool>;
+
+/// Authenticate and count one new seat, retaining verified shares for formation or retry.
+/// Refused inputs leave the pool unchanged.
+pub fn insert_vote(pool: &mut VotePool, vote: &SignedVote) -> bool
+    ensures !result ==> pool == old(pool)
+    ensures result ==> pool.count == old(pool).count + 1;
+
+/// Form a certificate from the lowest q(n) authenticated seats, as in the Rust vote pool.
+pub fn form_votes(pool: &VotePool) -> Option<Certificate>;
+
+/// Encode a Global certificate with a 1..4-byte bitmap as a compact Norito root.
+pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize>;

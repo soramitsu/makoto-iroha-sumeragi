@@ -8,6 +8,16 @@ for the certificate's height.
 
 The public `da_manifest::geometry` function validates the signed layout at its maximum and derives the exact row geometry for the requested payload.
 
+## Forming a certificate from individual votes
+
+Supply a PoP-admitted epoch roster and the phase, context, view, block hash and execution result from local validation to `qc_wire::start_votes`. For each received canonical `iroha_sumeragi::Vote`, call `decode_vote_frame` and `insert_vote`. A seat counts once after the original signature verifies under its own key. Refused votes leave the pool unchanged. Once q(n) seats are present, publish the lowest q(n) verified seats with `form_votes` and `encode_frame`. The signing validator is responsible for persisting its reservations, signatures and locks before releasing any individual vote.
+
+The offline comparison calls Rust's stock `Verifier::verify_vote`, `form_qc` and `verify_qc` for Prepare and Commit with 4, 10 and 31 seats. It checks individual intake decisions, insufficient quorums and the complete emitted Norito frame.
+
+```sh
+python3 conformance/votes/compare.py --kamotsu "$KAMOTSU" --iroha "$IROHA" --core "$IROHA_CORE_RLIB"
+```
+
 ## Preparing the expected context
 
 Supply the instance digest, epoch number, epoch context digest and height

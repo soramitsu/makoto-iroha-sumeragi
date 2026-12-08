@@ -102,11 +102,7 @@ fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
     used
 }
 
-pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
-    if start > end || end > data.len() {
-        return None;
-    }
-    let mut record = Cursor { at: start, end: end, failed: false };
+fn read_subject(data: &[u8], record: &mut Cursor) -> Option<Certificate> {
     let tag = word(&data, &mut record, 4);
     if record.failed || tag > 1 {
         return None;
@@ -123,13 +119,6 @@ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
     let view = word(&data, &mut record, 8);
     let block_hash = hash32(&data, &mut record);
     let execution_result = hash32(&data, &mut record);
-    let mut bitmap = [0u8; 4];
-    let bitmap_bytes = read_bitmap(&data, &mut record, &mut bitmap);
-    let mut signature = [0u8; 96];
-    read_fixed(&data, &mut record, &mut signature);
-    if record.failed || record.at != record.end {
-        return None;
-    }
     let context = Context {
         instance: instance,
         epoch: epoch,
@@ -137,14 +126,85 @@ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
         height: height,
     };
     let kind = if tag == 0 { VoteKind::Prepare } else { VoteKind::Commit };
-    Some(Certificate {
-        subject: Qc { context: context, view: view, kind: kind },
+    if record.failed {
+        return None;
+    }
+    Some(blank_certificate(
+        Qc { context: context, view: view, kind: kind },
+        block_hash,
+        execution_result,
+    ))
+}
+
+fn blank_certificate(subject: Qc, block_hash: [u8; 32], execution_result: [u8; 32]) -> Certificate {
+    Certificate {
+        subject: subject,
         block_hash: block_hash,
         execution_result: execution_result,
-        bitmap: bitmap,
-        bitmap_bytes: bitmap_bytes,
+        bitmap: [0u8; 4],
+        bitmap_bytes: 0,
+        signature: [0u8; 96],
+    }
+}
+
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut record = Cursor { at: start, end: end, failed: false };
+    let signed = read_subject(&data, &mut record);
+    let mut cert = match signed {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    cert.bitmap_bytes = read_bitmap(&data, &mut record, &mut cert.bitmap);
+    read_fixed(&data, &mut record, &mut cert.signature);
+    if record.failed || record.at != record.end { None } else { Some(cert) }
+}
+
+pub fn decode_vote(data: &[u8], start: usize, end: usize) -> Option<SignedVote> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut record = Cursor { at: start, end: end, failed: false };
+    let signed = read_subject(&data, &mut record);
+    let cert = match signed {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let index = word(&data, &mut record, 4);
+    let signer = index as u32;
+    let mut signature = [0u8; 96];
+    read_fixed(&data, &mut record, &mut signature);
+    if record.failed || record.at != record.end {
+        return None;
+    }
+    Some(SignedVote {
+        subject: cert.subject,
+        block_hash: cert.block_hash,
+        execution_result: cert.execution_result,
+        signer: signer,
         signature: signature,
     })
+}
+
+pub fn decode_vote_frame(data: &[u8], used: usize) -> Option<SignedVote> {
+    let name = b"iroha_sumeragi::Vote";
+    let schema = sha256::schema_hash(&name);
+    let view = match frame::open_frame(&data, used, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if view.layout != Layout::Compact || view.start != 40 {
+        return None;
+    }
+    decode_vote(&data, view.start, used)
 }
 
 pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate> {
@@ -276,8 +336,16 @@ fn verify_signed(
         if sumeragi::signer_bit(&cert.bitmap, seat as u32) {
             // The checked global roster has exactly 48 bytes after each be16 width.
             let start = 6 + 50 * seat;
-            let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
-            if !added { return false; }
+            let added = arrayvec::try_extend_from_slice(
+                &mut signers,
+                &mut selected,
+                &keys,
+                start,
+                48,
+            );
+            if !added {
+                return false;
+            }
         }
         seat += 1;
     }
@@ -330,39 +398,65 @@ pub fn admit_roster(
     true
 }
 
-fn subject_matches(kind: VoteKind, cert: &Certificate, expected: Context,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
-    if cert.subject.kind != kind || cert.subject.context != expected { return false; }
+fn subject_matches(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
+    if cert.subject.kind != kind || cert.subject.context != expected {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < 32 decreases 32 - i {
-        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] { return false; }
+    while i < 32
+        decreases 32 - i
+    {
+        if cert.block_hash[i] != core_hash[i] || cert.execution_result[i] != execution_result[i] {
+            return false;
+        }
         i += 1;
     }
     true
 }
 
-pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster> {
-    if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) { return None; }
+pub fn prepare_roster(
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+    proofs: &[u8],
+    proof_bytes: usize,
+) -> Option<AdmittedRoster> {
+    if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) {
+        return None;
+    }
     // The accepted global roster has exactly 4 + 50*n bytes and n <= 31.
     let seats = (key_bytes - 4) / 50;
     let mut points = bls_min_pk::empty_roster();
     let mut original = [0u8; 1554];
     let mut i: usize = 0;
-    while i < key_bytes decreases key_bytes - i {
+    while i < key_bytes
+        decreases key_bytes - i
+    {
         original[i] = keys[i];
         i += 1;
     }
     let mut seat: usize = 0;
-    while seat < seats decreases seats - seat {
+    while seat < seats
+        decreases seats - seat
+    {
         let mut key = [0u8; 48];
         i = 0;
-        while i < 48 decreases 48 - i {
+        while i < 48
+            decreases 48 - i
+        {
             key[i] = keys[6 + 50 * seat + i];
             i += 1;
         }
         let added = bls_min_pk::push_key(&mut points, &key);
-        if !added {return None;}
+        if !added {
+            return None;
+        }
         seat += 1;
     }
     Some(AdmittedRoster { context: expected, seats: seats, keys: original, points: points })
@@ -372,36 +466,79 @@ fn same_epoch(a: Context, b: Context) -> bool {
     a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
 }
 
-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool {
-    if !same_epoch(roster.context, expected) || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {return false;}
+pub fn roster_matches(
+    roster: &AdmittedRoster,
+    expected: Context,
+    keys: &[u8],
+    key_bytes: usize,
+) -> bool {
+    if !same_epoch(roster.context, expected)
+        || key_bytes != 4 + 50 * roster.seats
+        || key_bytes > keys.len() {
+        return false;
+    }
     let mut i: usize = 0;
-    while i < key_bytes decreases key_bytes - i {
-        if keys[i] != roster.keys[i] { return false; }
+    while i < key_bytes
+        decreases key_bytes - i
+    {
+        if keys[i] != roster.keys[i] {
+            return false;
+        }
         i += 1;
     }
     true
 }
 
-fn verify_admitted(kind: VoteKind, cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+fn verify_admitted(
+    kind: VoteKind,
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
     if !same_epoch(roster.context, expected)
         || !subject_matches(kind, &cert, expected, &core_hash, &execution_result)
         || !sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes) {
         return false;
     }
     let digest = vote_digest(&cert);
-    bls_min_pk::verify_selected(&roster.points, &cert.bitmap, cert.bitmap_bytes, &digest, &cert.signature)
+    bls_min_pk::verify_selected(
+        &roster.points,
+        &cert.bitmap,
+        cert.bitmap_bytes,
+        &digest,
+        &cert.signature,
+    )
 }
 
-pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+pub fn verify_commit_admitted(
+    cert: &Certificate,
+    expected: Context,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
     verify_admitted(VoteKind::Commit, &cert, expected, &roster, &core_hash, &execution_result)
 }
 
-pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+pub fn verify_prepare_admitted(
+    cert: &Certificate,
+    expected: Context,
+    expected_view: u64,
+    roster: &AdmittedRoster,
+    core_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> bool {
     cert.subject.view == expected_view
-        && verify_admitted(VoteKind::Prepare, &cert, expected, &roster, &core_hash, &execution_result)
+        && verify_admitted(
+            VoteKind::Prepare,
+            &cert,
+            expected,
+            &roster,
+            &core_hash,
+            &execution_result,
+        )
 }
 
 #[test]
@@ -613,8 +750,16 @@ fn timeout_signature(
                     grouped[j] = true;
                     sizes[groups] += 1;
                     let start = 6 + 50 * (entries.signers[j] as usize);
-                    let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
-                    if !added { return false; }
+                    let added = arrayvec::try_extend_from_slice(
+                        &mut signers,
+                        &mut selected,
+                        &keys,
+                        start,
+                        48,
+                    );
+                    if !added {
+                        return false;
+                    }
                 }
                 j += 1;
             }
@@ -726,4 +871,170 @@ pub fn verify_timeout_frame(
         high_start: high_start,
         high_end: high_end,
     })
+}
+
+pub fn start_votes(
+    roster: &AdmittedRoster,
+    subject: Qc,
+    block_hash: &[u8; 32],
+    execution_result: &[u8; 32],
+) -> Option<VotePool> {
+    if !same_epoch(roster.context, subject.context) {
+        return None;
+    }
+    let mut cert = blank_certificate(subject, block_hash, execution_result);
+    cert.bitmap_bytes = (roster.seats + 7) / 8;
+    let digest = vote_digest(&cert);
+    Some(VotePool {
+        roster: roster,
+        certificate: cert,
+        digest: digest,
+        shares: [0u8; 2976],
+        count: 0,
+    })
+}
+
+pub fn insert_vote(pool: &mut VotePool, vote: &SignedVote) -> bool {
+    let seat = vote.signer as usize;
+    let n = pool.roster.seats;
+    if vote.subject != pool.certificate.subject
+        || vote.block_hash != pool.certificate.block_hash
+        || vote.execution_result != pool.certificate.execution_result
+        || seat >= n
+        || seat >= 31
+        || pool.count >= 31
+        || sumeragi::signer_bit(&pool.certificate.bitmap, vote.signer) {
+        return false;
+    }
+    let mut seat_bit = [0u8; 4];
+    seat_bit[seat / 8] = 1u8 << ((seat % 8) as u32);
+    if !bls_min_pk::verify_selected(
+        &pool.roster.points,
+        &seat_bit,
+        pool.certificate.bitmap_bytes,
+        &pool.digest,
+        &vote.signature,
+    ) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        pool.shares[96 * seat + i] = vote.signature[i];
+        i += 1;
+    }
+    pool.certificate.bitmap[seat / 8] |= seat_bit[seat / 8];
+    pool.count += 1;
+    true
+}
+
+pub fn form_votes(pool: &VotePool) -> Option<Certificate> {
+    let n = pool.roster.seats;
+    let q = sumeragi::quorum(n);
+    if pool.count < q || n > 31 {
+        return None;
+    }
+    let mut accepted = [0u8; 2976];
+    let mut count: usize = 0;
+    let mut seat: usize = 0;
+    let mut cert = pool.certificate;
+    cert.bitmap = [0u8; 4];
+    while seat < n && count < q
+        decreases n - seat
+    {
+        if sumeragi::signer_bit(&pool.certificate.bitmap, seat as u32) {
+            cert.bitmap[seat / 8] |= 1u8 << ((seat % 8) as u32);
+            let mut i: usize = 0;
+            while i < 96
+                decreases 96 - i
+            {
+                accepted[96 * count + i] = pool.shares[96 * seat + i];
+                i += 1;
+            }
+            count += 1;
+        }
+        seat += 1;
+    }
+    if count != q {
+        return None;
+    }
+    let sig = match bls_min_pk::aggregate_signatures(&accepted, count) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    cert.signature = sig;
+    Some(cert)
+}
+
+fn encode_word(w: &mut encoder::Writer, out: &mut [u8], width: usize, v: u64) {
+    let m = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, width, v);
+    encoder::finish_field(&mut w, &mut out, m);
+}
+
+fn encode_wrapped(w: &mut encoder::Writer, out: &mut [u8], bytes: &[u8]) {
+    let m = encoder::begin_field(&mut w, &mut out);
+    encoder::write_field(&mut w, &mut out, &bytes);
+    encoder::finish_field(&mut w, &mut out, m);
+}
+
+pub fn encode_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
+    if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
+        return None;
+    }
+    let ctx = cert.subject.context;
+    let mut w = encoder::start(Layout::Compact, 1);
+    encode_word(&mut w, &mut out, 4, if cert.subject.kind == VoteKind::Prepare { 0 } else { 1 });
+    encode_wrapped(&mut w, &mut out, &ctx.instance);
+    let epoch = encoder::begin_field(&mut w, &mut out);
+    encode_word(&mut w, &mut out, 8, ctx.epoch);
+    encode_wrapped(&mut w, &mut out, &ctx.epoch_context);
+    encoder::finish_field(&mut w, &mut out, epoch);
+    encode_word(&mut w, &mut out, 8, ctx.height);
+    encode_word(&mut w, &mut out, 8, cert.subject.view);
+    encode_wrapped(&mut w, &mut out, &cert.block_hash);
+    encode_wrapped(&mut w, &mut out, &cert.execution_result);
+    let bitmap = encoder::begin_field(&mut w, &mut out);
+    let vec = encoder::begin_field(&mut w, &mut out);
+    encoder::write_count(&mut w, &mut out, cert.bitmap_bytes as u64);
+    let mut i: usize = 0;
+    while i < cert.bitmap_bytes
+        decreases cert.bitmap_bytes - i
+    {
+        encoder::write_word(&mut w, &mut out, 1, cert.bitmap[i] as u64);
+        i += 1;
+    }
+    encoder::finish_field(&mut w, &mut out, vec);
+    encoder::finish_field(&mut w, &mut out, bitmap);
+    encode_wrapped(&mut w, &mut out, &cert.signature);
+    let name = b"iroha_sumeragi::Qc";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}
+
+#[test]
+fn canonical_certificate_round_trip_and_distinct_vote_schema() {
+    let ctx = Context { instance: [1u8; 32], epoch: 9, epoch_context: [2u8; 32], height: 11 };
+    let mut cert = blank_certificate(
+        Qc { context: ctx, kind: VoteKind::Commit, view: 7 },
+        [3u8; 32],
+        [4u8; 32],
+    );
+    cert.bitmap = [0x75u8, 0x03, 0, 0];
+    cert.bitmap_bytes = 2;
+    let mut wire = [0u8; 512];
+    let written = encode_frame(&cert, &mut wire);
+    let used = match written {
+        Some(v) => v,
+        None => {
+            assert false;
+            return;
+        }
+    };
+    let restored = decode_frame(&wire, used);
+    let vote = decode_vote_frame(&wire, used);
+    assert restored == Some(cert) && vote == None;
 }

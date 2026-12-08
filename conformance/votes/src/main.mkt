@@ -1,0 +1,152 @@
+use sumeragi::Context;
+use sumeragi::Qc;
+use sumeragi::VoteKind;
+
+fn item(out: &mut [u8]) -> usize
+    uses io
+{
+    let a = match read_byte() {
+        Some(v) => v,
+        None => {
+            return 0;
+        }
+    };
+    let b = match read_byte() {
+        Some(v) => v,
+        None => {
+            return 0;
+        }
+    };
+    let size = (a as usize) + 256 * (b as usize);
+    if size > out.len() {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < size
+        decreases size - i
+    {
+        out[i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        i += 1;
+    }
+    size
+}
+
+fn matches_rust(formed: Option<qc_wire::Certificate>) -> bool
+    uses io
+{
+    let cert = match formed {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut frame = [0u8; 512];
+    let used = item(&mut frame);
+    if qc_wire::decode_frame(&frame, used) != Some(cert)
+        || qc_wire::decode_vote_frame(&frame, used) != None {
+        return false;
+    }
+    let mut out = [0u8; 512];
+    let encoded = qc_wire::encode_frame(&cert, &mut out);
+    if encoded != Some(used) {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        if out[i] != frame[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut keys = [0u8; 1554];
+    let mut proofs = [0u8; 2976];
+    let nkey = item(&mut keys);
+    let npop = item(&mut proofs);
+    let phase = match read_byte() {
+        Some(v) => v,
+        None => {
+            return 1;
+        }
+    };
+    let cases = match read_byte() {
+        Some(v) => v as usize,
+        None => {
+            return 1;
+        }
+    };
+    let ctx = Context { instance: [1u8; 32], epoch: 5, epoch_context: [2u8; 32], height: 67 };
+    let roster = match qc_wire::prepare_roster(ctx, &keys, nkey, &proofs, npop) {
+        Some(v) => v,
+        None => {
+            return 2;
+        }
+    };
+    let kind = if phase == 0 { VoteKind::Prepare } else { VoteKind::Commit };
+    let mut subject = Qc { kind: kind, view: u64::MAX - 3, context: ctx };
+    let block = [3u8; 32];
+    let execution = [4u8; 32];
+    subject.context.epoch += 1;
+    if qc_wire::start_votes(&roster, subject, &block, &execution) != None {
+        return 3;
+    }
+    subject.context = ctx;
+    let mut pool = match qc_wire::start_votes(&roster, subject, &block, &execution) {
+        Some(v) => v,
+        None => {
+            return 4;
+        }
+    };
+    let mut frame = [0u8; 512];
+    let mut first = qc_wire::form_votes(&pool);
+    let mut i: usize = 0;
+    let mut accepted: usize = 0;
+    let q = sumeragi::quorum(npop / 96);
+    while i < cases
+        decreases cases - i
+    {
+        let expected = match read_byte() {
+            Some(v) => v == 1,
+            None => {
+                return 5;
+            }
+        };
+        let used = item(&mut frame);
+        let signed = match qc_wire::decode_vote_frame(&frame, used) {
+            Some(v) => v,
+            None => {
+                return 6;
+            }
+        };
+        let added = qc_wire::insert_vote(&mut pool, &signed);
+        if added != expected {
+            return 7;
+        }
+        if added {
+            accepted += 1;
+        }
+        if accepted == q && added {
+            first = qc_wire::form_votes(&pool);
+        }
+        if accepted < q && qc_wire::form_votes(&pool) != None {
+            return 8;
+        }
+        i += 1;
+    }
+    let last = qc_wire::form_votes(&pool);
+    let exact = matches_rust(first);
+    let retry = matches_rust(last);
+    if exact && retry { 0 } else { 9 }
+}
