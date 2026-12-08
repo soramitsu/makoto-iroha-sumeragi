@@ -489,3 +489,17 @@ pub fn has_timeout_entry(data: &[u8], used: usize) -> bool;
 /// Enclose a canonical no-high TimeoutVote or TimeoutCert in the corresponding
 /// boxed WireMessage for dispatch. Authenticity is checked by the recipient.
 pub fn fresh_timeout_packet(data: &[u8], used: usize, out: &mut [u8]) -> Option<usize>;
+
+/// Verify the stored successful Prepare under the expected admitted key and
+/// exact height, view and block. This permits recomputing only its original R
+/// after a cold clock rewind. The physical signer separately validates the
+/// complete canonical record under its exclusive lock before any release.
+pub fn retained_prepare_result(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    seat: u32,
+    roster: &AdmittedRoster,
+) -> Option<[u8; 32]>;

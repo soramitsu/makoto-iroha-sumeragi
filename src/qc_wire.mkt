@@ -1973,6 +1973,49 @@ fn recorded_result(data: &[u8], used: usize) -> Option<[u8; 32]> {
     if vote.failed || vote.at != vote.end || view != 0 { None } else { Some(execution) }
 }
 
+pub fn retained_prepare_result(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    seat: u32,
+    roster: &AdmittedRoster,
+) -> Option<[u8; 32]> {
+    if record_height(&data, used) != Some(ctx.height) {
+        return None;
+    }
+    let retained = match recorded_prepare(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if retained.state != Preparation::Signed {
+        return None;
+    }
+    let mut value = match retained_field(&data, used, 7) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let recorded_view = word(&data, &mut value, 8);
+    let recorded_block = hash32(&data, &mut value);
+    let digest = hash32(&data, &mut value);
+    if value.failed || value.at != value.end || recorded_view != view || recorded_block != block {
+        return None;
+    }
+    let vote = SignedVote {
+        subject: Qc { context: ctx, view: view, kind: VoteKind::Prepare },
+        block_hash: recorded_block,
+        execution_result: digest,
+        signer: seat,
+        signature: retained.signature,
+    };
+    if verify_vote_admitted(&vote, &roster) { Some(digest) } else { None }
+}
+
 pub fn read_proposal_record(
     data: &[u8],
     used: usize,
