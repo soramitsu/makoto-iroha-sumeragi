@@ -2,7 +2,7 @@ use qc_wire::Certificate;
 use qc_wire::AdmittedRoster;
 use sumeragi::Context;
 
-/// Initial stage and permitted canonical seats in the height-three opening view.
+/// Initial stage and permitted canonical seats in the next ordinary opening view.
 #[derive(Copy)]
 pub struct Opening {
     pub leader: usize,
@@ -12,7 +12,8 @@ pub struct Opening {
 }
 
 /// The supplied epoch permutation must come from the authenticated genesis epoch.
-/// Verify the locally held H2 CommitQC for the stored tuple. The parent voting set
+/// The caller must establish an empty demotion set for the parent and child
+/// from the committed history. Verify the locally held parent CommitQC. The parent voting set
 /// uses the certificate's actual view. Every member can vote at stage one.
 pub fn successor(
     permutation: &[u8; 31],

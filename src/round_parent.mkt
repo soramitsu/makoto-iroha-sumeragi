@@ -44,6 +44,16 @@ fn stage(signers: u32, previous: u32) -> u8
     if (signers & previous) != signers { 1 } else { 0 }
 }
 
+// Both offsets are reduced modulo n first, so the protocol never adds two u64 heights/views.
+fn rotate(slot: usize, offset: usize, seats: usize) -> usize
+    requires 4 <= seats && seats <= 31 && slot < seats && offset < seats
+    ensures result < seats
+    ensures (result == 0) == (slot + offset == 0 || slot + offset == seats)
+{
+    let tail = seats - slot;
+    if offset >= tail { offset - tail } else { slot + offset }
+}
+
 pub fn successor(
     permutation: &[u8; 31],
     seats: usize,
@@ -53,7 +63,10 @@ pub fn successor(
     result_hash: [u8; 32],
     local_qc: &Certificate,
 ) -> Option<Opening> {
-    if parent.height != 2 || parent.epoch != 0 || !sumeragi::global_size(seats) {
+    if parent.height < 2
+        || parent.height == u64::MAX
+        || parent.epoch != 0
+        || !sumeragi::global_size(seats) {
         return None;
     }
     if qc_wire::roster_key(&admitted, (seats - 1) as u32) == None
@@ -79,9 +92,11 @@ pub fn successor(
     if !qc_wire::verify_commit_admitted(&local_qc, parent, &admitted, &block, &result_hash) {
         return None;
     }
-    let parent_first = (2 + ((local_qc.subject.view % (seats as u64)) as usize)) % seats;
+    let slot = (parent.height % (seats as u64)) as usize;
+    let parent_first = rotate(slot, (local_qc.subject.view % (seats as u64)) as usize, seats);
     let previous = set_a(&permutation, seats, parent_first);
-    let active = set_a(&permutation, seats, 3);
+    let first = rotate(slot, 1, seats);
+    let active = set_a(&permutation, seats, first);
     let mut signers = 0u32;
     i = 0;
     while i < local_qc.bitmap_bytes
@@ -92,7 +107,7 @@ pub fn successor(
     }
     let selected = stage(signers, previous);
     Some(Opening {
-        leader: permutation[3] as usize,
+        leader: permutation[first] as usize,
         set_a: active,
         stage: selected,
         eligible_mask: if selected == 1 { all } else { active },
@@ -107,7 +122,7 @@ pub fn attachment(
     has_justify: bool,
     attached: Option<Certificate>,
 ) -> Option<[u8; 32]> {
-    if has_justify || parent.height != 2 || parent.epoch != 0 {
+    if has_justify || parent.height < 2 || parent.height == u64::MAX || parent.epoch != 0 {
         return None;
     }
     let qc = match attached {
