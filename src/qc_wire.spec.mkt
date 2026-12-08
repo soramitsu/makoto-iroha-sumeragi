@@ -393,3 +393,99 @@ pub fn read_proposal_record(
     parent: Option<Certificate>,
     parent_roster: &AdmittedRoster,
 ) -> Option<PrepareRecord>;
+
+/// A decoded individual ordinary timeout without a carried PrepareQC.
+#[derive(Copy)]
+pub struct TimeoutShare {
+    pub context: Context,
+    pub view: u64,
+    pub signer: u32,
+    pub signature: [u8; 96],
+}
+/// Accept the exact typed frame or the Rust boxed Timeout message.
+pub fn decode_fresh_timeout_share(data: &[u8], used: usize) -> Option<TimeoutShare>;
+pub fn encode_fresh_timeout_share(share: &TimeoutShare, out: &mut [u8]) -> Option<usize>;
+pub fn fresh_timeout_statement(ctx: Context, view: u64) -> [u8; 32];
+pub fn valid_fresh_timeout_share(share: &TimeoutShare, roster: &AdmittedRoster) -> bool;
+
+/// The pool accepts exactly this height and view under its own authenticated membership.
+#[derive(Copy)]
+pub struct TimeoutPool {
+    context: Context,
+    view: u64,
+    roster: AdmittedRoster,
+    bitmap: [u8; 4],
+    shares: [u8; 2976],
+    count: usize,
+}
+pub fn timeout_pool(ctx: Context, view: u64, roster: &AdmittedRoster) -> Option<TimeoutPool>;
+pub fn add_timeout(pool: &mut TimeoutPool, share: &TimeoutShare) -> bool;
+/// A fresh local timeout may join f+1 distinct peers before their quorum forms a TC.
+/// A report signed by this same key cannot substitute for its missing local reservation.
+pub fn joins_fresh_timeout(
+    pool: &TimeoutPool,
+    ctx: Context,
+    view: u64,
+    roster: &AdmittedRoster,
+    seat: u32,
+) -> bool;
+/// Form the canonical no-high-PQC timeout certificate from its first exact quorum.
+pub fn form_fresh_timeout(pool: &TimeoutPool, out: &mut [u8]) -> Option<usize>;
+
+/// A physically retained timeout generation before the fresh first change of view.
+/// Election and any individual signing threshold are independently authenticated by the caller.
+pub fn first_timeout_record(ctx: Context, key: &[u8; 48], out: &mut [u8]) -> Option<usize>;
+pub fn is_first_timeout_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+) -> bool;
+
+/// The exact original preceding compact certificate and the validated set of reporting seats.
+#[derive(Copy)]
+pub struct FirstTimeout {
+    context: Context,
+    frame: [u8; 1064],
+    used: usize,
+    digest: [u8; 32],
+    signers: [u8; 4],
+}
+pub fn first_timeout(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+) -> Option<FirstTimeout>;
+pub fn reported_timeout(tc: &FirstTimeout, seat: u32) -> bool;
+pub fn first_view_record(
+    tc: &FirstTimeout,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    vote: &PrepareRecord,
+    proposal: Option<[u8; 96]>,
+    timed_out: bool,
+    lock: Option<Certificate>,
+    out: &mut [u8],
+) -> Option<usize>;
+/// Verify the entire current view-one slot, retaining the original approved TC, the local
+/// timeout when present, both independently verified vote/proposal signatures and any lock.
+pub fn read_first_view_record(
+    data: &[u8],
+    used: usize,
+    tc: &FirstTimeout,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    proposal: Option<[u8; 96]>,
+    timed_out: bool,
+    lock: Option<Certificate>,
+) -> Option<PrepareRecord>;
+pub fn has_timeout_entry(data: &[u8], used: usize) -> bool;
+
+/// Enclose a canonical no-high TimeoutVote or TimeoutCert in the corresponding
+/// boxed WireMessage for dispatch. Authenticity is checked by the recipient.
+pub fn fresh_timeout_packet(data: &[u8], used: usize, out: &mut [u8]) -> Option<usize>;
