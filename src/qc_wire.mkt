@@ -1416,7 +1416,7 @@ pub fn round_record(
     if ctx.height != 2 {
         return None;
     }
-    encode_record(ctx, &key, &block, &execution, &record, proposal, lock, None, &mut out)
+    encode_record(ctx, &key, &block, &execution, &record, false, proposal, lock, None, &mut out)
 }
 pub fn anchored_record(
     ctx: Context,
@@ -1429,22 +1429,69 @@ pub fn anchored_record(
     parent: Option<Certificate>,
     out: &mut [u8],
 ) -> Option<usize> {
+    if !parent_shape(ctx, parent) {
+        return None;
+    }
+    encode_record(ctx, &key, &block, &execution, &record, false, proposal, lock, parent, &mut out)
+}
+
+fn parent_shape(ctx: Context, parent: Option<Certificate>) -> bool {
     match parent {
         Some(cert) => {
             if ctx.height < 3
                 || cert.subject.kind != VoteKind::Commit
                 || cert.subject.context.height != ctx.height - 1
                 || ctx.instance != cert.subject.context.instance {
-                return None;
+                return false;
             }
         }
         None => {
             if ctx.height != 2 {
-                return None;
+                return false;
             }
         }
     };
-    encode_record(ctx, &key, &block, &execution, &record, proposal, lock, parent, &mut out)
+    true
+}
+
+// A complete safety slot can reserve a proposal before the first successful signature.
+pub fn proposal_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+    share: Option<[u8; 96]>,
+    out: &mut [u8],
+) -> Option<usize> {
+    if !parent_shape(ctx, parent) {
+        return None;
+    }
+    let fresh = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
+    let empty_execution = [0u8; 32];
+    encode_record(ctx, &key, &block, &empty_execution, &fresh, true, share, None, parent, &mut out)
+}
+
+pub fn opening_digest(
+    ctx: Context,
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+) -> Option<[u8; 32]> {
+    if !parent_shape(ctx, parent) {
+        return None;
+    }
+    let attachment = match parent {
+        Some(certificate) => match commit_attachment_digest(&certificate) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        },
+        None => {
+            let empty = b"sumeragi/attach\0\0";
+            iroha_hash::hash_prefix(&empty, empty.len())
+        }
+    };
+    Some(signing_digest(1, ctx, 0, &block, &attachment))
 }
 
 fn encode_optional_certificate(
@@ -1477,6 +1524,7 @@ fn encode_record(
     block: &[u8; 32],
     execution: &[u8; 32],
     record: &PrepareRecord,
+    reserved_proposal: bool,
     proposal: Option<[u8; 96]>,
     lock: Option<Certificate>,
     parent: Option<Certificate>,
@@ -1503,20 +1551,23 @@ fn encode_record(
     if !encoded_parent {
         return None;
     }
+    if reserved_proposal || proposal != None {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, 0);
+        encode_wrapped(&mut w, &mut out, &block);
+        empty_option(&mut w, &mut out);
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
     match proposal {
         Some(share) => {
-            let outer = encoder::begin_field(&mut w, &mut out);
-            encoder::write_word(&mut w, &mut out, 1, 1);
-            let inner = encoder::begin_field(&mut w, &mut out);
-            encode_word(&mut w, &mut out, 8, 0);
-            encode_wrapped(&mut w, &mut out, &block);
-            empty_option(&mut w, &mut out);
-            encoder::finish_field(&mut w, &mut out, inner);
-            encoder::finish_field(&mut w, &mut out, outer);
             encode_share(&mut w, &mut out, &share);
         }
         None => {
-            empty_option(&mut w, &mut out);
             empty_option(&mut w, &mut out);
         }
     };
@@ -1838,6 +1889,100 @@ pub fn record_lock(data: &[u8], used: usize) -> Option<Certificate> {
 pub fn record_parent(data: &[u8], used: usize) -> Option<Certificate> {
     record_certificate(&data, used, 4)
 }
+fn recorded_result(data: &[u8], used: usize) -> Option<[u8; 32]> {
+    let mut vote = match retained_field(&data, used, 7) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let view = word(&data, &mut vote, 8);
+    let block = hash32(&data, &mut vote);
+    let execution = hash32(&data, &mut vote);
+    if vote.failed || vote.at != vote.end || view != 0 { None } else { Some(execution) }
+}
+
+pub fn read_proposal_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+    parent_roster: &AdmittedRoster,
+) -> Option<PrepareRecord> {
+    if used > data.len() || !same_epoch(roster.context, ctx) {
+        return None;
+    }
+    let key = match roster_key(&roster, seat) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let share = record_proposal_signature(&data, used);
+    let lock = record_lock(&data, used);
+    let execution = match recorded_result(&data, used) {
+        Some(v) => v,
+        None => [0u8; 32],
+    };
+    match read_scheduled_record(
+        &data,
+        used,
+        ctx,
+        &roster,
+        seat,
+        &block,
+        &execution,
+        share,
+        lock,
+        parent,
+        &parent_roster,
+    ) {
+        Some(state) => match share {
+            Some(signature) => {
+                return Some(PrepareRecord { state: Preparation::Signed, signature: signature });
+            }
+            None => {
+                if state.state == Preparation::Fresh && lock == None {
+                    return Some(PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] });
+                }
+                return None;
+            }
+        },
+        None => {}
+    };
+    match parent {
+        Some(qc) => {
+            if !verify_commit_admitted(
+                &qc,
+                qc.subject.context,
+                &parent_roster,
+                &qc.block_hash,
+                &qc.execution_result,
+            ) {
+                return None;
+            }
+        }
+        None => {}
+    };
+    let mut original = [0u8; 1536];
+    let n = proposal_record(ctx, &key, &block, parent, None, &mut original);
+    if n != Some(used) || used > original.len() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        if data[i] != original[i] {
+            return None;
+        }
+        i += 1;
+    }
+    Some(PrepareRecord { state: Preparation::Reserved, signature: [0u8; 96] })
+}
 pub fn record_proposal_signature(data: &[u8], used: usize) -> Option<[u8; 96]> {
     let mut inner = match retained_field(&data, used, 6) {
         Some(v) => v,
@@ -1928,7 +2073,18 @@ pub fn installed_genesis(
     let none = [0u8; 32];
     let fresh = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
     let mut expected = [0u8; 512];
-    let n = encode_record(genesis, &key, &none, &none, &fresh, None, None, None, &mut expected);
+    let n = encode_record(
+        genesis,
+        &key,
+        &none,
+        &none,
+        &fresh,
+        false,
+        None,
+        None,
+        None,
+        &mut expected,
+    );
     if n != Some(used) || used > expected.len() {
         return false;
     }
@@ -1956,7 +2112,18 @@ fn virgin_genesis_matches_original_installed_stock_record() {
     let zero = [0u8; 32];
     let virgin = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
     let mut dest = [0u8; 512];
-    let n = encode_record(at_genesis, &key, &zero, &zero, &virgin, None, None, None, &mut dest);
+    let n = encode_record(
+        at_genesis,
+        &key,
+        &zero,
+        &zero,
+        &virgin,
+        false,
+        None,
+        None,
+        None,
+        &mut dest,
+    );
     assert n == Some(303);
     let digest = iroha_hash::hash_prefix(&dest, 303);
     assert digest
@@ -2170,4 +2337,32 @@ pub fn key_seat(roster: &AdmittedRoster, key: &[u8; 48]) -> Option<u32> {
         i += 1;
     }
     None
+}
+
+// Stock Core BuildPayload -> ControlWitnessBuilt -> PayloadAuthored at the real H2.
+#[test]
+fn first_leader_reservation_and_success_match_original_core() {
+    let ctx = Context {
+        instance: b"\xae\x92\x40\x94\x47\x55\x1c\x6a\x3b\xf0\xeb\x2a\xb9\x38\x3b\x7b\x12\xad\x77\x45\x55\xe3\x4f\x7d\x34\x8a\x45\xa0\xa5\xfe\x3d\x2b",
+        epoch: 0,
+        epoch_context: b"\x81\x8f\x29\x75\x37\x69\xa1\x93\x86\xe0\x44\x44\x90\xe4\x8f\xfb\x1f\x13\x88\x18\xae\x5e\x36\xcc\x9e\xed\x14\xf8\xa5\xf8\xcc\x1b",
+        height: 2,
+    };
+    let key = b"\xad\x6c\x0a\x98\xd6\x84\x84\x70\x0e\x8f\x69\x14\x3d\x02\xad\x5c\x63\x05\x4a\xcb\x95\x93\x53\xff\xa6\x4c\x5b\x61\x78\x39\x00\x90\xd5\xaa\xc7\x8a\x50\xbf\x84\x99\xba\xa3\x2f\x97\x97\x03\x7b\x87";
+    let block = b"\x9c\x87\x8e\xc4\x50\x25\xa5\x62\x02\xec\xb1\xed\x51\x6a\x02\x03\xfc\x7c\x30\xd9\xce\x35\x4b\x58\xaa\x3b\x78\xa2\x84\xd7\xce\x73";
+    let share = b"\xb9\x8f\xe5\x74\x88\x12\x30\x8e\xda\xab\x96\x6b\x6b\xe7\x1b\x15\xba\x5d\x35\x49\xd3\x95\xc9\xa0\x17\x04\x13\x49\x7d\x28\x28\xa3\x9a\xe0\x4c\x06\xe6\x93\xe6\x7b\x10\xa1\xe4\x45\xa7\x3f\xc6\xb8\x0c\x32\xdd\xaa\x07\x2b\x1d\x99\xfb\xcd\x8b\xb8\x36\xfd\xa5\x2c\x3b\x08\x69\xa1\x29\x9c\xe3\xa9\x2f\xc1\xc6\xef\xb3\xfa\x77\xe6\x24\x39\xfe\x7a\x16\xad\xcf\xdd\xa9\xbc\xbe\x44\xb8\x44\x73\x41";
+    let mut data = [0u8; 512];
+    let first = proposal_record(ctx, &key, &block, None, None, &mut data);
+    assert first == Some(349);
+    let reserved_hash = iroha_hash::hash_prefix(&data, 349);
+    assert reserved_hash
+        == b"\x49\x24\x8e\xa9\x8c\x60\xb2\x9f\x43\xa6\x20\xdf\xb7\x5f\xca\x6f\x85\xf2\xb4\x1c\x3e\xe7\x8d\x69\xb8\xa2\xbf\x40\x13\x22\x6d\x25";
+    let mut truncated = [0u8; 348];
+    let short = proposal_record(ctx, &key, &block, None, None, &mut truncated);
+    assert short == None;
+    let last = proposal_record(ctx, &key, &block, None, Some(share), &mut data);
+    assert last == Some(447);
+    let signed_hash = iroha_hash::hash_prefix(&data, 447);
+    assert signed_hash
+        == b"\xa7\x94\xc2\x2a\x23\x3d\x96\x3f\x79\x65\x69\x89\x48\x65\xfb\x85\x1e\x56\xb0\x55\xe1\xa1\x6a\x68\x34\xda\x60\x34\x77\x04\x9f\x21";
 }

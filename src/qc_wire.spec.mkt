@@ -361,3 +361,35 @@ pub fn verify_origin_share(
     signature: &[u8; 96],
     attachments: &[u8; 32],
 ) -> bool;
+
+/// View-zero signing digest from the original proposal and canonical preceding CommitQC.
+pub fn opening_digest(
+    ctx: Context,
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+) -> Option<[u8; 32]>;
+
+/// Encode a physically reserved proposal, with its original successful signature when present.
+/// The newly reserved slot has no Prepare, lock, timeout, or vote.
+pub fn proposal_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+    share: Option<[u8; 96]>,
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Compare the complete installed slot with the exact proposal and its authenticated parent.
+/// Signed retransmission can recover a later valid Prepare or lock in the same slot. A
+/// reservation without the successful proposal signature has no subsequent vote or lock.
+pub fn read_proposal_record(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    parent: Option<Certificate>,
+    parent_roster: &AdmittedRoster,
+) -> Option<PrepareRecord>;
