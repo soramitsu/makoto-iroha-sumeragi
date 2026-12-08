@@ -50,6 +50,8 @@ pub fn demotions(last: &[u64; 31], seats: usize, height: u64, window: u64) -> Op
 #[derive(Copy)]
 pub struct Roles {
     pub leader: u32,
+    /// Last member of the current view’s ordered Set A, responsible for announcing formed QCs.
+    pub proxy_tail: u32,
     pub set_a: u32,
     pub order: [u8; 31],
     pub skipped: u32,

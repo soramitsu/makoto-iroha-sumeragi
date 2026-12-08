@@ -135,6 +135,7 @@ pub fn roles(
     }
     Some(Roles {
         leader: order[start] as u32,
+        proxy_tail: order[(start + q - 1) % active] as u32,
         set_a: mask,
         order: order,
         skipped: skipped,
