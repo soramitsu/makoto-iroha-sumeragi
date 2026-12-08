@@ -11,7 +11,7 @@ pub struct Opening {
     pub stage: u8,
 }
 
-/// The supplied epoch permutation must come from the authenticated genesis epoch.
+/// The supplied epoch permutation must come from the authenticated incumbent epoch.
 /// The caller must establish an empty demotion set for the parent and child
 /// from the committed history. Verify the locally held parent CommitQC. The parent voting set
 /// uses the certificate's actual view. Every member can vote at stage one.

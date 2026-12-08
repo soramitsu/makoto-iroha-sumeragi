@@ -166,10 +166,7 @@ pub fn with_demotion(
     result_hash: [u8; 32],
     local_qc: &Certificate,
 ) -> Option<Opening> {
-    if parent.height < 2
-        || parent.height == u64::MAX
-        || parent.epoch != 0
-        || !sumeragi::global_size(seats) {
+    if parent.height < 2 || parent.height == u64::MAX || !sumeragi::global_size(seats) {
         return None;
     }
     if qc_wire::roster_key(&admitted, (seats - 1) as u32) == None
@@ -223,7 +220,7 @@ pub fn attachment(
     has_justify: bool,
     attached: Option<Certificate>,
 ) -> Option<[u8; 32]> {
-    if has_justify || parent.height < 2 || parent.height == u64::MAX || parent.epoch != 0 {
+    if has_justify || parent.height < 2 || parent.height == u64::MAX {
         return None;
     }
     let qc = match attached {
