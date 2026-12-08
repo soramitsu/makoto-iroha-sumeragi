@@ -1312,6 +1312,19 @@ pub fn round_record(
     if ctx.height != 2 {
         return None;
     }
+    encode_record(ctx, &key, &block, &execution, &record, proposal, lock, &mut out)
+}
+
+fn encode_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    proposal: Option<[u8; 96]>,
+    lock: Option<Certificate>,
+    out: &mut [u8],
+) -> Option<usize> {
     let mut w = encoder::start(Layout::Compact, 1);
     let suite = safety_suite();
     let contract = safety_contract();
@@ -1623,4 +1636,64 @@ fn retained_proposal_and_prepare_qc_match_stock_locked_record() {
     let hashed = iroha_hash::hash_prefix(&frame, 904);
     assert hashed
         == b"\x35\x14\x9a\x9c\xf5\x29\xdf\xa6\xb5\x3b\xdc\xe7\x6d\xf4\x37\xe7\x08\x1f\x46\xf2\x93\x78\x7a\x53\xa0\x2f\xec\xd7\x32\x60\x59\x55";
+}
+
+/// A virgin operator-installed H1 slot may advance directly to its first H2 reservation.
+/// Match the complete canonical stock bytes, including the original consensus key and epoch.
+pub fn installed_genesis(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+) -> bool {
+    if ctx.height != 2 || ctx.epoch != 0 || !same_epoch(ctx, roster.context) || used > data.len() {
+        return false;
+    }
+    let key = match roster_key(&roster, seat) {
+        Some(v) => v,
+        None => {
+            return false;
+        }
+    };
+    let mut genesis = ctx;
+    genesis.height = 1;
+    let none = [0u8; 32];
+    let fresh = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
+    let mut expected = [0u8; 512];
+    let n = encode_record(genesis, &key, &none, &none, &fresh, None, None, &mut expected);
+    if n != Some(used) || used > expected.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < used
+        decreases used - i
+    {
+        if data[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[test]
+fn virgin_genesis_matches_original_installed_stock_record() {
+    let at_genesis = Context {
+        instance: b"\xae\x92\x40\x94\x47\x55\x1c\x6a\x3b\xf0\xeb\x2a\xb9\x38\x3b\x7b\x12\xad\x77\x45\x55\xe3\x4f\x7d\x34\x8a\x45\xa0\xa5\xfe\x3d\x2b",
+        epoch: 0,
+        epoch_context: b"\x81\x8f\x29\x75\x37\x69\xa1\x93\x86\xe0\x44\x44\x90\xe4\x8f\xfb\x1f\x13\x88\x18\xae\x5e\x36\xcc\x9e\xed\x14\xf8\xa5\xf8\xcc\x1b",
+        height: 1,
+    };
+    let key = b"\x98\xaf\x31\x3c\x61\xdc\x0f\x6d\xc7\xf8\x1a\x1c\x55\xb9\xfb\x1f\xe4\xf4\x1c\xee\x93\x77\x78\xd9\xa2\x34\x27\xdf\xe0\x99\x91\xf3\x6f\xf1\x58\xa3\x96\xb5\x19\xb7\xc4\x61\x34\x6a\xd3\x6d\x71\xa3";
+    let zero = [0u8; 32];
+    let virgin = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
+    let mut dest = [0u8; 512];
+    let n = encode_record(at_genesis, &key, &zero, &zero, &virgin, None, None, &mut dest);
+    assert n == Some(303);
+    let digest = iroha_hash::hash_prefix(&dest, 303);
+    assert digest
+        == b"\x59\xce\x95\x2d\x53\x28\xcd\x85\x71\x36\xe3\x3a\xcc\xa1\x79\x17\x22\xea\xea\x45\xfb\x71\x74\xbf\x2b\xe0\xac\xe1\x03\xd5\xe4\x35";
+    let wrong_height = round_record(at_genesis, &key, &zero, &zero, &virgin, None, None, &mut dest);
+    assert wrong_height == None;
 }

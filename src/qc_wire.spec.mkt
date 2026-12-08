@@ -251,3 +251,14 @@ pub fn read_round_record(
 
 /// Extract a candidate lock from the on-disk record for subsequent read_round_record verification.
 pub fn record_lock(data: &[u8], used: usize) -> Option<Certificate>;
+
+/// Exact fresh H1 FileRecordStore installation for one original generation-zero
+/// consensus key. Require the complete empty stock record for this instance,
+/// epoch and seat before advancing to an authenticated height-two proposal.
+pub fn installed_genesis(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+) -> bool;
