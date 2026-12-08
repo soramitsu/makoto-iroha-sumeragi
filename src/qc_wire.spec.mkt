@@ -503,3 +503,26 @@ pub fn retained_prepare_result(
     seat: u32,
     roster: &AdmittedRoster,
 ) -> Option<[u8; 32]>;
+
+/// The first fallback proposal signs its view-one Core block and the authenticated preceding TC id.
+pub fn first_fallback_digest(tc: &FirstTimeout, block: &[u8; 32]) -> [u8; 32];
+/// Record the elected key's view-one proposal, retaining its actual prior local timeout.
+pub fn first_fallback_proposal(
+    tc: &FirstTimeout,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    share: Option<[u8; 96]>,
+    timed_out: bool,
+    out: &mut [u8],
+) -> Option<usize>;
+/// Recover a complete reservation or successful proposal, including any later
+/// signed Prepare or PrepareQC. An initial H1 store may enter without a local
+/// timeout only when the verified TC itself carries no report from that seat.
+pub fn first_fallback_author(
+    data: &[u8],
+    used: usize,
+    tc: &FirstTimeout,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+) -> Option<PrepareRecord>;

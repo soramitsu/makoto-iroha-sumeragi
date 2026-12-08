@@ -1960,7 +1960,7 @@ pub fn record_lock(data: &[u8], used: usize) -> Option<Certificate> {
 pub fn record_parent(data: &[u8], used: usize) -> Option<Certificate> {
     record_certificate(&data, used, 4)
 }
-fn recorded_result(data: &[u8], used: usize) -> Option<[u8; 32]> {
+fn recorded_result(data: &[u8], used: usize, expected_view: u64) -> Option<[u8; 32]> {
     let mut vote = match retained_field(&data, used, 7) {
         Some(v) => v,
         None => {
@@ -1970,7 +1970,7 @@ fn recorded_result(data: &[u8], used: usize) -> Option<[u8; 32]> {
     let view = word(&data, &mut vote, 8);
     let block = hash32(&data, &mut vote);
     let execution = hash32(&data, &mut vote);
-    if vote.failed || vote.at != vote.end || view != 0 { None } else { Some(execution) }
+    if vote.failed || vote.at != vote.end || view != expected_view { None } else { Some(execution) }
 }
 
 pub fn retained_prepare_result(
@@ -2037,7 +2037,7 @@ pub fn read_proposal_record(
     };
     let share = record_proposal_signature(&data, used);
     let lock = record_lock(&data, used);
-    let execution = match recorded_result(&data, used) {
+    let execution = match recorded_result(&data, used, 0) {
         Some(v) => v,
         None => [0u8; 32],
     };
@@ -3078,4 +3078,101 @@ fn first_timeout_matches_original_installed_seat() {
         == b"\x33\xa8\x8c\xb8\x52\xc5\xc3\x0c\xb3\xac\x05\x07\x65\xe1\xb7\xf6\x3f\x7f\x9d\x52\x47\xaa\x6d\x44\x77\xa6\xc7\xe4\xd1\x10\xa8\xb5";
     let decoded = decode_fresh_timeout_share(&data, 315);
     assert decoded == None;
+}
+
+pub fn first_fallback_digest(tc: &FirstTimeout, block: &[u8; 32]) -> [u8; 32] {
+    let attached = attachment_ids(Some(tc.digest), None);
+    signing_digest(1, tc.context, 1, &block, &attached)
+}
+pub fn first_fallback_proposal(
+    tc: &FirstTimeout,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    share: Option<[u8; 96]>,
+    timed_out: bool,
+    out: &mut [u8],
+) -> Option<usize> {
+    let initial = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
+    let empty = [0u8; 32];
+    encode_view_record(
+        tc.context,
+        &key,
+        &block,
+        &empty,
+        &initial,
+        true,
+        share,
+        None,
+        None,
+        1,
+        timed_out,
+        &tc.frame,
+        tc.used,
+        &mut out,
+    )
+}
+pub fn first_fallback_author(
+    data: &[u8],
+    used: usize,
+    tc: &FirstTimeout,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+) -> Option<PrepareRecord> {
+    let ctx = tc.context;
+    let key = match roster_key(&roster, seat) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if is_first_timeout_record(&data, used, ctx, &roster, seat)
+        || (!reported_timeout(&tc, seat) && installed_genesis(&data, used, ctx, &roster, seat)) {
+        return Some(PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] });
+    }
+    let timed_out = has_timeout_entry(&data, used);
+    if !timed_out && reported_timeout(&tc, seat) {
+        return None;
+    }
+    let proposal = record_proposal_signature(&data, used);
+    match proposal {
+        Some(share) => {
+            let result_hash = match recorded_result(&data, used, 1) {
+                Some(v) => v,
+                None => [0u8; 32],
+            };
+            let lock = record_lock(&data, used);
+            if read_first_view_record(
+                &data,
+                used,
+                &tc,
+                &roster,
+                seat,
+                &block,
+                &result_hash,
+                proposal,
+                timed_out,
+                lock,
+            )
+                == None {
+                return None;
+            }
+            Some(PrepareRecord { state: Preparation::Signed, signature: share })
+        }
+        None => {
+            let mut expected = [0u8; 4096];
+            let calculated = first_fallback_proposal(
+                &tc,
+                &key,
+                &block,
+                None,
+                timed_out,
+                &mut expected,
+            );
+            if !original_bytes(&data, used, &expected, calculated) {
+                return None;
+            }
+            Some(PrepareRecord { state: Preparation::Reserved, signature: [0u8; 96] })
+        }
+    }
 }
