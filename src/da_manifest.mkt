@@ -141,6 +141,55 @@ fn statement(
     bytes
 }
 
+pub fn manifest_digest(
+    context: Context,
+    origin: u64,
+    core: &[u8; 32],
+    content: &[u8; 32],
+) -> [u8; 32] {
+    let prefix = statement(context, origin, &core, &content, 0);
+    sha2::digest(&prefix)
+}
+
+fn row_message(prefix: &[u8; 179], index: u32, size: u32, row: &[u8; 32]) -> [u8; 32] {
+    let mut suffix = [0u8; 40];
+    let mut i: usize = 0;
+    while i < 4
+        invariant i <= 4
+        decreases 4 - i
+    {
+        let shift = (8 * (3 - i)) as u32;
+        suffix[i] = ((index >> shift) & 255) as u8;
+        suffix[4 + i] = ((size >> shift) & 255) as u8;
+        i += 1;
+    }
+    i = 0;
+    while i < 32
+        invariant i <= 32
+        decreases 32 - i
+    {
+        suffix[8 + i] = row[i];
+        i += 1;
+    }
+    let mut hash = sha2::new();
+    sha2::update(&mut hash, &prefix);
+    sha2::update(&mut hash, &suffix);
+    sha2::finalize(&hash)
+}
+
+pub fn row_digest(
+    context: Context,
+    origin: u64,
+    core: &[u8; 32],
+    content: &[u8; 32],
+    index: u32,
+    size: u32,
+    row: &[u8; 32],
+) -> [u8; 32] {
+    let prefix = statement(context, origin, &core, &content, 1);
+    row_message(&prefix, index, size, &row)
+}
+
 fn check_signature(data: &[u8], start: usize, digest: &[u8; 32], author: &[u8; 48]) -> bool {
     if start > data.len() || 96 > data.len() - start {
         return false;
@@ -210,8 +259,7 @@ pub fn verify(
         author[i] = keys[6 + 50 * proposer + i];
         i += 1;
     }
-    let prefix = statement(context, origin_view, &core_hash, &availability_digest, 0);
-    let digest = sha2::digest(&prefix);
+    let digest = manifest_digest(context, origin_view, &core_hash, &availability_digest);
     let signatures = start + content_size;
     let signed = check_signature(&data, signatures, &digest, &author);
     if !signed {
@@ -235,17 +283,7 @@ pub fn verify(
                 return None;
             }
         };
-        let mut suffix = [0u8; 40];
-        i = 0;
-        while i < 4
-            invariant i <= 4
-            decreases 4 - i
-        {
-            let shift = (8 * (3 - i)) as u32;
-            suffix[i] = ((row >> shift) & 255) as u8;
-            suffix[4 + i] = ((size >> shift) & 255) as u8;
-            i += 1;
-        }
+        let mut row_hash = [0u8; 32];
         i = 0;
         while i < 32
             invariant i <= 32
@@ -253,14 +291,11 @@ pub fn verify(
         {
             let index = 32 * row + i;
             let byte = data[start + 4 + index];
-            suffix[8 + i] = byte;
+            row_hash[i] = byte;
             m.commitments[index] = byte;
             i += 1;
         }
-        let mut hash = sha2::new();
-        sha2::update(&mut hash, &row_prefix);
-        sha2::update(&mut hash, &suffix);
-        let message = sha2::finalize(&hash);
+        let message = row_message(&row_prefix, row as u32, size as u32, &row_hash);
         let ok = check_signature(&data, signatures + 96 * (row + 1), &message, &author);
         if !ok {
             return None;

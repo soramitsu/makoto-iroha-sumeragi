@@ -43,3 +43,22 @@ pub fn verify(
 
 pub fn row_length(m: &Manifest, index: usize) -> Option<usize>;
 pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>;
+
+/// SHA-256 of the canonical manifest signing statement for the original author.
+pub fn manifest_digest(
+    context: Context,
+    origin: u64,
+    core: &[u8; 32],
+    content: &[u8; 32],
+) -> [u8; 32];
+
+/// SHA-256 of the canonical row statement, including its index, original byte length and commitment.
+pub fn row_digest(
+    context: Context,
+    origin: u64,
+    core: &[u8; 32],
+    content: &[u8; 32],
+    index: u32,
+    size: u32,
+    row: &[u8; 32],
+) -> [u8; 32];

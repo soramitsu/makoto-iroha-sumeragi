@@ -113,6 +113,17 @@ fn block_{row["height"]}(keys: &[u8], key_bytes: usize, proofs: &[u8], proof_byt
         Some(v) => v,
         None => {{ return 12; }}
     }};
+    let key = match qc_wire::roster_key(&cached, {row["proposer"]}) {{
+        Some(v) => v, None => {{ return 28; }}
+    }};
+    let mut signature = [0u8; 96];
+    let mut j: usize = 0;
+    while j < 96 decreases 96 - j {{
+        signature[j] = table[4 + 32 * m.chunks + j];
+        j += 1;
+    }}
+    let manifest = da_manifest::manifest_digest(expected, {row["origin_view"]}, &core_hash, &content);
+    if !bls_min_pk::verify_aggregate(&key, 48, &manifest, &signature) {{ return 29; }}
     let size: usize = 2 * (({row["payload_len"]} + 7) / 8);
     if m.chunks != 6 || m.encoded_bytes != 6 * size {{ return 13; }}
     let mut i: usize = 0;
@@ -131,6 +142,15 @@ fn block_{row["height"]}(keys: &[u8], key_bytes: usize, proofs: &[u8], proof_byt
         }}
         if da_manifest::row_length(&m, i) != Some(size)
             || da_manifest::row_hash(&m, i) != Some(hash) {{ return 14; }}
+        j = 0;
+        while j < 96 decreases 96 - j {{
+            signature[j] = table[4 + 32 * m.chunks + 96 * (1 + i) + j];
+            j += 1;
+        }}
+        let share = da_manifest::row_digest(expected, {row["origin_view"]}, &core_hash, &content, i as u32, size as u32, &hash);
+        if !bls_min_pk::verify_aggregate(&key, 48, &share, &signature) {{ return 30; }}
+        let other = da_manifest::row_digest(expected, {row["origin_view"]}, &core_hash, &content, i as u32 + 1, size as u32, &hash);
+        if bls_min_pk::verify_aggregate(&key, 48, &other, &signature) {{ return 31; }}
         i += 1;
     }}
     if da_manifest::row_hash(&m, m.chunks) != None {{ return 15; }}
