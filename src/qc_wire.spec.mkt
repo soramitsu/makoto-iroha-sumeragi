@@ -185,3 +185,38 @@ pub fn encode_vote_frame(vote: &SignedVote, out: &mut [u8]) -> Option<usize>;
 
 /// Original compressed public key of an authenticated seat.
 pub fn roster_key(roster: &AdmittedRoster, seat: u32) -> Option<[u8; 48]>;
+
+pub enum Preparation {
+    Fresh,
+    Reserved,
+    Signed,
+}
+#[derive(Copy)]
+pub struct PrepareRecord {
+    pub state: Preparation,
+    pub signature: [u8; 96],
+}
+
+/// Construct the exact stock H2/view-zero initial SafetyRecordEnvelope, including its checksum.
+/// Every proposal, timeout, lock and parent field is absent. Signed records retain the
+/// supplied original share; the reader separately verifies its authenticated seat.
+pub fn initial_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    out: &mut [u8],
+) -> Option<usize>;
+
+/// Recognize only the exact initial envelope or a matching current-view reservation.
+/// Authenticate any retained Prepare before returning its original bytes.
+pub fn read_initial_prepare(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+) -> Option<PrepareRecord>;

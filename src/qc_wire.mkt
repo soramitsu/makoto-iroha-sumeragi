@@ -1128,12 +1128,10 @@ fn current_envelope(data: &[u8], used: usize) -> Option<Cursor> {
     let suite = hash32(&data, &mut outer);
     let contract = hash32(&data, &mut outer);
     let span = field(&data, &mut outer);
-    let suite_tag = b"sumeragi/safety/signature-suite/v1\x00SHA-256(preimage)\x00BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\x00consensus-and-rs16-allowlist/v1";
-    let result_tag = b"sumeragi/safety/certified-result/v1\x00SHA-256(RESULT_TAG||SccpFinalityHeaderV1||H_iroha(RESULT_BODY_TAG||ExecutionResultCommitment))";
     if outer.failed
         || outer.at != outer.end
-        || suite != iroha_hash::hash_prefix(&suite_tag, suite_tag.len())
-        || contract != iroha_hash::hash_prefix(&result_tag, result_tag.len()) {
+        || suite != safety_suite()
+        || contract != safety_contract() {
         return None;
     }
     Some(Cursor { at: span.start, end: span.end, failed: false })
@@ -1263,4 +1261,225 @@ pub fn roster_key(roster: &AdmittedRoster, seat: u32) -> Option<[u8; 48]> {
         i += 1;
     }
     Some(key)
+}
+
+fn safety_suite() -> [u8; 32] {
+    let suite_tag = b"sumeragi/safety/signature-suite/v1\x00SHA-256(preimage)\x00BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\x00consensus-and-rs16-allowlist/v1";
+    iroha_hash::hash_bytes(&suite_tag)
+}
+fn safety_contract() -> [u8; 32] {
+    let result_tag = b"sumeragi/safety/certified-result/v1\x00SHA-256(RESULT_TAG||SccpFinalityHeaderV1||H_iroha(RESULT_BODY_TAG||ExecutionResultCommitment))";
+    iroha_hash::hash_bytes(&result_tag)
+}
+
+fn empty_option(w: &mut encoder::Writer, out: &mut [u8]) {
+    let none = [0u8];
+    encoder::write_field(&mut w, &mut out, &none);
+}
+
+pub fn initial_record(
+    ctx: Context,
+    key: &[u8; 48],
+    block: &[u8; 32],
+    execution: &[u8; 32],
+    record: &PrepareRecord,
+    out: &mut [u8],
+) -> Option<usize> {
+    if ctx.height != 2 {
+        return None;
+    }
+    let mut w = encoder::start(Layout::Compact, 1);
+    let suite = safety_suite();
+    let contract = safety_contract();
+    encode_wrapped(&mut w, &mut out, &suite);
+    encode_wrapped(&mut w, &mut out, &contract);
+    let root = encoder::begin_field(&mut w, &mut out);
+    encode_wrapped(&mut w, &mut out, &ctx.instance);
+    let epoch = encoder::begin_field(&mut w, &mut out);
+    encode_word(&mut w, &mut out, 8, ctx.epoch);
+    encode_wrapped(&mut w, &mut out, &ctx.epoch_context);
+    encoder::finish_field(&mut w, &mut out, epoch);
+    let pk = encoder::begin_field(&mut w, &mut out);
+    let vec = encoder::begin_field(&mut w, &mut out);
+    encoder::write_bytes(&mut w, &mut out, &key);
+    encoder::finish_field(&mut w, &mut out, vec);
+    encoder::finish_field(&mut w, &mut out, pk);
+    encode_word(&mut w, &mut out, 8, ctx.height);
+    empty_option(&mut w, &mut out);
+    empty_option(&mut w, &mut out);
+    empty_option(&mut w, &mut out);
+    if record.state == Preparation::Fresh {
+        empty_option(&mut w, &mut out);
+    } else {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, 0);
+        encode_wrapped(&mut w, &mut out, &block);
+        encode_wrapped(&mut w, &mut out, &execution);
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    }
+    if record.state == Preparation::Signed {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        encode_wrapped(&mut w, &mut out, &record.signature);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    empty_option(&mut w, &mut out);
+    empty_option(&mut w, &mut out);
+    empty_option(&mut w, &mut out);
+    encoder::finish_field(&mut w, &mut out, root);
+    let name = b"iroha_sumeragi::SafetyRecordEnvelope";
+    let schema = sha256::schema_hash(&name);
+    let sealed = encoder::seal(&w, &mut out, &schema);
+    let n = match sealed {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if n > out.len() || out.len() - n < 32 {
+        return None;
+    }
+    let checksum = iroha_hash::hash_prefix(&out, n);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[n + i] = checksum[i];
+        i += 1;
+    }
+    Some(n + 32)
+}
+
+pub fn read_initial_prepare(
+    data: &[u8],
+    used: usize,
+    ctx: Context,
+    roster: &AdmittedRoster,
+    seat: u32,
+    block: &[u8; 32],
+    execution: &[u8; 32],
+) -> Option<PrepareRecord> {
+    if !same_epoch(roster.context, ctx) || ctx.height != 2 {
+        return None;
+    }
+    let key = match roster_key(&roster, seat) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut fields = match current_envelope(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut i: usize = 0;
+    while i < 7
+        decreases 7 - i
+    {
+        let skipped = field(&data, &mut fields);
+        i += 1;
+    }
+    let prepare = field(&data, &mut fields);
+    let signature = field(&data, &mut fields);
+    if fields.failed {
+        return None;
+    }
+    let opt = match payload::read_option(&data, signature.start, signature.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if opt.end != signature.end {
+        return None;
+    }
+    let mut record = PrepareRecord { state: Preparation::Fresh, signature: [0u8; 96] };
+    if opt.tag == 1 {
+        let mut inner = Cursor { at: opt.start, end: opt.end, failed: false };
+        let sig = field(&data, &mut inner);
+        if inner.failed || inner.at != inner.end || sig.end - sig.start != 96 {
+            return None;
+        }
+        record.state = Preparation::Signed;
+        i = 0;
+        while i < 96
+            decreases 96 - i
+        {
+            record.signature[i] = data[sig.start + i];
+            i += 1;
+        }
+    } else if prepare.end - prepare.start != 1 || data[prepare.start] != 0 {
+        record.state = Preparation::Reserved;
+    }
+    // Compare the entire canonical envelope. This also refuses newer views, other slots,
+    // any additional certificates, different values, and malformed non-absent wrappers.
+    let mut expected = [0u8; 1024];
+    let n = initial_record(ctx, &key, &block, &execution, &record, &mut expected);
+    if n != Some(used) || used > expected.len() {
+        return None;
+    }
+    i = 0;
+    while i < used
+        decreases used - i
+    {
+        if data[i] != expected[i] {
+            return None;
+        }
+        i += 1;
+    }
+    if record.state == Preparation::Signed {
+        let vote = SignedVote {
+            subject: Qc { kind: VoteKind::Prepare, context: ctx, view: 0 },
+            block_hash: block,
+            execution_result: execution,
+            signer: seat,
+            signature: record.signature,
+        };
+        if !verify_vote_admitted(&vote, &roster) {
+            return None;
+        }
+    }
+    Some(record)
+}
+
+// Golden hashes of the complete original envelopes emitted by the stock Core for
+// the H2 fixture in the peer's tools/commit_recovery/first_prepare.rs.
+#[test]
+fn canonical_first_prepare_records_match_stock() {
+    let ctx = Context { instance: [1u8; 32], epoch: 5, epoch_context: [2u8; 32], height: 2 };
+    let key = b"\x8d\xa3\x81\x36\x32\x2f\xde\x41\x9c\xfb\x24\x9b\xc4\x17\x3f\xb8\xe5\xe5\x95\x4b\xe4\x76\x41\xb6\x8b\x74\xe5\x4a\x7c\xe6\x2a\x5f\x41\x0f\x98\xc0\x27\x58\xb4\x98\x9e\xce\xa0\x42\xe3\xec\x8c\x83";
+    let block = b"\xe9\x84\x7c\x60\x25\x0e\x30\x0e\xa2\xf1\x7c\x30\xf1\x3c\x79\x0d\x1e\x87\x6d\xad\xd7\x92\x82\x12\x39\x78\x40\x5a\xbc\xa5\x6b\x61";
+    let result_digest = [4u8; 32];
+    let mut bytes = [0u8; 512];
+    let mut record = PrepareRecord {
+        state: Preparation::Fresh,
+        signature: b"\x85\x73\x28\x42\xaa\x2d\xfb\x72\xbb\x9a\xb4\x80\x0a\xb5\x80\x07\x52\x1f\xa6\x06\x5f\x45\xbe\xb8\x5c\xd0\x17\xeb\x05\x01\x6e\xca\xad\x5d\x7c\x2e\xb5\x59\x75\x0c\xbe\x82\x88\x9d\x1c\xb9\xbb\x29\x13\xb2\xe5\x22\x04\xf4\x2a\x28\x2f\x33\x96\xb9\xb9\x01\x60\xff\x12\xe9\x0c\x37\x67\xa7\x55\x6c\xd3\x04\x67\xc4\x75\x49\xd1\xc0\x94\x5d\x13\x4f\x9f\xf5\xb9\xf8\x75\x56\xae\x82\xf7\x8c\x30\x65",
+    };
+    let initial_n = initial_record(ctx, &key, &block, &result_digest, &record, &mut bytes);
+    assert initial_n == Some(303);
+    let initial_hash = iroha_hash::hash_prefix(&bytes, 303);
+    assert initial_hash
+        == b"\x40\xb9\x40\x74\x71\xbb\xcb\x15\x26\xe0\x0b\x19\xac\x26\x91\x1e\x63\x86\x70\xb9\xdd\x49\x1a\x7d\x7e\x07\x86\xf7\xf9\x59\x37\x1b";
+    record.state = Preparation::Reserved;
+    let reserved_n = initial_record(ctx, &key, &block, &result_digest, &record, &mut bytes);
+    assert reserved_n == Some(381);
+    let reserved_hash = iroha_hash::hash_prefix(&bytes, 381);
+    assert reserved_hash
+        == b"\x5b\xd3\xc8\x09\x62\xb2\xc7\x9a\x82\xf1\xc7\x50\x8b\xb1\xe3\x1e\xc7\x3c\xad\xe3\x71\x5c\xdf\xfb\x34\xc4\x36\x14\x88\x64\x5f\xed";
+    record.state = Preparation::Signed;
+    let signed_n = initial_record(ctx, &key, &block, &result_digest, &record, &mut bytes);
+    assert signed_n == Some(479);
+    let signed_hash = iroha_hash::hash_prefix(&bytes, 479);
+    assert signed_hash
+        == b"\x9d\x52\x83\xed\x6e\x67\x78\xc9\x5e\x94\x68\x59\xa0\x9a\x00\x7d\x1b\x62\xdc\xf0\x06\xee\xf9\x67\x2f\x19\xfb\x2f\x60\xa1\x82\x49";
+    let mut short = [0u8; 100];
+    let missing = initial_record(ctx, &key, &block, &result_digest, &record, &mut short);
+    assert missing == None;
 }
