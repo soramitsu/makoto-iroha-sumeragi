@@ -63,18 +63,22 @@ fn lock_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
 }
 
 fn timeout_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
-    if !prior.has_timeout {
+    if prior.has_timeout {
+        if !next.has_timeout || next.timeout_view < prior.timeout_view {
+            return false;
+        }
+        if next.timeout_view == prior.timeout_view {
+            return next.has_timeout_high == prior.has_timeout_high
+                && (!prior.has_timeout_high
+                    || next.timeout_high.subject.view == prior.timeout_high.subject.view);
+        }
+    } else if !next.has_timeout {
         return true;
     }
-    if !next.has_timeout || next.timeout_view < prior.timeout_view {
-        return false;
-    }
-    if next.timeout_view > prior.timeout_view {
-        return true;
-    }
-    next.has_timeout_high == prior.has_timeout_high
-        && (!prior.has_timeout_high
-            || next.timeout_high.subject.view == prior.timeout_high.subject.view)
+    // SR8: a timeout view this record reserves carries the lock written with it (SR25), so a
+    // lock this key voted Commit on is never hidden from a later TC's high PrepareQC.
+    !next.has_lock
+        || (next.has_timeout_high && next.timeout_high.subject.view >= next.lock.subject.view)
 }
 
 pub fn successor(prior: &SafetyRecord, next: &SafetyRecord) -> Verdict {
@@ -345,4 +349,53 @@ fn only_the_reserved_value_is_signed() {
     signed.prepare_signature = [3u8; 96];
     let kept = covers(Scheme::Bls, &signed, &request);
     assert kept.verdict == Verdict::Allowed && kept.retained && kept.signature == [3u8; 96];
+}
+
+#[test]
+fn a_fresh_timeout_carries_at_least_the_recorded_lock() {
+    let mut prior = qc_wire::empty_record();
+    prior.context.height = 5;
+    prior.has_lock = true;
+    prior.lock.subject.kind = VoteKind::Prepare;
+    prior.lock.subject.view = 4;
+    prior.lock.block_hash = [7u8; 32];
+    prior.lock.execution_result = [8u8; 32];
+    let mut carried = prior;
+    carried.has_timeout = true;
+    carried.timeout_view = 6;
+    carried.has_timeout_high = true;
+    carried.timeout_high = prior.lock;
+    let check1 = successor(&prior, &carried);
+    assert check1 == Verdict::Allowed;
+    let mut dropped = carried;
+    dropped.has_timeout_high = false;
+    let check2 = successor(&prior, &dropped);
+    assert check2 == Verdict::Timeout;
+    let mut lowered = carried;
+    lowered.timeout_high.subject.view = 3;
+    let check3 = successor(&prior, &lowered);
+    assert check3 == Verdict::Timeout;
+    // A later timeout of the same record must carry it too.
+    let mut later = dropped;
+    later.timeout_view = 9;
+    let check4 = successor(&carried, &later);
+    assert check4 == Verdict::Timeout;
+    // Nor below a lock raised in the same record.
+    let mut behind = carried;
+    behind.lock.subject.view = 5;
+    let check7 = successor(&prior, &behind);
+    assert check7 == Verdict::Timeout;
+    // The recorded timeout itself is kept as it was signed, even after the lock rises.
+    let mut raised = carried;
+    raised.lock.subject.view = 6;
+    let check5 = successor(&carried, &raised);
+    assert check5 == Verdict::Allowed;
+    // Without a durable lock a timeout may carry nothing.
+    let mut bare = qc_wire::empty_record();
+    bare.context.height = 5;
+    let mut first = bare;
+    first.has_timeout = true;
+    first.timeout_view = 0;
+    let check6 = successor(&bare, &first);
+    assert check6 == Verdict::Allowed;
 }

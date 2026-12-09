@@ -13,6 +13,10 @@ use round_crypto::Scheme;
 /// not durable. Within a height a record never lowers or rewrites a reservation: the
 /// proposal, Prepare, lock, timeout and high TC views never decrease, a view keeps its value
 /// (the timeout its high QC view) and a retained signature is never dropped or changed.
+/// A record that reserves a new timeout view carries a high QC of at least the lock written
+/// with it (SR8, SR25), so the lock behind a Commit is never hidden from a later TC; the
+/// recorded timeout is re-signed unchanged after the lock rises. The guard does not verify
+/// certificates and does not apply the voter TC rule (SR10); the round machine does.
 /// A request is signed only when the durable record reserves exactly its value at its view
 /// and its preimage is the canonical one of that value. A Prepare or Commit is refused at or
 /// below a recorded timeout (SR4, SR6). Every rule accepts each transition and signature of
