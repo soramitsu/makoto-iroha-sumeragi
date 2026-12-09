@@ -48,6 +48,8 @@ fn push(out: Choice, i: usize, has: bool, view: u64) -> Choice
             && result.hq[result.high_index] == result.high_view
     ensures forall |j in 0..result.count|
         result.has_hq[j] ==> result.has_high && result.hq[j] <= result.high_view
+    ensures has ==> result.has_high && view <= result.high_view
+    ensures out.has_high ==> result.has_high && out.high_view <= result.high_view
 {
     let mut next = out;
     let at = out.count;
@@ -69,6 +71,22 @@ fn push(out: Choice, i: usize, has: bool, view: u64) -> Choice
     next
 }
 
+// A present vote carrying a view strictly above every one seen so far.
+fn beats(present: bool, has: bool, view: u64, found: bool, best: u64) -> bool
+    ensures result == (present && has && (!found || view > best))
+{
+    if !present {
+        return false;
+    }
+    if !has {
+        return false;
+    }
+    if !found {
+        return true;
+    }
+    view > best
+}
+
 pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31]) -> Choice {
     let mut out = Choice {
         formed: false,
@@ -87,11 +105,34 @@ pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31
         return out;
     }
     let q = n - (n - 1) / 3;
+    // The top-ranked vote: the lowest present seat carrying the highest view. Nobody
+    // outranks it, so its rank is 0 < q and Rust always keeps it.
+    let mut found = false;
+    let mut best: u64 = 0;
+    let mut top: usize = 0;
+    let mut s: usize = 0;
+    while s < n
+        invariant s <= n && n <= 31
+        invariant found ==> top < s && has_hq[top] && hq[top] == best
+        invariant forall |k in 0..s| present[k] && has_hq[k] ==> found && hq[k] <= best
+        decreases n - s
+    {
+        let better = beats(present[s], has_hq[s], hq[s], found, best);
+        if better {
+            found = true;
+            best = hq[s];
+            top = s;
+        }
+        s += 1;
+    }
     let mut i: usize = 0;
     while i < n
         invariant i <= n && 1 <= n && n <= 31
         invariant out.count <= i
         invariant q == n - (n - 1) / 3
+        invariant found ==> top < n && has_hq[top] && hq[top] == best
+        invariant forall |k in 0..n| present[k] && has_hq[k] ==> found && hq[k] <= best
+        invariant found && top < i ==> out.has_high && best <= out.high_view
         invariant forall |j in 1..out.count| out.seats[j - 1] < out.seats[j]
         invariant out.count > 0 ==> (out.seats[out.count - 1] as usize) < i
         invariant out.has_high
@@ -104,7 +145,13 @@ pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31
     {
         if present[i] {
             let rank = ahead(n, i, &present, &has_hq, &hq);
-            if rank < q {
+            let mut take = rank < q;
+            if found {
+                if i == top {
+                    take = true;
+                }
+            }
+            if take {
                 out = push(out, i, has_hq[i], hq[i]);
             }
         }
