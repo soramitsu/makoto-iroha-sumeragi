@@ -652,6 +652,54 @@ fn malformed_timeout_certificates_do_not_change_the_view() {
     assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
 }
 
+// A TC whose high PrepareQC conflicts with the lock: below it, the lock stays; above it, the
+// lock moves to the TC's block (SR7: the highest-view PrepareQC, whatever its block).
+#[test]
+fn a_tc_high_qc_never_lowers_the_lock() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let other = [11u8; 32];
+    let none = [false; 31];
+    let zero = [0u64; 31];
+    let tc0 = tc(0, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 1, 0, &tc0, &mut t);
+    let tc1 = tc(1, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 2, 0, &tc1, &mut t);
+    let lock2 = qc(VoteKind::Prepare, 2, 1, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 3, 0, &lock2, &mut t);
+    let s0 = round_machine::summary(&m);
+    assert s0.view == 2 && s0.has_lock && s0.lock_view == 2 && s0.lock_block == b;
+    let mut on = [false; 31];
+    on[0] = true;
+    let mut hq1 = [0u64; 31];
+    hq1[0] = 1;
+    let low = qc(VoteKind::Prepare, 1, 1, &other, &r, 13);
+    let below = tc(2, 1, seats3(0, 2, 3), 3, &on, &hq1, true, low);
+    give_tc(&mut m, &mut fx, now + 4, 0, &below, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert s1.view == 3 && s1.high_tc_view == 2 && s1.lock_view == 2 && s1.lock_block == b;
+    let mut hq3 = [0u64; 31];
+    hq3[0] = 3;
+    let high = qc(VoteKind::Prepare, 3, 1, &other, &r, 13);
+    let above = tc(3, 1, seats3(0, 2, 3), 3, &on, &hq3, true, high);
+    give_tc(&mut m, &mut fx, now + 5, 0, &above, &mut t);
+    let s2 = round_machine::summary(&m);
+    assert s2.view == 4 && s2.lock_view == 3 && s2.lock_block == other;
+    // The timeout of view 4 carries the lock of view 3.
+    tick(&mut m, &mut fx, now + 1000000, &mut t);
+    let s3 = round_machine::summary(&m);
+    let v40 = signed(&t, 3, 1, 4);
+    assert s3.timeout_view == 4 && v40 == 1 && t.durable.has_timeout_high;
+    assert t.durable.timeout_high.subject.view == 3;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
 #[test]
 fn the_last_view_is_reachable_and_its_certificate_is_dropped() {
     let own: u32 = 1;
