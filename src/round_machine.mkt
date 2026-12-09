@@ -1364,6 +1364,34 @@ fn note_seen(m: &mut Machine, block: &[u8; 32], mask: u32, listed: u32) {
     m.seen_listed[at] = listed;
 }
 
+// Keep the two latest heights at which each seat was a skipped leader of an evidence header:
+// the latest one inside the window [h − 1 − W, h − 2] of the next height is one of them.
+fn record_skips(m: &mut Machine, height: u64, mask: u32) {
+    let n = n_of(&m);
+    let mut seat: usize = 0;
+    while seat < n
+        decreases n - seat
+    {
+        if bit(mask, seat as u32) && m.skip_last[seat] != height && m.skip_prev[seat] != height {
+            if height > m.skip_last[seat] {
+                m.skip_prev[seat] = m.skip_last[seat];
+                m.skip_last[seat] = height;
+            } else if height > m.skip_prev[seat] {
+                m.skip_prev[seat] = height;
+            }
+        }
+        seat += 1;
+    }
+}
+
+// A header from the block store: demotion evidence iff it names at most f skipped leaders.
+fn remember_header(m: &mut Machine, height: u64, mask: u32, listed: u32) {
+    if height <= m.settings.genesis || listed > f_of(&m) as u32 {
+        return;
+    }
+    record_skips(&mut m, height, mask);
+}
+
 // A committed header is demotion evidence iff it names at most f skipped leaders.
 fn remember_commit(m: &mut Machine, height: u64, block: &[u8; 32]) {
     let f = f_of(&m) as u32;
@@ -1373,17 +1401,7 @@ fn remember_commit(m: &mut Machine, height: u64, block: &[u8; 32]) {
     {
         if m.seen_on[i] && read32(&m.seen_block, i * 32) == block && m.seen_listed[i] <= f {
             let mask = m.seen_mask[i];
-            let n = n_of(&m);
-            let mut seat: usize = 0;
-            while seat < n
-                decreases n - seat
-            {
-                if bit(mask, seat as u32) && m.skip_last[seat] != height {
-                    m.skip_prev[seat] = m.skip_last[seat];
-                    m.skip_last[seat] = height;
-                }
-                seat += 1;
-            }
+            record_skips(&mut m, height, mask);
             return;
         }
         i += 1;
@@ -3847,6 +3865,10 @@ pub fn output(fx: &Effects, i: usize) -> Output {
     }
 }
 
+pub fn no_headers() -> Headers {
+    Headers { count: 0, height: [0u64; 64], skipped: [0u32; 64], listed: [0u32; 64] }
+}
+
 pub fn persisted(fx: &Effects, i: usize) -> SafetyRecord {
     if i == 0 {
         return fx.record0;
@@ -3930,6 +3952,7 @@ pub fn start(
     tip: &Tip,
     has_record: bool,
     record: &SafetyRecord,
+    headers: &Headers,
     fx: &mut Effects,
 ) -> Machine {
     clear(&mut fx);
@@ -4087,6 +4110,15 @@ pub fn start(
     }
     if (committee.own as usize) >= n {
         m.signs = false;
+    }
+    let mut i: usize = 0;
+    while i < headers.count && i < 64
+        decreases 64 - i
+    {
+        if headers.height[i] <= tip.height {
+            remember_header(&mut m, headers.height[i], headers.skipped[i], headers.listed[i]);
+        }
+        i += 1;
     }
     compute_topology(&mut m, tip.height);
     let mut t = task(t_enter_height());
@@ -4335,11 +4367,22 @@ pub fn on_authored(
     end(&mut m, &mut fx);
 }
 
-pub fn on_build_empty(m: &mut Machine, now: u64, height: u64, view: u64, fx: &mut Effects) {
+pub fn on_built(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    view: u64,
+    payload: bool,
+    fx: &mut Effects,
+) {
     let ok = begin(&mut m, now, &mut fx);
-    if ok && m.build == 2 && height == m.height && view == m.view {
-        m.build = 3;
-        m.build_at = sat_add(m.now, m.settings.chain.payload_retry_interval);
+    if ok && !m.awaiting && m.build == 2 && height == m.height && view == m.view {
+        if payload {
+            m.build_at = max64();
+        } else {
+            m.build = 3;
+            m.build_at = sat_add(m.now, m.settings.chain.payload_retry_interval);
+        }
     }
     end(&mut m, &mut fx);
 }
@@ -4354,11 +4397,20 @@ pub fn on_body(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mu
     end(&mut m, &mut fx);
 }
 
-pub fn on_applied(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mut Effects) {
+pub fn on_applied(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    block: &[u8; 32],
+    skipped: u32,
+    listed: u32,
+    fx: &mut Effects,
+) {
     let ok = begin(&mut m, now, &mut fx);
     let committed = (height == m.tip.height && m.tip.block == block) || height < m.tip.height;
     if ok && height == sat_add(m.applied, 1) && committed {
         m.applied = height;
+        remember_header(&mut m, height, skipped, listed);
         if !m.awaiting && sat_add(height, 1) == m.height {
             go_code(&mut m, t_maybe_execute());
         }
@@ -4442,4 +4494,137 @@ pub fn leader(m: &Machine, view: u64) -> u32 {
 
 pub fn tip(m: &Machine) -> Tip {
     m.tip
+}
+
+#[test]
+fn a_view_timeout_is_persisted_before_it_is_signed_and_noise_is_ignored() {
+    let ctx = Context { instance: [7u8; 32], epoch: 0, epoch_context: [224u8; 32], height: 0 };
+    let mut keys = [0u8; 1488];
+    let mut s: usize = 0;
+    while s < 4
+        decreases 4 - s
+    {
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            keys[s * 48 + j] = (s + 1) as u8;
+            j += 1;
+        }
+        s += 1;
+    }
+    let committee = Committee {
+        context: ctx,
+        seats: 4,
+        keys: keys,
+        key_len: 32,
+        own: 1,
+        record_key: [2u8; 48],
+        leader_seed: [226u8; 32],
+    };
+    let settings = Settings {
+        scheme: Scheme::Simulated,
+        genesis: 0,
+        window: 128,
+        local: LocalParams {
+            t_base: 2000,
+            t_max: 30000,
+            start_cap: 4,
+            decay_after: 8,
+            rebroadcast_interval: 500,
+            status_keepalive: 5000,
+            build_timeout: 200,
+            fetch_retry: 250,
+            sync_batch: 16,
+            sync_retry: 1000,
+            sync_max_bytes: 4194304,
+            max_observers: 0,
+        },
+        chain: ChainParams {
+            block_time: 1000,
+            payload_retry_interval: 5000,
+            e_max: 4000,
+            a_max: 1000,
+            max_block_bytes: 16777216,
+            epoch_length: 3600,
+        },
+    };
+    let mut record = qc_wire::empty_record();
+    record.context = Context {
+        instance: [7u8; 32],
+        epoch: 0,
+        epoch_context: [224u8; 32],
+        height: 1,
+    };
+    record.key = [2u8; 48];
+    let tip = Tip {
+        height: 0,
+        block: [3u8; 32],
+        outcome: [4u8; 32],
+        has_qc: false,
+        qc: blank_cert(),
+    };
+    let roster = qc_wire::empty_roster();
+    let headers = no_headers();
+    let mut fx = new_effects();
+    let mut m = start(
+        &committee,
+        &settings,
+        false,
+        &roster,
+        1000000,
+        &tip,
+        true,
+        &record,
+        &headers,
+        &mut fx,
+    );
+    assert !fx.has_sign;
+    assert fx.output_count == 0;
+    assert fx.deadline != 18446744073709551615u64;
+    let noise = [1u8, 2, 3, 4];
+    on_message(&mut m, 1000001, 2, &noise, 4, &mut fx);
+    assert fx.output_count == 0;
+    assert !fx.has_sign;
+    on_timer(&mut m, 1100000, &mut fx);
+    assert fx.has_sign;
+    assert fx.sign.kind == SignKind::Timeout;
+    assert fx.sign.view == 0;
+    // A view-0 leader also asks for its build first; the record is the last output.
+    let first = output(&fx, fx.output_count - 1);
+    assert fx.record_count == 1;
+    assert first.index == 0;
+    assert first.kind == OutputKind::Persist;
+    assert fx.record0.has_timeout;
+    assert fx.record0.timeout_view == 0;
+    let mut key = [0u8; 48];
+    let mut j: usize = 0;
+    while j < 32
+        decreases 32 - j
+    {
+        key[j] = 2;
+        j += 1;
+    }
+    let r = fx.sign;
+    let sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
+    on_signed(&mut m, 1100000, &sig, &mut fx);
+    // The timeout goes out, then the same tick's rebroadcast cadence (also due) re-sends it.
+    let sent = output(&fx, 0);
+    let again = output(&fx, 1);
+    assert fx.output_count == 2;
+    assert sent.kind == OutputKind::Broadcast;
+    assert sent.count == 3;
+    assert sent.index == 0;
+    assert again.kind == OutputKind::Broadcast;
+    assert fx.frame_len[1] == fx.frame_len[0];
+    let part = qc_wire::wire_part(&fx.frames, fx.frame_len[0]);
+    let tag = match part {
+        Some(p) => p.tag,
+        None => 99,
+    };
+    assert tag == 3;
+    let st = summary(&m);
+    assert st.has_timeout;
+    assert st.timeout_view == 0;
+    assert st.guard_refusals == 0;
 }

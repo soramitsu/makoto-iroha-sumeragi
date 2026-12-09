@@ -38,10 +38,25 @@ use view_change::RestartPlan;
 ///   is reused without signing, and nothing is persisted until the next signing step.
 /// - Votes of the current view at stage 0–1 go to the proxy tail, at stage 2 to every other
 ///   member; f + 1 other signers in the view raise stage 2 (§5.2, votes.rs).
+/// - The demotion set of height h reads only headers of heights h − 1 − W ..= h − 2 (§2.1,
+///   topology.rs `demotion_window`); Rust learns them from applied headers and
+///   `Init.recent_headers`, so a restarted machine needs `Headers` and `on_applied`'s skipped
+///   leaders: a proposal it never saw cannot tell it.
+/// - A non-empty `PayloadBuilt` lifts the build deadline until the payload is authored
+///   (propose.rs `on_payload_built`); an empty one retries after `payload_retry_interval`.
+/// - The rebroadcast cadence of a tick re-sends the own timeout of the view even when the same
+///   tick has just signed it (timers.rs `on_tick` order).
 ///
-/// Not modelled (the caller or other modules own them): Status emission, payload and block
-/// sync, availability chunks, probe echoes (R2), R5 recommit, committee changes (one epoch
-/// committee for every height), evidence frames (reported as `Defect` notes only).
+/// Deliberate differences from Rust: `Commit` is output when the height is decided, while
+/// Rust holds `CommitBlock` until the body is stored (round.rs `flush_pending_apply`); the
+/// host applies committed blocks in height order once it holds their bodies. The deadline
+/// covers only the round's timers: Status keep-alives, probes, payload fetch retries and
+/// block sync wake a Rust core earlier and belong to the host.
+///
+/// Not modelled (the caller or other modules own them): Status emission and proposal
+/// re-push on request, payload and block sync, availability chunks, control witnesses,
+/// probe echoes (R2), R5 recommit, committee changes (one epoch committee for every height),
+/// evidence frames (reported as `Defect` notes only).
 #[derive(Copy)]
 pub struct Committee {
     /// Instance and scheduling epoch; `height` is ignored.
@@ -76,6 +91,18 @@ pub struct Tip {
     pub outcome: [u8; 32],
     pub has_qc: bool,
     pub qc: Certificate,
+}
+
+/// Committed headers the block store holds at or below the tip (Rust `Init.recent_headers`),
+/// for the demotion set `D_h` (§2.1): the height, the seats among the header's skipped
+/// leaders (bit `s` for seat `s`) and how many skipped leaders the header lists. Only headers
+/// of the last `window + 2` heights matter; entries past `count` are ignored.
+#[derive(Copy)]
+pub struct Headers {
+    pub count: usize,
+    pub height: [u64; 64],
+    pub skipped: [u32; 64],
+    pub listed: [u32; 64],
 }
 
 pub enum SignKind {
@@ -119,7 +146,7 @@ pub enum OutputKind {
     /// Execute block `block` of `height` and answer with `on_executed`.
     Execute,
     /// Build and author a fresh proposal for (`height`, `view`) whose header lists the
-    /// skipped leaders `to[..count]`; answer with `on_authored` or `on_build_empty`.
+    /// skipped leaders `to[..count]`; answer with `on_built`, then `on_authored`.
     Build,
     /// Publish the own proposal of `block` at (`height`, `view`) with `publish_*`.
     Publish,
@@ -402,6 +429,8 @@ pub struct Machine {
 
 /// An empty `Effects` for the caller to pass in (every input clears it first).
 pub fn new_effects() -> Effects;
+/// No recent headers.
+pub fn no_headers() -> Headers;
 /// Output `i` of `fx`.
 pub fn output(fx: &Effects, i: usize) -> Output;
 /// The record a `Persist` output names.
@@ -423,6 +452,7 @@ pub fn start(
     tip: &Tip,
     has_record: bool,
     record: &SafetyRecord,
+    headers: &Headers,
     fx: &mut Effects,
 ) -> Machine;
 
@@ -459,12 +489,23 @@ pub fn on_authored(
     block: &[u8; 32],
     fx: &mut Effects,
 );
-/// The builder had no work for (`height`, `view`): retry after `payload_retry_interval`.
-pub fn on_build_empty(m: &mut Machine, now: u64, height: u64, view: u64, fx: &mut Effects);
+/// The builder answered the `Build` of (`height`, `view`) (Rust `Event::PayloadBuilt`). With
+/// a payload the build deadline is lifted until `on_authored`; without one the machine retries
+/// after `payload_retry_interval`.
+pub fn on_built(m: &mut Machine, now: u64, height: u64, view: u64, payload: bool, fx: &mut Effects);
 /// The body of `block` at `height` is held locally.
 pub fn on_body(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mut Effects);
-/// The driver applied committed `height` (`block`).
-pub fn on_applied(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mut Effects);
+/// The driver applied committed `height` (`block`) whose header names `listed` skipped
+/// leaders, the members among them in `skipped` (Rust `Event::BlockApplied`; §2.1 demotion).
+pub fn on_applied(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    block: &[u8; 32],
+    skipped: u32,
+    listed: u32,
+    fx: &mut Effects,
+);
 /// The requested signature.
 pub fn on_signed(m: &mut Machine, now: u64, signature: &[u8; 96], fx: &mut Effects);
 /// The requested signature was refused: the durable reservation stays and is retried on the
