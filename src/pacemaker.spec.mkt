@@ -1,0 +1,318 @@
+/// Local configuration (spec §12.4, §9.3). Only affects performance; check it with
+/// `validate_local` before use (§9.4).
+#[derive(Copy)]
+pub struct LocalParams {
+    pub t_base: u64,
+    pub t_max: u64,
+    pub start_cap: u32,
+    pub decay_after: u32,
+    pub rebroadcast_interval: u64,
+    pub status_keepalive: u64,
+    pub build_timeout: u64,
+    pub fetch_retry: u64,
+    pub sync_batch: u16,
+    pub sync_retry: u64,
+    pub sync_max_bytes: u32,
+    pub max_observers: u32,
+}
+
+/// Committed chain parameters of one height (§9.3, §10). They come from committed state
+/// and are identical on every validator.
+#[derive(Copy)]
+pub struct ChainParams {
+    pub block_time: u64,
+    pub payload_retry_interval: u64,
+    pub e_max: u64,
+    pub a_max: u64,
+    pub max_block_bytes: u32,
+    pub epoch_length: u64,
+}
+
+/// The first violated §9.4 rule, in the order Rust `validate_local` and
+/// `validate_chain` test them. `ZeroInterval` names the first zero timer interval.
+pub enum ConfigCheck {
+    Valid,
+    ZeroTBase,
+    ZeroRebroadcastInterval,
+    ZeroStatusKeepalive,
+    ZeroFetchRetry,
+    ZeroSyncRetry,
+    ZeroBuildTimeout,
+    RebroadcastTooLong,
+    SyncBatchZero,
+    SyncBatchTooLarge,
+    FetchRetryTooLong,
+    SyncMaxBytesTooSmall,
+    TMaxBelowRequirement,
+    BlockTimeAbovePayloadRetry,
+    PayloadRetryIntervalZero,
+    MaxBlockBytesAboveTransport,
+}
+
+/// A local-configuration verdict. `t_max` and `t_req` are meaningful only for
+/// `TMaxBelowRequirement` and are zero otherwise.
+#[derive(Copy)]
+pub struct LocalVerdict {
+    pub check: ConfigCheck,
+    pub t_max: u64,
+    pub t_req: u64,
+}
+
+/// `T(L)` and `T(L + 1)` from one pass over the exact timeout progression.
+#[derive(Copy)]
+pub struct TimeoutTerms {
+    pub at: u64,
+    pub next: u64,
+}
+
+/// Outcome of the start-level adaptation on a commit (§9.2).
+pub enum StartChange {
+    Raised,
+    Decayed,
+    Unchanged,
+}
+
+/// The pure start-level transition of §9.2 once the slowness test is decided.
+#[derive(Copy)]
+pub struct StartStep {
+    pub change: StartChange,
+    pub start_level: u32,
+    pub fast_streak: u32,
+}
+
+/// Per-instance pacemaker state (§9): start level, fast-commit streak, the longest
+/// execution of the height and the latency EWMAs. A restart begins at level 0.
+#[derive(Copy)]
+pub struct Pacemaker {
+    t_base: u64,
+    t_max_eff: u64,
+    level_cap: u32,
+    start_cap: u32,
+    decay_after: u32,
+    start_level: u32,
+    fast_streak: u32,
+    has_last_exec: bool,
+    last_exec_ms: u64,
+    has_latency: bool,
+    latency_ewma: u64,
+    qc_lat_ewma: u64,
+}
+
+/// §9.3 defaults, `n = 4` column.
+pub fn default_local() -> LocalParams;
+
+/// §9.3 defaults for `n` members: the `n = 4` column below 10 members, the `n ≈ 20`
+/// column from 10 members on (Rust `LocalParams::for_committee_size`).
+pub fn local_for_committee_size(n: usize) -> LocalParams;
+
+/// §9.3 chain defaults (1 s block time, 3600-height epochs).
+pub fn default_chain() -> ChainParams;
+
+/// `FRAME_OVERHEAD`: certificate and header allowance plus the bounded control frame and
+/// the worst-case member-key and TC overhead of a 1024-member core committee (§9.4, O10).
+pub fn frame_overhead() -> u32
+    ensures result == 264224;
+
+/// Upper bound of `T_max_eff`, 2^40 ms.
+pub fn max_view_timeout() -> u64
+    ensures result == 1099511627776;
+
+/// `max_block_bytes + 2 · FRAME_OVERHEAD`, the transport budget of one committed payload.
+pub fn minimum_transport_frame_bytes(max_block_bytes: u32) -> u64
+    ensures result == max_block_bytes + 2 * 264224;
+
+/// `T(level)` and `T(level + 1)` of `T(L) = min(t_max_eff, ⌊t_base · 3^L / 2^L⌋)`, with
+/// the Rust iteration's exact stopping rule: the progression ends at the first term at or
+/// above `t_max_eff`, or when the 128-bit numerator or denominator would overflow; every
+/// later level is `t_max_eff`. One pass computes both, and the pair is ordered.
+pub fn timeout_terms(t_base: u64, t_max_eff: u64, level: u32) -> TimeoutTerms
+    ensures result.at <= result.next
+    ensures result.next <= t_max_eff;
+
+/// `T(level)`, Rust `pacemaker::view_timeout`.
+pub fn view_timeout(t_base: u64, t_max_eff: u64, level: u32) -> u64
+    ensures result <= t_max_eff;
+
+/// `level_cap = ⌈log_1.5(t_max_eff / t_base)⌉` with exact integer progression: the number
+/// of progression terms below `t_max_eff` (zero for `t_base == 0`).
+pub fn level_cap(t_base: u64, t_max_eff: u64) -> u32
+    ensures result <= 128;
+
+/// `⌈log2(x)⌉` for `x ≥ 1`; zero for `x ≤ 1`.
+pub fn ceil_log2(x: u64) -> u32
+    ensures result <= 64;
+
+/// `T_req(nominal) = 2·(σ + build_timeout + 3Δ + F + A_max + E_max) + 4δ` with
+/// `Δ = 500 ms`, `δ = 50 ms`, `σ = rebroadcast_interval + Δ`,
+/// `F = ⌈log2(f+1)⌉ · fetch_retry`, saturating (§8.2 L3, §9.4).
+pub fn t_req_nominal(local: &LocalParams, chain: &ChainParams, n: usize) -> u64;
+
+/// `T_max_eff = min(2^40, max(t_max, T_req(nominal)))` for a height of `n` members.
+pub fn effective_t_max(local: &LocalParams, chain: &ChainParams, n: usize) -> u64
+    ensures result <= 1099511627776
+    ensures result >= local.t_max || result == 1099511627776;
+
+/// The configuration-independent rules of §9.4, and the E22 zero-interval rules.
+pub fn validate_intervals(local: &LocalParams) -> ConfigCheck;
+
+/// Validate a local configuration against the first `count` initial height
+/// configurations, given as columns, in order (Rust `validate_local`). Columns shorter
+/// than `count` are refused with `SyncMaxBytesTooSmall`.
+pub fn validate_local(
+    local: &LocalParams,
+    count: usize,
+    max_block_bytes: &[u32],
+    a_max: &[u64],
+    e_max: &[u64],
+    seats: &[usize],
+) -> LocalVerdict;
+
+/// Chain parameters the application must reject (§9.4, O10).
+pub fn validate_chain(chain: &ChainParams, transport_limit: u64) -> ConfigCheck;
+
+/// `P(0) = payload_retry_interval + build_timeout`; `P(v > 0) = build_timeout`.
+pub fn propose_allowance(view: u64, chain: &ChainParams, build_timeout: u64) -> u64
+    ensures view > 0 ==> result == build_timeout
+    ensures result >= build_timeout;
+
+/// `anchor(h, v) = min(t_enter + P(v), t_prop)`, saturating.
+pub fn anchor(
+    t_enter: u64,
+    view: u64,
+    t_prop: Option<u64>,
+    chain: &ChainParams,
+    build_timeout: u64,
+) -> u64
+    ensures match t_prop {
+        Some(t) => result <= t,
+        None => true,
+    };
+
+/// EWMA with weight 1/8, rounded toward `prev`.
+pub fn ewma(prev: u64, sample: u64) -> u64
+    ensures sample >= prev ==> prev <= result && result <= sample
+    ensures sample < prev ==> sample <= result && result <= prev;
+
+/// Spacing before the `k`-th (1-based) vote retransmission: `t_retx · 2^(k−1)`, capped.
+pub fn retransmit_spacing(k: u32, t_retx: u64, cap: u64) -> u64
+    ensures result <= cap;
+
+/// Backoff before the `attempt`-th (0-based) execution retry: 100 ms doubling, capped.
+pub fn exec_retry_delay(attempt: u32, cap: u64) -> u64
+    ensures result <= cap;
+
+/// A pacemaker at start level 0 for `t_max_eff`, clamped to 2^40 ms.
+pub fn new_pacemaker(local: &LocalParams, t_max_eff: u64) -> Pacemaker
+    ensures result.start_level == 0
+    ensures result.fast_streak == 0
+    ensures result.t_max_eff <= 1099511627776
+    ensures result.level_cap <= 128;
+
+/// Update `T_max_eff` (a later configuration raised `T_req`, §9.4).
+pub fn set_t_max_eff(pm: &mut Pacemaker, t_max_eff: u64)
+    ensures pm.t_max_eff <= 1099511627776
+    ensures pm.level_cap <= 128
+    ensures pm.start_level == old(pm.start_level);
+
+pub fn t_max_eff(pm: &Pacemaker) -> u64
+    ensures result == pm.t_max_eff;
+
+pub fn pacemaker_level_cap(pm: &Pacemaker) -> u32
+    ensures result == pm.level_cap;
+
+pub fn start_level(pm: &Pacemaker) -> u32
+    ensures result == pm.start_level;
+
+/// `level(h, v) = min(level_cap, start(h) + v)`.
+pub fn level(pm: &Pacemaker, view: u64) -> u32
+    ensures result <= pm.level_cap
+    ensures pm.start_level + view <= pm.level_cap ==> result == pm.start_level + view
+    ensures pm.start_level + view > pm.level_cap ==> result == pm.level_cap;
+
+/// `T(L)` for this pacemaker.
+pub fn timeout_at(pm: &Pacemaker, level: u32) -> u64
+    ensures result <= pm.t_max_eff;
+
+/// `T(level(h, v))`.
+pub fn pacemaker_view_timeout(pm: &Pacemaker, view: u64) -> u64
+    ensures result <= pm.t_max_eff;
+
+/// `t_view(h, v) = anchor + T(level(h, v))`, saturating.
+pub fn view_deadline(pm: &Pacemaker, anchor: u64, view: u64) -> u64
+    ensures result >= anchor;
+
+/// `t_retx = clamp(3 · qc_lat_ewma, 50 ms, φ · T(level) / 2)`; the lower bound wins when
+/// the bounds cross (Appendix E23).
+pub fn t_retx(pm: &Pacemaker, view: u64) -> u64
+    ensures result >= 50;
+
+/// `t_s1 = min(t_ready + t_retx, t_pqc + t_retx)` over the clauses that apply.
+pub fn stage1_deadline(
+    pm: &Pacemaker,
+    t_ready: Option<u64>,
+    t_pqc: Option<u64>,
+    view: u64,
+) -> Option<u64>;
+
+/// `t_s2 = min(t_lastvote + 2·t_retx, anchor + φ·T(level))`; without a vote only the
+/// backstop applies.
+pub fn stage2_deadline(pm: &Pacemaker, t_lastvote: Option<u64>, anchor: u64, view: u64) -> u64
+    ensures result >= anchor || t_lastvote != None;
+
+/// `pace = max(0, block_time − latency_ewma)` (0 latency before the first sample).
+pub fn pace(pm: &Pacemaker, block_time: u64) -> u64
+    ensures result <= block_time;
+
+/// `t_propose = t_enter(h, 0) + pace`.
+pub fn propose_time(pm: &Pacemaker, t_enter: u64, block_time: u64) -> u64
+    ensures result >= t_enter;
+
+/// `exec_budget = min(e_max, φ · T_base / 2)`, independent of the level.
+pub fn exec_budget(pm: &Pacemaker, e_max: u64) -> u64
+    ensures result <= e_max;
+
+/// Record `t_commit(h) − t_proposal_received(h)`.
+pub fn record_commit_latency(pm: &mut Pacemaker, sample: u64)
+    ensures pm.start_level == old(pm.start_level);
+
+/// Record a vote-to-QC latency sample, capped at `2 × qc_lat_ewma`.
+pub fn record_qc_latency(pm: &mut Pacemaker, sample: u64)
+    ensures pm.start_level == old(pm.start_level);
+
+/// Record an execution duration at the current height; the height keeps the maximum.
+pub fn record_exec(pm: &mut Pacemaker, ms: u64)
+    ensures pm.has_last_exec
+    ensures pm.last_exec_ms >= ms
+    ensures old(pm.has_last_exec) ==> pm.last_exec_ms >= old(pm.last_exec_ms)
+    ensures pm.start_level == old(pm.start_level);
+
+/// `pm.last_exec_ms`, the longest execution recorded at the current height.
+pub fn last_exec_ms(pm: &Pacemaker) -> Option<u64>;
+
+/// §9.2 once `slow` is decided: raise by one up to `start_cap` iff `slow`; otherwise a
+/// view-0 commit extends the fast streak and decays after `decay_after` of them. The
+/// committing view and how many views failed before it never raise the level.
+pub fn start_step(
+    start_level: u32,
+    fast_streak: u32,
+    start_cap: u32,
+    decay_after: u32,
+    slow: bool,
+    commit_view: u64,
+) -> StartStep
+    ensures !slow ==> result.start_level <= start_level
+    ensures slow ==> result.start_level >= start_level || result.start_level == start_cap
+    ensures start_level <= start_cap ==> result.start_level <= start_cap
+    ensures (result.change == StartChange::Raised) == slow
+    ensures result.change == StartChange::Decayed
+        ==> result.start_level + 1 == start_level && commit_view == 0;
+
+/// Start-level adaptation on the commit of `h` whose CommitQC has view `commit_view`
+/// (§9.2). `view_ms` is `d_c`, defined only when this node measured the committing view.
+/// Raises iff the height's longest execution or `d_c` exceeds `T(start(h)) / 2`, and
+/// resets the per-height execution duration.
+pub fn on_commit(pm: &mut Pacemaker, commit_view: u64, view_ms: Option<u64>) -> StartChange
+    ensures !pm.has_last_exec
+    ensures old(pm.start_level) <= pm.start_cap ==> pm.start_level <= pm.start_cap
+    ensures result != StartChange::Raised ==> pm.start_level <= old(pm.start_level)
+    ensures result == StartChange::Raised ==> (old(pm.has_last_exec) || view_ms != None);

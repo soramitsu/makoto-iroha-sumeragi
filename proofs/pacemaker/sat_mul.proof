@@ -1,0 +1,39 @@
+-- @goal pacemaker::sat_mul#s8.overflow.1 sha256:38fe6f245b2289edad45591ee2a9a34c17a8521bf4656b685af9d0201acd17ea
+intro a b
+intros
+have nonneg : 0 ≤ a * b := Int.mul_nonneg (by omega) (by omega)
+by_cases ha : a = 0
+· subst ha
+  simp_all
+· have hpos : 0 < a := by omega
+  have k1 : b ≤ 18446744073709551615 / a → a * b ≤ 18446744073709551615 := by
+    intro hb
+    have hm := (Int.le_ediv_iff_mul_le hpos).mp hb
+    rw [Int.mul_comm]
+    exact hm
+  have k2 : a * b ≤ 18446744073709551615 → b ≤ 18446744073709551615 / a := by
+    intro hb
+    apply (Int.le_ediv_iff_mul_le hpos).mpr
+    rw [Int.mul_comm]
+    exact hb
+  simp_all <;> omega
+
+-- @goal pacemaker::sat_mul#s9.postcondition.1 sha256:01bbbc81e9a4ece1868f5d55435ee488d0435553c60a455de163d96280c248ee
+intro a b
+intros
+have nonneg : 0 ≤ a * b := Int.mul_nonneg (by omega) (by omega)
+by_cases ha : a = 0
+· subst ha
+  simp_all
+· have hpos : 0 < a := by omega
+  have k1 : b ≤ 18446744073709551615 / a → a * b ≤ 18446744073709551615 := by
+    intro hb
+    have hm := (Int.le_ediv_iff_mul_le hpos).mp hb
+    rw [Int.mul_comm]
+    exact hm
+  have k2 : a * b ≤ 18446744073709551615 → b ≤ 18446744073709551615 / a := by
+    intro hb
+    apply (Int.le_ediv_iff_mul_le hpos).mpr
+    rw [Int.mul_comm]
+    exact hb
+  simp_all <;> omega

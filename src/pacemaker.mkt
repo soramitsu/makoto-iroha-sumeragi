@@ -1,0 +1,725 @@
+// Pacemaker formulas of spec §9, from Rust `crates/iroha_sumeragi/src/pacemaker.rs`.
+// All timers are local; nodes need not agree on them and no validity rule depends on them.
+
+const T_RETX_MIN: u64 = 50;
+const QC_LATENCY_INITIAL: u64 = 250;
+const EXEC_RETRY_INITIAL: u64 = 100;
+const DELTA_NOMINAL: u64 = 500;
+const LOCAL_DELAY_NOMINAL: u64 = 50;
+const FRAME_OVERHEAD: u32 = 264224;
+const MAX_VIEW_TIMEOUT: u64 = 1099511627776;
+const MAX_SYNC_ENTRIES: u16 = 1024;
+// floor((2^64 - 1) / 3) and floor((2^65 - 1) / 3).
+const THIRD: u64 = 6148914691236517205;
+const TWO_THIRDS: u64 = 12297829382473034410;
+const HALF_WORD: u64 = 9223372036854775808;
+
+fn sat_add(a: u64, b: u64) -> u64
+    ensures a + b <= 18446744073709551615 ==> result == a + b
+    ensures a + b > 18446744073709551615 ==> result == 18446744073709551615
+{
+    if a > u64::MAX - b { u64::MAX } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64
+    ensures a >= b ==> result == a - b
+    ensures a < b ==> result == 0
+{
+    if a >= b { a - b } else { 0 }
+}
+
+fn sat_mul(a: u64, b: u64) -> u64
+    ensures a * b <= 18446744073709551615 ==> result == a * b
+    ensures a * b > 18446744073709551615 ==> result == 18446744073709551615
+{
+    if a != 0 && b > u64::MAX / a { u64::MAX } else { a * b }
+}
+
+fn min64(a: u64, b: u64) -> u64
+    ensures result <= a && result <= b
+    ensures result == a || result == b
+{
+    if a <= b { a } else { b }
+}
+
+fn max64(a: u64, b: u64) -> u64
+    ensures result >= a && result >= b
+    ensures result == a || result == b
+{
+    if a >= b { a } else { b }
+}
+
+pub fn default_local() -> LocalParams {
+    LocalParams {
+        t_base: 2000,
+        t_max: 30000,
+        start_cap: 4,
+        decay_after: 8,
+        rebroadcast_interval: 500,
+        status_keepalive: 5000,
+        build_timeout: 200,
+        fetch_retry: 250,
+        sync_batch: 64,
+        sync_retry: 1000,
+        sync_max_bytes: 16777216 + FRAME_OVERHEAD,
+        max_observers: 64,
+    }
+}
+
+pub fn local_for_committee_size(n: usize) -> LocalParams {
+    let mut local = default_local();
+    if n >= 10 {
+        local.t_base = 3000;
+        local.rebroadcast_interval = 1000;
+        local.fetch_retry = 500;
+    }
+    local
+}
+
+pub fn default_chain() -> ChainParams {
+    ChainParams {
+        block_time: 1000,
+        payload_retry_interval: 5000,
+        e_max: 4000,
+        a_max: 1000,
+        max_block_bytes: 16777216,
+        epoch_length: 3600,
+    }
+}
+
+pub fn frame_overhead() -> u32 {
+    FRAME_OVERHEAD
+}
+
+pub fn max_view_timeout() -> u64 {
+    MAX_VIEW_TIMEOUT
+}
+
+pub fn minimum_transport_frame_bytes(max_block_bytes: u32) -> u64 {
+    max_block_bytes as u64 + 2 * (FRAME_OVERHEAD as u64)
+}
+
+// One term of the exact Rust progression `(t_base · 3^L) / 2^L` over u128. `value` is the
+// quotient, `frac_hi:frac_lo` the remainder as a 128-bit binary fraction of the
+// denominator, and `num_hi:num_lo` the 128-bit numerator, kept only to stop exactly
+// where Rust's checked u128 multiplication fails. `live` is false once no later term
+// exists below any 64-bit cap.
+#[derive(Copy)]
+struct Term {
+    value: u64,
+    frac_hi: u64,
+    frac_lo: u64,
+    num_hi: u64,
+    num_lo: u64,
+    shift: u32,
+    live: bool,
+}
+
+fn first_term(t_base: u64) -> Term {
+    Term { value: t_base, frac_hi: 0, frac_lo: 0, num_hi: 0, num_lo: t_base, shift: 0, live: true }
+}
+
+// ⌊3x / 2^64⌋ for one 64-bit limb.
+fn triple_carry(x: u64) -> u64
+    ensures result <= 2
+{
+    if x <= THIRD { 0 } else if x <= TWO_THIRDS { 1 } else { 2 }
+}
+
+// The next term, from the quotient and fraction alone: with 3·fraction = i + f3,
+// `value' = ⌊(3·value + i) / 2⌋` and the new fraction is `(parity · 2^128 + f3) / 2`.
+// The quotient never decreases. Exactness of the fraction is tested against Rust.
+fn advance(term: Term) -> Term
+    ensures result.live ==> result.value >= term.value
+    ensures result.live ==> term.live
+{
+    let mut out = term;
+    out.live = false;
+    if !term.live || term.shift >= 127 {
+        return out;
+    }
+    let low_carry = triple_carry(term.num_lo);
+    if term.num_hi > (u64::MAX - low_carry) / 3 {
+        return out;
+    }
+    let fraction_carry = triple_carry(term.frac_lo);
+    let tripled_hi = term.frac_hi *% 3;
+    let upper = triple_carry(term.frac_hi);
+    let lifted = if tripled_hi > u64::MAX - fraction_carry { 1u64 } else { 0u64 };
+    let whole = upper + lifted;
+    let odd = term.value % 2 + whole;
+    let half = term.value / 2;
+    let rise = odd / 2;
+    if term.value > u64::MAX - half - rise {
+        return out;
+    }
+    let f3_hi = tripled_hi +% fraction_carry;
+    let f3_lo = term.frac_lo *% 3;
+    out.value = term.value + half + rise;
+    out.frac_lo = f3_lo / 2 + (f3_hi % 2) * HALF_WORD;
+    out.frac_hi = f3_hi / 2 + (odd % 2) * HALF_WORD;
+    out.num_hi = term.num_hi * 3 + low_carry;
+    out.num_lo = term.num_lo *% 3;
+    out.shift = term.shift + 1;
+    out.live = true;
+    out
+}
+
+// The capped value of a term: its quotient while below the cap, else the cap.
+fn capped(term: Term, cap: u64) -> u64
+    ensures result <= cap
+    ensures term.live && term.value < cap ==> result == term.value
+    ensures !(term.live && term.value < cap) ==> result == cap
+{
+    if term.live && term.value < cap { term.value } else { cap }
+}
+
+pub fn timeout_terms(t_base: u64, t_max_eff: u64, level: u32) -> TimeoutTerms {
+    let mut term = first_term(t_base);
+    if term.value >= t_max_eff {
+        term.live = false;
+    }
+    let mut index: u32 = 0;
+    while index < level && term.live
+        invariant index <= level
+        invariant term.live ==> term.value < t_max_eff
+        decreases level - index
+    {
+        term = advance(term);
+        if term.value >= t_max_eff {
+            term.live = false;
+        }
+        index += 1;
+    }
+    let at = capped(term, t_max_eff);
+    let following = advance(term);
+    let next = capped(following, t_max_eff);
+    TimeoutTerms { at: at, next: next }
+}
+
+pub fn view_timeout(t_base: u64, t_max_eff: u64, level: u32) -> u64 {
+    let terms = timeout_terms(t_base, t_max_eff, level);
+    terms.at
+}
+
+pub fn level_cap(t_base: u64, t_max_eff: u64) -> u32 {
+    if t_base == 0 {
+        return 0;
+    }
+    let mut term = first_term(t_base);
+    let mut count: u32 = 0;
+    while term.live && term.value < t_max_eff && count < 128
+        invariant count <= 128
+        decreases 128 - count
+    {
+        count += 1;
+        term = advance(term);
+    }
+    count
+}
+
+pub fn ceil_log2(x: u64) -> u32 {
+    let mut rest = sat_sub(x, 1);
+    let mut width: u32 = 0;
+    while rest > 0 && width < 64
+        invariant width <= 64
+        decreases 64 - width
+    {
+        rest = rest / 2;
+        width += 1;
+    }
+    width
+}
+
+pub fn t_req_nominal(local: &LocalParams, chain: &ChainParams, n: usize) -> u64 {
+    let f = sumeragi::fault_threshold(n) as u64;
+    let fetch = sat_mul(ceil_log2(sat_add(f, 1)) as u64, local.fetch_retry);
+    let sigma = sat_add(local.rebroadcast_interval, DELTA_NOMINAL);
+    let mut inner = sat_add(sigma, local.build_timeout);
+    inner = sat_add(inner, 3 * DELTA_NOMINAL);
+    inner = sat_add(inner, fetch);
+    inner = sat_add(inner, chain.a_max);
+    inner = sat_add(inner, chain.e_max);
+    sat_add(sat_mul(inner, 2), 4 * LOCAL_DELAY_NOMINAL)
+}
+
+pub fn effective_t_max(local: &LocalParams, chain: &ChainParams, n: usize) -> u64 {
+    min64(max64(local.t_max, t_req_nominal(&local, &chain, n)), MAX_VIEW_TIMEOUT)
+}
+
+pub fn validate_intervals(local: &LocalParams) -> ConfigCheck {
+    if local.t_base == 0 {
+        return ConfigCheck::ZeroTBase;
+    }
+    if local.rebroadcast_interval == 0 {
+        return ConfigCheck::ZeroRebroadcastInterval;
+    }
+    if local.status_keepalive == 0 {
+        return ConfigCheck::ZeroStatusKeepalive;
+    }
+    if local.fetch_retry == 0 {
+        return ConfigCheck::ZeroFetchRetry;
+    }
+    if local.sync_retry == 0 {
+        return ConfigCheck::ZeroSyncRetry;
+    }
+    if local.build_timeout == 0 {
+        return ConfigCheck::ZeroBuildTimeout;
+    }
+    if local.rebroadcast_interval > local.t_base / 2 {
+        return ConfigCheck::RebroadcastTooLong;
+    }
+    if local.sync_batch < 1 {
+        return ConfigCheck::SyncBatchZero;
+    }
+    if local.sync_batch > MAX_SYNC_ENTRIES {
+        return ConfigCheck::SyncBatchTooLarge;
+    }
+    if local.fetch_retry > local.rebroadcast_interval {
+        return ConfigCheck::FetchRetryTooLong;
+    }
+    ConfigCheck::Valid
+}
+
+fn verdict(check: ConfigCheck) -> LocalVerdict {
+    LocalVerdict { check: check, t_max: 0, t_req: 0 }
+}
+
+pub fn validate_local(
+    local: &LocalParams,
+    count: usize,
+    max_block_bytes: &[u32],
+    a_max: &[u64],
+    e_max: &[u64],
+    seats: &[usize],
+) -> LocalVerdict {
+    let intervals = validate_intervals(&local);
+    if intervals != ConfigCheck::Valid {
+        return verdict(intervals);
+    }
+    if max_block_bytes.len() < count {
+        return verdict(ConfigCheck::SyncMaxBytesTooSmall);
+    }
+    if a_max.len() < count {
+        return verdict(ConfigCheck::SyncMaxBytesTooSmall);
+    }
+    if e_max.len() < count {
+        return verdict(ConfigCheck::SyncMaxBytesTooSmall);
+    }
+    if seats.len() < count {
+        return verdict(ConfigCheck::SyncMaxBytesTooSmall);
+    }
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count
+        decreases count - i
+    {
+        let needed = max_block_bytes[i] as u64 + FRAME_OVERHEAD as u64;
+        if (local.sync_max_bytes as u64) < needed {
+            return verdict(ConfigCheck::SyncMaxBytesTooSmall);
+        }
+        let mut chain = default_chain();
+        chain.max_block_bytes = max_block_bytes[i];
+        chain.a_max = a_max[i];
+        chain.e_max = e_max[i];
+        let t_req = t_req_nominal(&local, &chain, seats[i]);
+        if local.t_max < t_req {
+            return LocalVerdict {
+                check: ConfigCheck::TMaxBelowRequirement,
+                t_max: local.t_max,
+                t_req: t_req,
+            };
+        }
+        i += 1;
+    }
+    verdict(ConfigCheck::Valid)
+}
+
+pub fn validate_chain(chain: &ChainParams, transport_limit: u64) -> ConfigCheck {
+    if chain.block_time > chain.payload_retry_interval {
+        return ConfigCheck::BlockTimeAbovePayloadRetry;
+    }
+    if chain.payload_retry_interval == 0 {
+        return ConfigCheck::PayloadRetryIntervalZero;
+    }
+    let needed = minimum_transport_frame_bytes(chain.max_block_bytes);
+    if chain.max_block_bytes > u32::MAX - FRAME_OVERHEAD || needed > transport_limit {
+        return ConfigCheck::MaxBlockBytesAboveTransport;
+    }
+    ConfigCheck::Valid
+}
+
+pub fn propose_allowance(view: u64, chain: &ChainParams, build_timeout: u64) -> u64 {
+    if view == 0 { sat_add(chain.payload_retry_interval, build_timeout) } else { build_timeout }
+}
+
+pub fn anchor(
+    t_enter: u64,
+    view: u64,
+    t_prop: Option<u64>,
+    chain: &ChainParams,
+    build_timeout: u64,
+) -> u64 {
+    let entered = sat_add(t_enter, propose_allowance(view, &chain, build_timeout));
+    match t_prop {
+        Some(t) => min64(entered, t),
+        None => entered,
+    }
+}
+
+pub fn ewma(prev: u64, sample: u64) -> u64 {
+    if sample >= prev { prev + (sample - prev) / 8 } else { prev - (prev - sample) / 8 }
+}
+
+pub fn retransmit_spacing(k: u32, t_retx: u64, cap: u64) -> u64 {
+    let shift = if k == 0 { 0u32 } else { k - 1 };
+    if shift >= 64 {
+        return cap;
+    }
+    let mut value = t_retx;
+    let mut i: u32 = 0;
+    while i < shift
+        invariant i <= shift
+        decreases shift - i
+    {
+        if value > u64::MAX / 2 {
+            return cap;
+        }
+        value = value * 2;
+        i += 1;
+    }
+    min64(value, cap)
+}
+
+pub fn exec_retry_delay(attempt: u32, cap: u64) -> u64 {
+    let k = if attempt == u32::MAX { u32::MAX } else { attempt + 1 };
+    retransmit_spacing(k, EXEC_RETRY_INITIAL, cap)
+}
+
+pub fn new_pacemaker(local: &LocalParams, t_max_eff: u64) -> Pacemaker {
+    let bounded = min64(t_max_eff, MAX_VIEW_TIMEOUT);
+    Pacemaker {
+        t_base: local.t_base,
+        t_max_eff: bounded,
+        level_cap: level_cap(local.t_base, bounded),
+        start_cap: local.start_cap,
+        decay_after: local.decay_after,
+        start_level: 0,
+        fast_streak: 0,
+        has_last_exec: false,
+        last_exec_ms: 0,
+        has_latency: false,
+        latency_ewma: 0,
+        qc_lat_ewma: QC_LATENCY_INITIAL,
+    }
+}
+
+pub fn set_t_max_eff(pm: &mut Pacemaker, t_max_eff: u64) {
+    let bounded = min64(t_max_eff, MAX_VIEW_TIMEOUT);
+    pm.t_max_eff = bounded;
+    pm.level_cap = level_cap(pm.t_base, bounded);
+}
+
+pub fn t_max_eff(pm: &Pacemaker) -> u64 {
+    pm.t_max_eff
+}
+
+pub fn pacemaker_level_cap(pm: &Pacemaker) -> u32 {
+    pm.level_cap
+}
+
+pub fn start_level(pm: &Pacemaker) -> u32 {
+    pm.start_level
+}
+
+pub fn level(pm: &Pacemaker, view: u64) -> u32 {
+    let sum = sat_add(pm.start_level as u64, view);
+    if sum >= pm.level_cap as u64 { pm.level_cap } else { sum as u32 }
+}
+
+pub fn timeout_at(pm: &Pacemaker, level: u32) -> u64 {
+    view_timeout(pm.t_base, pm.t_max_eff, level)
+}
+
+pub fn pacemaker_view_timeout(pm: &Pacemaker, view: u64) -> u64 {
+    timeout_at(&pm, level(&pm, view))
+}
+
+pub fn view_deadline(pm: &Pacemaker, anchor: u64, view: u64) -> u64 {
+    sat_add(anchor, pacemaker_view_timeout(&pm, view))
+}
+
+pub fn t_retx(pm: &Pacemaker, view: u64) -> u64 {
+    let upper = pacemaker_view_timeout(&pm, view) / 2 / 2;
+    max64(min64(sat_mul(pm.qc_lat_ewma, 3), upper), T_RETX_MIN)
+}
+
+pub fn stage1_deadline(
+    pm: &Pacemaker,
+    t_ready: Option<u64>,
+    t_pqc: Option<u64>,
+    view: u64,
+) -> Option<u64> {
+    let spacing = t_retx(&pm, view);
+    match t_ready {
+        Some(ready) => {
+            let first = sat_add(ready, spacing);
+            match t_pqc {
+                Some(pqc) => Some(min64(first, sat_add(pqc, spacing))),
+                None => Some(first),
+            }
+        }
+        None => {
+            match t_pqc {
+                Some(pqc) => Some(sat_add(pqc, spacing)),
+                None => None,
+            }
+        }
+    }
+}
+
+pub fn stage2_deadline(pm: &Pacemaker, t_lastvote: Option<u64>, anchor: u64, view: u64) -> u64 {
+    let backstop = sat_add(anchor, pacemaker_view_timeout(&pm, view) / 2);
+    match t_lastvote {
+        Some(t) => min64(backstop, sat_add(t, sat_mul(t_retx(&pm, view), 2))),
+        None => backstop,
+    }
+}
+
+pub fn pace(pm: &Pacemaker, block_time: u64) -> u64 {
+    if pm.has_latency { sat_sub(block_time, pm.latency_ewma) } else { block_time }
+}
+
+pub fn propose_time(pm: &Pacemaker, t_enter: u64, block_time: u64) -> u64 {
+    sat_add(t_enter, pace(&pm, block_time))
+}
+
+pub fn exec_budget(pm: &Pacemaker, e_max: u64) -> u64 {
+    min64(e_max, pm.t_base / 2 / 2)
+}
+
+pub fn record_commit_latency(pm: &mut Pacemaker, sample: u64) {
+    if pm.has_latency {
+        pm.latency_ewma = ewma(pm.latency_ewma, sample);
+    } else {
+        pm.latency_ewma = sample;
+        pm.has_latency = true;
+    }
+}
+
+pub fn record_qc_latency(pm: &mut Pacemaker, sample: u64) {
+    let bounded = min64(sample, sat_mul(pm.qc_lat_ewma, 2));
+    pm.qc_lat_ewma = ewma(pm.qc_lat_ewma, bounded);
+}
+
+pub fn record_exec(pm: &mut Pacemaker, ms: u64) {
+    if pm.has_last_exec {
+        pm.last_exec_ms = max64(pm.last_exec_ms, ms);
+    } else {
+        pm.last_exec_ms = ms;
+        pm.has_last_exec = true;
+    }
+}
+
+pub fn last_exec_ms(pm: &Pacemaker) -> Option<u64> {
+    if pm.has_last_exec { Some(pm.last_exec_ms) } else { None }
+}
+
+pub fn start_step(
+    start_level: u32,
+    fast_streak: u32,
+    start_cap: u32,
+    decay_after: u32,
+    slow: bool,
+    commit_view: u64,
+) -> StartStep {
+    if slow {
+        let raised = if start_level >= start_cap { start_cap } else { start_level + 1 };
+        return StartStep { change: StartChange::Raised, start_level: raised, fast_streak: 0 };
+    }
+    if commit_view == 0 {
+        let streak = if fast_streak == u32::MAX { u32::MAX } else { fast_streak + 1 };
+        if streak >= decay_after {
+            if start_level > 0 {
+                return StartStep {
+                    change: StartChange::Decayed,
+                    start_level: start_level - 1,
+                    fast_streak: 0,
+                };
+            }
+            return StartStep {
+                change: StartChange::Unchanged,
+                start_level: start_level,
+                fast_streak: 0,
+            };
+        }
+        return StartStep {
+            change: StartChange::Unchanged,
+            start_level: start_level,
+            fast_streak: streak,
+        };
+    }
+    StartStep { change: StartChange::Unchanged, start_level: start_level, fast_streak: fast_streak }
+}
+
+pub fn on_commit(pm: &mut Pacemaker, commit_view: u64, view_ms: Option<u64>) -> StartChange {
+    let half = timeout_at(&pm, pm.start_level) / 2;
+    let slow_exec = pm.has_last_exec && pm.last_exec_ms > half;
+    let slow_view = match view_ms {
+        Some(ms) => ms > half,
+        None => false,
+    };
+    pm.has_last_exec = false;
+    pm.last_exec_ms = 0;
+    let step = start_step(
+        pm.start_level,
+        pm.fast_streak,
+        pm.start_cap,
+        pm.decay_after,
+        slow_exec || slow_view,
+        commit_view,
+    );
+    pm.start_level = step.start_level;
+    pm.fast_streak = step.fast_streak;
+    step.change
+}
+
+#[test]
+fn view_timeout_table_n4() {
+    // §9.3: T(L) for n = 4: 2.0, 3.0, 4.5, 6.75, 10.1, 15.2, 22.8, 30 s.
+    let got1 = view_timeout(2000, 30000, 0);
+    assert got1 == 2000;
+    let got2 = view_timeout(2000, 30000, 1);
+    assert got2 == 3000;
+    let got3 = view_timeout(2000, 30000, 2);
+    assert got3 == 4500;
+    let got4 = view_timeout(2000, 30000, 3);
+    assert got4 == 6750;
+    let got5 = view_timeout(2000, 30000, 4);
+    assert got5 == 10125;
+    let got6 = view_timeout(2000, 30000, 5);
+    assert got6 == 15187;
+    let got7 = view_timeout(2000, 30000, 6);
+    assert got7 == 22781;
+    let got8 = view_timeout(2000, 30000, 7);
+    assert got8 == 30000;
+    let got9 = view_timeout(2000, 30000, 8);
+    assert got9 == 30000;
+    let got10 = level_cap(2000, 30000);
+    assert got10 == 7;
+    let got11 = level_cap(3000, 30000);
+    assert got11 == 6;
+    let got12 = view_timeout(3000, 30000, 5);
+    assert got12 == 22781;
+    let got13 = view_timeout(3000, 30000, 6);
+    assert got13 == 30000;
+}
+
+#[test]
+fn view_timeout_edges() {
+    let got14 = view_timeout(2000, 1000, 0);
+    assert got14 == 1000;
+    let got15 = view_timeout(0, 30000, 50);
+    assert got15 == 0;
+    let got16 = view_timeout(0, 30000, 127);
+    assert got16 == 0;
+    let got17 = view_timeout(0, 30000, 128);
+    assert got17 == 30000;
+    let got18 = view_timeout(1, u64::MAX, 200);
+    assert got18 == u64::MAX;
+    let got19 = view_timeout(u64::MAX, u64::MAX, 1);
+    assert got19 == u64::MAX;
+    let got20 = view_timeout(7, MAX_VIEW_TIMEOUT, u32::MAX);
+    assert got20 == MAX_VIEW_TIMEOUT;
+    let got21 = level_cap(2000, 2000);
+    assert got21 == 0;
+    let got22 = level_cap(2000, 1000);
+    assert got22 == 0;
+    let got23 = level_cap(0, 1000);
+    assert got23 == 0;
+    let got24 = level_cap(2000, 2001);
+    assert got24 == 1;
+    let got25 = level_cap(2000, 3000);
+    assert got25 == 1;
+    let got26 = level_cap(2000, 3001);
+    assert got26 == 2;
+    let got27 = level_cap(1, MAX_VIEW_TIMEOUT);
+    assert got27 == 69;
+    let got28 = view_timeout(1, MAX_VIEW_TIMEOUT, 68);
+    assert got28 == 942335637702;
+    let got29 = view_timeout(1, MAX_VIEW_TIMEOUT, 69);
+    assert got29 == MAX_VIEW_TIMEOUT;
+    // Round-by-round flooring would stall a one-millisecond base (Rust Lean model).
+    let got30 = view_timeout(1, 5, 0);
+    assert got30 == 1;
+    let got31 = view_timeout(1, 5, 1);
+    assert got31 == 1;
+    let got32 = view_timeout(1, 5, 2);
+    assert got32 == 2;
+    let got33 = view_timeout(1, 5, 3);
+    assert got33 == 3;
+    let got34 = view_timeout(1, 5, 4);
+    assert got34 == 5;
+}
+
+#[test]
+fn defaults_and_requirement() {
+    let chain = default_chain();
+    let four = local_for_committee_size(4);
+    let twenty_two = local_for_committee_size(22);
+    let one = local_for_committee_size(1);
+    let defaults = default_local();
+    let got35 = t_req_nominal(&four, &chain, 4);
+    assert got35 == 16100;
+    let got36 = t_req_nominal(&twenty_two, &chain, 22);
+    assert got36 == 19600;
+    let got37 = t_req_nominal(&one, &chain, 1);
+    assert got37 == 2 * (1000 + 200 + 1500 + 1000 + 4000) + 200;
+    let got38 = effective_t_max(&defaults, &chain, 4);
+    assert got38 == 30000;
+    let mut slow = chain;
+    slow.e_max = 20000;
+    let got39 = effective_t_max(&defaults, &slow, 4);
+    assert got39 == 48100;
+    let pm = new_pacemaker(&defaults, 30000);
+    let got40 = pacemaker_level_cap(&pm);
+    assert got40 == 7;
+    let got41 = t_retx(&pm, 0);
+    assert got41 == 500;
+    let got42 = t_retx(&pm, 3);
+    assert got42 == 750;
+    let got43 = stage2_deadline(&pm, None, 10000, 0);
+    assert got43 == 11000;
+    let got44 = view_deadline(&pm, 10000, 0);
+    assert got44 == 12000;
+}
+
+#[test]
+fn start_level_adaptation() {
+    let defaults = default_local();
+    let mut pm = new_pacemaker(&defaults, 30000);
+    let got45 = on_commit(&mut pm, 1, Some(1001));
+    assert got45 == StartChange::Raised;
+    record_exec(&mut pm, 5000);
+    let got46 = on_commit(&mut pm, 0, Some(10));
+    assert got46 == StartChange::Raised;
+    let got47 = start_level(&pm);
+    assert got47 == 2;
+    let mut i: u32 = 0;
+    while i < 7
+        decreases 7 - i
+    {
+        let got48 = on_commit(&mut pm, 0, Some(10));
+        assert got48 == StartChange::Unchanged;
+        i += 1;
+    }
+    let got49 = on_commit(&mut pm, 0, None);
+    assert got49 == StartChange::Decayed;
+    let got50 = start_level(&pm);
+    assert got50 == 1;
+    // A fast commit after failed views changes nothing.
+    let got51 = on_commit(&mut pm, 2, Some(900));
+    assert got51 == StartChange::Unchanged;
+    let got52 = start_level(&pm);
+    assert got52 == 1;
+}

@@ -1,0 +1,307 @@
+// Replays the stock Rust pacemaker vectors: each case is an op byte, an argument count
+// and that many little-endian u64 arguments; each case prints exactly one line.
+use pacemaker::ChainParams;
+use pacemaker::ConfigCheck;
+use pacemaker::LocalParams;
+use pacemaker::Pacemaker;
+use pacemaker::StartChange;
+
+fn word32(x: u64) -> u32 {
+    (x % 4294967296) as u32
+}
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        value = value | ((byte as u64) << (8 * i));
+        i += 1;
+    }
+    Some(value)
+}
+
+fn local_at(args: &[u64; 64], at: usize) -> LocalParams
+    requires at + 12 <= 64
+{
+    LocalParams {
+        t_base: args[at],
+        t_max: args[at + 1],
+        start_cap: word32(args[at + 2]),
+        decay_after: word32(args[at + 3]),
+        rebroadcast_interval: args[at + 4],
+        status_keepalive: args[at + 5],
+        build_timeout: args[at + 6],
+        fetch_retry: args[at + 7],
+        sync_batch: (args[at + 8] % 65536) as u16,
+        sync_retry: args[at + 9],
+        sync_max_bytes: word32(args[at + 10]),
+        max_observers: word32(args[at + 11]),
+    }
+}
+
+fn chain_at(args: &[u64; 64], at: usize) -> ChainParams
+    requires at + 6 <= 64
+{
+    ChainParams {
+        block_time: args[at],
+        payload_retry_interval: args[at + 1],
+        e_max: args[at + 2],
+        a_max: args[at + 3],
+        max_block_bytes: word32(args[at + 4]),
+        epoch_length: args[at + 5],
+    }
+}
+
+fn option_at(args: &[u64; 64], at: usize) -> Option<u64>
+    requires at + 2 <= 64
+{
+    if args[at] != 0 { Some(args[at + 1]) } else { None }
+}
+
+fn print_option(value: Option<u64>)
+    uses io
+{
+    match value {
+        Some(v) => print_uint(v),
+        None => print_str("none"),
+    }
+}
+
+fn print_check(check: ConfigCheck)
+    uses io
+{
+    match check {
+        ConfigCheck::Valid => print_str("ok"),
+        ConfigCheck::ZeroTBase => print_str("ZeroInterval t_base"),
+        ConfigCheck::ZeroRebroadcastInterval => print_str("ZeroInterval rebroadcast_interval"),
+        ConfigCheck::ZeroStatusKeepalive => print_str("ZeroInterval status_keepalive"),
+        ConfigCheck::ZeroFetchRetry => print_str("ZeroInterval fetch_retry"),
+        ConfigCheck::ZeroSyncRetry => print_str("ZeroInterval sync_retry"),
+        ConfigCheck::ZeroBuildTimeout => print_str("ZeroInterval build_timeout"),
+        ConfigCheck::RebroadcastTooLong => print_str("RebroadcastTooLong"),
+        ConfigCheck::SyncBatchZero => print_str("SyncBatchZero"),
+        ConfigCheck::SyncBatchTooLarge => print_str("SyncBatchTooLarge"),
+        ConfigCheck::FetchRetryTooLong => print_str("FetchRetryTooLong"),
+        ConfigCheck::SyncMaxBytesTooSmall => print_str("SyncMaxBytesTooSmall"),
+        ConfigCheck::TMaxBelowRequirement => print_str("TMaxBelowRequirement"),
+        ConfigCheck::BlockTimeAbovePayloadRetry => print_str("BlockTimeAbovePayloadRetry"),
+        ConfigCheck::PayloadRetryIntervalZero => print_str("PayloadRetryIntervalZero"),
+        ConfigCheck::MaxBlockBytesAboveTransport => print_str("MaxBlockBytesAboveTransport"),
+    }
+}
+
+fn print_pair(a: u64, b: u64)
+    uses io
+{
+    print_uint(a);
+    print_str(" ");
+    print_uint(b);
+}
+
+fn local_case(args: &[u64; 64], argc: usize) -> bool
+    uses io
+{
+    if argc < 13 {
+        return false;
+    }
+    let local = local_at(&args, 0);
+    let count = args[12];
+    if count > 7 || argc != 13 + 7 * (count as usize) {
+        return false;
+    }
+    let n = count as usize;
+    let mut bytes = [0u32; 7];
+    let mut apply = [0u64; 7];
+    let mut execute = [0u64; 7];
+    let mut seats = [0usize; 7];
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && n <= 7
+        decreases n - i
+    {
+        let at = 13 + 7 * i;
+        let chain = chain_at(&args, at);
+        bytes[i] = chain.max_block_bytes;
+        apply[i] = chain.a_max;
+        execute[i] = chain.e_max;
+        seats[i] = args[at + 6] as usize;
+        i += 1;
+    }
+    let verdict = pacemaker::validate_local(&local, n, &bytes, &apply, &execute, &seats);
+    print_check(verdict.check);
+    if verdict.check == ConfigCheck::TMaxBelowRequirement {
+        print_str(" ");
+        print_pair(verdict.t_max, verdict.t_req);
+    }
+    true
+}
+
+fn print_change(change: StartChange)
+    uses io
+{
+    match change {
+        StartChange::Raised => print_str("Raised"),
+        StartChange::Decayed => print_str("Decayed"),
+        StartChange::Unchanged => print_str("Unchanged"),
+    }
+}
+
+// Returns false for a malformed case.
+fn pacemaker_case(op: u8, args: &[u64; 64], argc: usize, pm: &mut Pacemaker) -> bool
+    uses io
+{
+    if op == 20 {
+        if argc != 13 {
+            return false;
+        }
+        let local = local_at(&args, 0);
+        pm = pacemaker::new_pacemaker(&local, args[12]);
+        print_pair(pacemaker::t_max_eff(&pm), pacemaker::pacemaker_level_cap(&pm) as u64);
+        print_str(" ");
+        print_uint(pacemaker::start_level(&pm) as u64);
+    } else if op == 21 {
+        pacemaker::set_t_max_eff(&mut pm, args[0]);
+        print_pair(pacemaker::t_max_eff(&pm), pacemaker::pacemaker_level_cap(&pm) as u64);
+    } else if op == 22 {
+        print_uint(pacemaker::level(&pm, args[0]) as u64);
+    } else if op == 23 {
+        print_uint(pacemaker::timeout_at(&pm, word32(args[0])));
+    } else if op == 24 {
+        print_uint(pacemaker::pacemaker_view_timeout(&pm, args[0]));
+    } else if op == 25 {
+        print_uint(pacemaker::view_deadline(&pm, args[0], args[1]));
+    } else if op == 26 {
+        print_uint(pacemaker::t_retx(&pm, args[0]));
+    } else if op == 27 {
+        print_option(
+            pacemaker::stage1_deadline(&pm, option_at(&args, 0), option_at(&args, 2), args[4]),
+        );
+    } else if op == 28 {
+        print_uint(pacemaker::stage2_deadline(&pm, option_at(&args, 0), args[2], args[3]));
+    } else if op == 29 {
+        print_uint(pacemaker::pace(&pm, args[0]));
+    } else if op == 30 {
+        print_uint(pacemaker::propose_time(&pm, args[0], args[1]));
+    } else if op == 31 {
+        print_uint(pacemaker::exec_budget(&pm, args[0]));
+    } else if op == 32 {
+        pacemaker::record_commit_latency(&mut pm, args[0]);
+        print_uint(pacemaker::pace(&pm, u64::MAX));
+    } else if op == 33 {
+        pacemaker::record_qc_latency(&mut pm, args[0]);
+        print_uint(pacemaker::t_retx(&pm, u64::MAX));
+    } else if op == 34 {
+        pacemaker::record_exec(&mut pm, args[0]);
+        print_option(pacemaker::last_exec_ms(&pm));
+    } else if op == 35 {
+        let measured = option_at(&args, 1);
+        let change = pacemaker::on_commit(&mut pm, args[0], measured);
+        print_change(change);
+        print_str(" ");
+        print_pair(pacemaker::start_level(&pm) as u64, pacemaker::level(&pm, 0) as u64);
+    } else {
+        return false;
+    }
+    true
+}
+
+fn run_case(op: u8, args: &[u64; 64], argc: usize, pm: &mut Pacemaker) -> bool
+    uses io
+{
+    if op == 1 {
+        print_uint(pacemaker::view_timeout(args[0], args[1], word32(args[2])));
+    } else if op == 2 {
+        print_uint(pacemaker::level_cap(args[0], args[1]) as u64);
+    } else if op == 3 {
+        print_uint(pacemaker::ceil_log2(args[0]) as u64);
+    } else if op == 4 {
+        let local = local_at(&args, 0);
+        let chain = chain_at(&args, 12);
+        print_uint(pacemaker::t_req_nominal(&local, &chain, args[18] as usize));
+    } else if op == 5 {
+        let local = local_at(&args, 0);
+        let chain = chain_at(&args, 12);
+        print_uint(pacemaker::effective_t_max(&local, &chain, args[18] as usize));
+    } else if op == 6 {
+        return local_case(&args, argc);
+    } else if op == 7 {
+        let chain = chain_at(&args, 0);
+        print_check(pacemaker::validate_chain(&chain, args[6]));
+    } else if op == 8 {
+        let chain = chain_at(&args, 1);
+        print_uint(pacemaker::propose_allowance(args[0], &chain, args[7]));
+    } else if op == 9 {
+        let chain = chain_at(&args, 4);
+        print_uint(pacemaker::anchor(args[0], args[1], option_at(&args, 2), &chain, args[10]));
+    } else if op == 10 {
+        print_uint(pacemaker::ewma(args[0], args[1]));
+    } else if op == 11 {
+        print_uint(pacemaker::exec_retry_delay(word32(args[0]), args[1]));
+    } else if op == 12 {
+        print_uint(pacemaker::retransmit_spacing(word32(args[0]), args[1], args[2]));
+    } else if op == 13 {
+        print_uint(pacemaker::minimum_transport_frame_bytes(word32(args[0])));
+    } else {
+        let handled = pacemaker_case(op, &args, argc, &mut pm);
+        return handled;
+    }
+    true
+}
+
+fn main() -> u8
+    uses io
+{
+    let defaults = pacemaker::default_local();
+    let mut pm = pacemaker::new_pacemaker(&defaults, 30000);
+    let mut cases: u64 = 0;
+    while cases < 10000000
+        decreases 10000000 - cases
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let argc = match read_byte() {
+            Some(v) => v as usize,
+            None => {
+                return 1;
+            }
+        };
+        if argc > 64 {
+            return 1;
+        }
+        let mut args = [0u64; 64];
+        let mut i: usize = 0;
+        while i < argc
+            invariant i <= argc && argc <= 64
+            decreases argc - i
+        {
+            args[i] = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            i += 1;
+        }
+        let handled = run_case(op, &args, argc, &mut pm);
+        if !handled {
+            return 3;
+        }
+        println();
+        cases += 1;
+    }
+    2
+}
