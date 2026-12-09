@@ -1,9 +1,9 @@
--- @goal round_parent::stage#s5.postcondition.1 sha256:7ee9eb2738ad9487e89ed411e07d3a1b06e16d78ff54c40697d8edab771cbce9
+-- @goal round_parent::stage#s5.postcondition.1 sha256:fad455bcc62a855c8165a8600fbf432a0f90b357413eb67a74fcc41e3756eefb
 intros
 subst_vars
 simp_all <;> omega
 
--- @goal round_parent::stage#s5.postcondition.2 sha256:ecb7a8d1a20cebce79ba6089353a2cb40327b7b5f1e244e241aa2c6191897c20
+-- @goal round_parent::stage#s5.postcondition.2 sha256:393960cb73ed4d1687d36b636f55228b9054858d3f1650e3736dbeb64ac7e302
 intros
 subst_vars
 simp_all <;> omega
