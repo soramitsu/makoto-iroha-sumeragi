@@ -3475,7 +3475,8 @@ fn retransmit_tick(m: &mut Machine, fx: &mut Effects) {
             } else {
                 let x = if slot == 0 { m.mine_prepare.vote } else { m.mine_commit.vote };
                 route(&m, &mut fx, &x);
-                let k = m.retx_k[slot] + 1;
+                // Saturates: the spacing is capped long before u32::MAX retransmissions.
+                let k = if m.retx_k[slot] == 4294967295 { 4294967295 } else { m.retx_k[slot] + 1 };
                 m.retx_k[slot] = k;
                 m.retx_next[slot] = sat_add(m.now, pacemaker::retransmit_spacing(k, t_retx, cap));
             }
@@ -3884,6 +3885,23 @@ pub fn persisted(fx: &Effects, i: usize) -> SafetyRecord {
 
 fn retained_signatures_verify(m: &Machine, rec: &SafetyRecord) -> bool {
     let me = own(&m);
+    if rec.has_prepare_signature && m.settings.scheme == Scheme::Bls {
+        // restart.rs `prepare_signature_verifies`: the retained Prepare is the own vote.
+        let x = SignedVote {
+            subject: sumeragi::Qc {
+                kind: VoteKind::Prepare,
+                context: rec.context,
+                view: rec.prepare_view,
+            },
+            block_hash: rec.prepare_block,
+            execution_result: rec.prepare_result,
+            signer: me,
+            signature: rec.prepare_signature,
+        };
+        if !verify_vote(&m, &x) {
+            return false;
+        }
+    }
     if rec.has_prepare_signature && m.settings.scheme == Scheme::Simulated {
         let mut pre = [0u8; 192];
         let len = round_crypto::vote_preimage(
@@ -3922,7 +3940,7 @@ fn retained_signatures_verify(m: &Machine, rec: &SafetyRecord) -> bool {
 }
 
 // R4 / E2: the record agrees with the block store and its retained signatures verify.
-fn record_matches_tip(m: &Machine, rec: &SafetyRecord) -> bool {
+fn record_matches_tip(m: &Machine, rec: &SafetyRecord, supplied: bool) -> bool {
     if rec.context.height != sat_add(m.tip.height, 1)
         || !same_epoch(rec.context, m.committee.context) {
         return false;
@@ -3933,8 +3951,12 @@ fn record_matches_tip(m: &Machine, rec: &SafetyRecord) -> bool {
             || q.subject.kind != VoteKind::Commit
             || q.subject.context.height != m.tip.height
             || q.block_hash != m.tip.block
-            || q.execution_result != m.tip.outcome
-            || !verify_qc(&m, &q) {
+            || q.execution_result != m.tip.outcome {
+            return false;
+        }
+        // The tip's own CommitQC was verified by the host under the committee that signed
+        // it, which differs from this one across an epoch boundary (as in parent_defect).
+        if !(supplied && same_cert(&m.tip.qc, &q)) && !verify_qc(&m, &q) {
             return false;
         }
     } else if m.tip.height != m.settings.genesis {
@@ -3963,14 +3985,18 @@ pub fn start(
         settings: settings,
         has_roster: has_roster,
         roster: roster,
-        perm: round_crypto::permutation(
-            settings.scheme,
-            committee.context,
-            &committee.leader_seed,
-            &committee.keys,
-            committee.key_len,
-            n,
-        ),
+        perm: if committee.has_permutation {
+            committee.permutation
+        } else {
+            round_crypto::permutation(
+                settings.scheme,
+                committee.context,
+                &committee.leader_seed,
+                &committee.keys,
+                committee.key_len,
+                n,
+            )
+        },
         now: now,
         halted: false,
         tip: tip,
@@ -4093,11 +4119,12 @@ pub fn start(
     };
     let plan = view_change::classify(has_record, record.context.height, tip.height);
     if plan == RestartPlan::Resume {
+        let supplied = m.tip.has_qc;
         if !m.tip.has_qc && record.has_parent {
             m.tip.has_qc = true;
             m.tip.qc = record.parent;
         }
-        if !record_matches_tip(&m, &record) {
+        if !record_matches_tip(&m, &record, supplied) {
             m.halted = true;
             fx.deadline = max64();
             return m;
@@ -4488,6 +4515,29 @@ pub fn summary(m: &Machine) -> Summary {
     }
 }
 
+pub fn own_vote(m: &Machine, kind: VoteKind) -> Option<SignedVote> {
+    let slot = if kind == VoteKind::Prepare { m.mine_prepare } else { m.mine_commit };
+    let x = slot.vote;
+    if !slot.on
+        || x.subject.kind != kind
+        || x.subject.view != m.view
+        || x.subject.context.height != m.height {
+        return None;
+    }
+    Some(x)
+}
+
+pub fn pooled(m: &Machine, kind: VoteKind, view: u64, seat: u32) -> bool {
+    (seat as usize) < n_of(&m) && pool_has(&m, kind, view, seat)
+}
+
+pub fn high_qc(m: &Machine) -> Option<Certificate> {
+    if !m.has_high_pqc || m.high_pqc.subject.context.height != m.height {
+        return None;
+    }
+    Some(m.high_pqc)
+}
+
 pub fn leader(m: &Machine, view: u64) -> u32 {
     leader_at(&m, view)
 }
@@ -4521,6 +4571,8 @@ fn a_view_timeout_is_persisted_before_it_is_signed_and_noise_is_ignored() {
         own: 1,
         record_key: [2u8; 48],
         leader_seed: [226u8; 32],
+        has_permutation: false,
+        permutation: [0u8; 31],
     };
     let settings = Settings {
         scheme: Scheme::Simulated,

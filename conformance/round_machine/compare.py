@@ -21,7 +21,23 @@ lines of that event:
 The `W` deadline is reported, not checked: stock Rust also wakes for Status keep-alives,
 probes, payload fetches and block sync, which the round machine leaves to its host.
 
-Usage: compare.py --kamotsu K --traces DIR [--self-test] [--show N]
+Traces recorded with `--bls` (header `Y bls`) ran the world with production cryptography:
+48-byte BLS-normal keys with proofs of possession, consensus-suite signatures, BLS aggregates
+and the Iroha hash. They replay through `Scheme::Bls` with the roster `qc_wire::prepare_roster`
+admits from the trace's keys and proofs, so every verification, aggregate, hash and certificate
+encoding of the machine runs against Rust's bytes. The harness holds no secret key: each
+signing request is answered with Rust's signature of that event after comparing the preimage,
+and each answer is verified with Makoto's BLS under the replica's key (sigcheck). Every
+other check is the same.
+
+Every run also restarts the machine from the BLS records of `record_verdicts.txt`, written by
+the stock Rust example `makoto_record_verdicts` (one record at tip + 1 per line, whose retained
+Prepare or proposal signature does or does not verify), and requires Rust's verdict: a record
+`SafetyRecord::decode` refuses (R1) halts the restarted machine, one it accepts resumes. The
+harness reads records without verifying signatures, so the machine's own restart check
+(restart.rs `record_matches_tip`, R4) is what decides.
+
+Usage: compare.py --kamotsu K --traces DIR [--traces DIR2] [--self-test] [--show N]
 """
 
 import argparse
@@ -36,6 +52,9 @@ HERE = Path(__file__).resolve().parent
 KINDS = ("prepare", "commit", "timeout", "proposal")
 CHECKS = ("persist", "sig", "frame", "state", "tick", "commit", "leader")
 NONE = 0xFFFFFFFFFFFFFFFF
+RECORDS = HERE / "record_verdicts.txt"
+# Chain and local parameters of a header, in the harness's order (none matters to a restart).
+PARAMS = (1000, 5000, 4000, 1000, 16777216, 3600, 2000, 30000, 4, 8, 500, 5000, 200, 250, 1000)
 
 
 def frame_tag(frame_hex):
@@ -49,6 +68,8 @@ class Trace:
         self.name = path.stem
         self.keys = {}
         self.key48 = {}
+        self.pops = {}
+        self.scheme = "sim"
         self.params = None
         self.epochs = {}
         self.leaders = defaultdict(dict)
@@ -65,9 +86,13 @@ class Trace:
                 self.seat, self.machine = int(t[6]), int(t[7])
             elif tag == "I":
                 self.instance, self.genesis, self.window = t[1], int(t[2]), int(t[3])
+            elif tag == "Y":
+                self.scheme = t[1]
             elif tag == "K":
                 self.keys[int(t[1])] = t[2]
                 self.key48[int(t[1])] = t[3]
+                if len(t) > 4:
+                    self.pops[int(t[1])] = t[4]
             elif tag == "P":
                 params = dict(kv.split("=") for kv in t[2:])
                 if self.params is not None and params != self.params:
@@ -90,6 +115,13 @@ class Trace:
                 cur["Z"] = t[1:]
         if len(set(self.epochs.values())) > 1:
             raise SystemExit(f"{self.name}: the epoch changes within the trace")
+        if self.scheme not in ("sim", "bls"):
+            raise SystemExit(f"{self.name}: unknown signature scheme {self.scheme}")
+        if self.scheme == "bls" and (len(self.pops) != self.n
+                                     or any(len(k) != 96 for k in self.keys.values())):
+            raise SystemExit(f"{self.name}: a BLS trace needs every 48-byte key and its PoP")
+        if self.scheme == "bls":
+            self.name = f"{self.name}-bls"
 
 
 class Stream:
@@ -118,27 +150,44 @@ def proposals(traces):
         for ev in tr.events:
             t = ev["t"]
             if t[0] == "E" and t[2] == "msg" and frame_tag(t[6]) == 0:
-                out[(tr.scenario, tr.seed)].setdefault(t[6], None)
+                out[(tr.scenario, tr.seed, tr.scheme)].setdefault(t[6], None)
     return out
 
 
-def build(traces):
+def flip_last(hexstr):
+    """`hexstr` with the low bit of its last byte flipped."""
+    b = bytearray(bytes.fromhex(hexstr))
+    b[-1] ^= 1
+    return b.hex()
+
+
+def build(traces, corrupt_answer=None):
+    """The command stream. `corrupt_answer` = (trace index, event index): flip the first
+    signature answered in that event (the BLS self-test)."""
     s = Stream()
     frames_of = proposals(traces)
     for ti, tr in enumerate(traces):
         p = tr.params
         epoch, ctx = next(iter(tr.epochs.values()), (0, "00" * 32))
-        s.op(1, (ti, None, "header"), tr.n, tr.seat, tr.genesis, tr.window, epoch)
-        s.raw(bytes.fromhex(tr.instance) + bytes.fromhex(ctx))
-        for seat in range(tr.n):
-            s.raw(bytes.fromhex(tr.keys[seat]))
+        if tr.scheme == "bls":
+            s.op(14, (ti, None, "header"), tr.n, tr.seat, tr.genesis, tr.window, epoch)
+            s.raw(bytes.fromhex(tr.instance) + bytes.fromhex(ctx))
+            for seat in range(tr.n):
+                s.raw(bytes.fromhex(tr.keys[seat]))
+            for seat in range(tr.n):
+                s.raw(bytes.fromhex(tr.pops[seat]))
+        else:
+            s.op(1, (ti, None, "header"), tr.n, tr.seat, tr.genesis, tr.window, epoch)
+            s.raw(bytes.fromhex(tr.instance) + bytes.fromhex(ctx))
+            for seat in range(tr.n):
+                s.raw(bytes.fromhex(tr.keys[seat]))
         s.raw(bytes.fromhex(tr.key48[tr.seat]))
         for name in ("block_time", "payload_retry_interval", "e_max", "a_max", "max_block_bytes",
                      "epoch_length", "t_base", "t_max", "start_cap", "decay_after",
                      "rebroadcast_interval", "status_keepalive", "build_timeout", "fetch_retry",
                      "sync_retry"):
             s.raw(struct.pack("<Q", int(p[name])))
-        for frame in frames_of[(tr.scenario, tr.seed)]:
+        for frame in frames_of[(tr.scenario, tr.seed, tr.scheme)]:
             s.op(13, (ti, None, "learn"))
             s.blob(bytes.fromhex(frame))
         builds = {}
@@ -149,6 +198,15 @@ def build(traces):
             for a in ev["A"]:
                 if a[0] == "build":
                     builds[a[1]] = (int(a[2]), int(a[3]))
+            if tr.scheme == "bls" and t[0] != "X":
+                answers = [g for g in ev["G"] if g[0] in KINDS]
+                for gi, g in enumerate(answers):
+                    sig = g[2]
+                    if gi == 0 and corrupt_answer == (ti, ei):
+                        sig = flip_last(sig)
+                    s.op(15, (ti, ei, "answer"))
+                    s.blob(bytes.fromhex(g[1]))
+                    s.raw(bytes.fromhex(sig))
             if t[0] == "S":
                 s.op(2, meta, int(t[1]), int(t[2]))
                 s.raw(bytes.fromhex(t[3]) + bytes.fromhex(t[4]))
@@ -190,10 +248,15 @@ def build(traces):
     return s
 
 
-def run(kamotsu, traces):
+def build_harness(kamotsu):
     subprocess.run([kamotsu.resolve(), "--package", HERE, "build"], check=True,
                    stdout=subprocess.DEVNULL)
-    stream = build(traces)
+
+
+def run(traces, corrupt_answer=None):
+    """Replay `traces`; attach the Makoto answer of every event. Returns the harness lines of
+    the header, learn and answer commands (none is expected)."""
+    stream = build(traces, corrupt_answer)
     proc = subprocess.run([HERE / "target/debug/round_machine_traces"], input=bytes(stream.data),
                           capture_output=True, check=False, env={**os.environ, "PATH": ""})
     if proc.returncode != 0:
@@ -208,17 +271,85 @@ def run(kamotsu, traces):
             cur.append(line.split())
     if len(blocks) != len(stream.meta):
         raise SystemExit(f"{len(blocks)} answers for {len(stream.meta)} commands")
+    setup = []
     for (ti, ei, what), block in zip(stream.meta, blocks, strict=True):
         if what == "event":
             ev = traces[ti].events[ei]
             ev["ours"] = {"A": [l[1:] for l in block if l[0] == "A"],
                           "G": [l[1:] for l in block if l[0] == "G"],
                           "C": [l[1:] for l in block if l[0] == "C"],
+                          "V": [l[1] for l in block if l[0] == "V"],
                           "W": next((l[1] for l in block if l[0] == "W"), None),
                           "Z": next((l[1:] for l in block if l[0] == "Z"), None)}
         elif isinstance(what, tuple):
             ev = traces[ti].events[ei]
             ev.setdefault("leaders", []).append((what[1], block[0][1:] if block else None))
+        elif block:
+            setup.append((traces[ti].name, what, block))
+    return setup
+
+
+def harness_blocks(stream):
+    """Run the harness on `stream`; one list of output lines per command."""
+    proc = subprocess.run([HERE / "target/debug/round_machine_traces"], input=bytes(stream.data),
+                          capture_output=True, check=False, env={**os.environ, "PATH": ""})
+    if proc.returncode != 0:
+        raise SystemExit(f"Makoto harness exited with {proc.returncode}: "
+                         f"{proc.stderr.decode()[-2000:]}")
+    blocks, cur = [], []
+    for line in proc.stdout.decode().splitlines():
+        if line == ".":
+            blocks.append(cur)
+            cur = []
+        else:
+            cur.append(line.split())
+    if len(blocks) != len(stream.meta):
+        raise SystemExit(f"{len(blocks)} answers for {len(stream.meta)} commands")
+    return blocks
+
+
+def record_verdicts(path=RECORDS, invert=None):
+    """Restart the machine from every record of `path` (tip = genesis = height - 1) and
+    compare halting with Rust's decode verdict. `invert` names a record whose expected
+    verdict is reversed (the self-test). Returns (lines, failures)."""
+    fields, cases = {}, []
+    for line in path.read_text().splitlines():
+        t = line.split()
+        if not t or t[0].startswith("#"):
+            continue
+        if t[0] == "record":
+            cases.append((t[1], (t[2] == "decode=ok") != (t[1] == invert), bytes.fromhex(t[4])))
+        else:
+            fields[t[0]] = t[1:]
+    instance = bytes.fromhex(fields["instance"][0])
+    epoch, context = int(fields["epoch"][0]), bytes.fromhex(fields["epoch"][1])
+    own, height = int(fields["own"][0]), int(fields["own"][2])
+    keys, pops = bytes.fromhex(fields["keys"][0]), bytes.fromhex(fields["pops"][0])
+    n = len(keys) // 48
+    s = Stream()
+    for name, _, record in cases:
+        s.op(14, (name, "header"), n, own, height - 1, 128, epoch)
+        s.raw(instance + context + keys + pops + keys[own * 48:(own + 1) * 48])
+        for value in PARAMS:
+            s.raw(struct.pack("<Q", value))
+        s.op(2, (name, "restart"), 0, height - 1)
+        s.raw(bytes(64))
+        s.blob(record)
+    lines, failures = [], []
+    for (name, what), block in zip(s.meta, harness_blocks(s), strict=True):
+        accepted = next(a for c, a, _ in cases if c == name)
+        if what == "header":
+            if block:
+                failures.append(f"{name}: header output {block[:2]}")
+            continue
+        unread = any(l[:2] == ["A", "badrecord"] for l in block)
+        z = next((l for l in block if l[0] == "Z"), [])
+        halted = "halted" in z
+        verdict = "unread" if unread else "halted" if halted else "resumed"
+        lines.append(f"{name}: Rust {'accepts' if accepted else 'refuses'}, Makoto {verdict}")
+        if unread or halted == accepted:
+            failures.append(lines[-1])
+    return lines, failures
 
 
 def frames(actions):
@@ -289,6 +420,11 @@ def compare(traces, corrupt=None):
             flags = [x[0] for x in ev["ours"]["A"] if x[0] in ("overflow", "noheader", "badrecord")]
             if flags:
                 failures.append((tr.name, ei, "harness", flags))
+            # BLS: every signature the machine was answered with verifies under its key.
+            verdicts = ev["ours"].get("V", [])
+            st["sigcheck"] += len(verdicts)
+            if any(v != "ok" for v in verdicts):
+                failures.append((tr.name, ei, "sigcheck", verdicts))
             if exp["state"] is not None:
                 st["state"] += 1
                 extra = ev["ours"]["Z"][6:] if ev["ours"]["Z"] else []
@@ -400,6 +536,24 @@ def self_test(traces):
         print(f"self-test {check}: corrupted {where[0]} event {where[1]}: "
               f"{'caught' if caught else 'NOT caught'}")
         ok &= caught
+    # BLS: replay the first BLS trace that signs with one Rust signature flipped in the
+    # machine's input. Makoto's own verification must reject it and the replay must diverge.
+    bls = [(ti, tr) for ti, tr in enumerate(traces) if tr.scheme == "bls"]
+    where = next(((ti, ei) for ti, tr in bls for ei, ev in enumerate(tr.events)
+                  if ev["t"][0] != "X" and any(g[0] in KINDS for g in ev["G"])), None)
+    if bls and where is None:
+        print("self-test sigcheck: no BLS signature to corrupt")
+        ok = False
+    elif where is not None:
+        ti, ei = where
+        one = [Trace(traces[ti].path)]
+        run(one, (0, ei))
+        failures, _ = compare(one)
+        count = Counter(f[2] for f in failures)
+        caught = count["sigcheck"] > 0 and count["sig"] > 0
+        print(f"self-test sigcheck: flipped Rust's signature answered in {one[0].name} event "
+              f"{ei}: {'caught' if caught else 'NOT caught'} ({dict(count)})")
+        ok &= caught
     return ok
 
 
@@ -415,20 +569,23 @@ def main():
     if not files:
         raise SystemExit("no traces")
     traces = [Trace(p) for p in files]
-    run(args.kamotsu, traces)
+    build_harness(args.kamotsu)
+    setup = run(traces)
     failures, stats = compare(traces)
+    failures.extend((name, 0, "harness", f"output on a {what} command: {block[:4]}")
+                    for name, what, block in setup)
     by_trace = defaultdict(list)
     for f in failures:
         by_trace[f[0]].append(f)
     groups = defaultdict(list)
     for tr in traces:
-        groups[(tr.scenario, tr.seed)].append(tr)
-    for (scenario, seed), trs in sorted(groups.items()):
+        groups[(tr.scenario, tr.seed, tr.scheme)].append(tr)
+    for (scenario, seed, scheme), trs in sorted(groups.items()):
         total = Counter()
         bad = Counter()
         for tr in trs:
             total.update(stats[tr.name])
-            bad.update(f[2] for f in by_trace[tr.name])
+            bad.update(f[2] for f in by_trace.get(tr.name, []))
         checks = " ".join(f"{c}={total[c]}" + (f"(!{bad[c]})" if bad[c] else "")
                           for c in CHECKS)
         dl = (f"deadline equal/earlier/later={total['deadline equal']}/"
@@ -440,8 +597,12 @@ def main():
                f"(retained {total['guard retained']}; mutants refused "
                f"{total['guard cover refused']}/{total['guard cover mutants']})"
                + (f"(!{bad['guard']})" if bad['guard'] else ""))
+        if scheme == "bls":
+            dl += f"; sigcheck={total['sigcheck']}" + (f"(!{bad['sigcheck']})"
+                                                       if bad['sigcheck'] else "")
         verdict = "ok" if not any(bad.values()) else "DIVERGED"
-        print(f"{scenario} seed {seed}: {len(trs)} replicas, {total['events']} events: "
+        label = f"{scenario} seed {seed}" + (" bls" if scheme == "bls" else "")
+        print(f"{label}: {len(trs)} replicas, {total['events']} events: "
               f"{checks}; {dl}: {verdict}")
     for name in sorted(by_trace):
         fs = by_trace[name]
@@ -449,6 +610,24 @@ def main():
         for f in fs[:args.show]:
             print(describe(f, traces))
     status = 0 if not failures else 1
+    if RECORDS.exists():
+        lines, bad = record_verdicts()
+        print(f"record verdicts: {len(lines) - len(bad)} of {len(lines)} restarts agree with Rust")
+        for line in lines:
+            print(f"{'---' if line in bad else '   '} record {line}")
+        for line in bad:
+            if line not in lines:
+                print(f"--- record {line}")
+        status |= 4 if bad else 0
+        if args.self_test:
+            for verdict in ("accepts", "refuses"):
+                name = next((l.split(":")[0] for l in lines if f"Rust {verdict}" in l), None)
+                if name is None:
+                    continue
+                _, caught = record_verdicts(invert=name)
+                print(f"self-test record: reversed Rust's verdict on {name}: "
+                      f"{'caught' if caught else 'NOT caught'}")
+                status |= 0 if caught else 2
     if args.self_test:
         status |= 0 if self_test(traces) else 2
     sys.exit(status)

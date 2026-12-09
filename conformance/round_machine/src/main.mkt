@@ -2,6 +2,15 @@
 // command after another, an op byte then little-endian u64 words and byte strings (a byte
 // string is a word length and its bytes). Every command prints the machine's outputs in
 // order, one `G` line per signature the harness produced, a `W` and a `Z` line, then `.`.
+//
+// Two schemes. A simulator trace (op 1 header) runs `Scheme::Simulated`: the harness signs
+// with the fake scheme of the replica's 32-byte key. A BLS trace (op 14 header) runs
+// `Scheme::Bls` with 48-byte keys and the roster `qc_wire::prepare_roster` admits from the
+// trace's proofs of possession, so the machine's own BLS verification, aggregation, Iroha
+// hashing and certificate encoding run against stock Rust's bytes. The harness holds no BLS
+// secret key: op 15 queues Rust's signatures of the next event, and each signing request is
+// answered with the next one after comparing its preimage (an empty or mismatched answer is
+// all zeros). Each answer is verified under the replica's key (`V ok|bad`).
 use sumeragi::Context;
 use qc_wire::RecordHash;
 use qc_wire::RecordCheck;
@@ -281,7 +290,7 @@ fn check_record(g: &mut Guard, next: &SafetyRecord)
     g.record = next;
 }
 
-fn check_request(g: &Guard, r: &SignRequest)
+fn check_request(g: &Guard, r: &SignRequest, scheme: Scheme)
     uses io
 {
     print_str("C cover ");
@@ -289,7 +298,7 @@ fn check_request(g: &Guard, r: &SignRequest)
         print_str("norecord 0 0\n");
         return;
     }
-    let c = round_guard::covers(Scheme::Simulated, &g.record, &r);
+    let c = round_guard::covers(scheme, &g.record, &r);
     print_verdict(c.verdict);
     if c.retained {
         print_str("-retained");
@@ -301,7 +310,7 @@ fn check_request(g: &Guard, r: &SignRequest)
     let mut a = r;
     a.view = r.view + 1;
     tried += 1;
-    if round_guard::covers(Scheme::Simulated, &g.record, &a).verdict != Verdict::Allowed {
+    if round_guard::covers(scheme, &g.record, &a).verdict != Verdict::Allowed {
         refused += 1;
     }
     let mut b = r;
@@ -311,14 +320,14 @@ fn check_request(g: &Guard, r: &SignRequest)
         b.has_hq = !r.has_hq;
     }
     tried += 1;
-    if round_guard::covers(Scheme::Simulated, &g.record, &b).verdict != Verdict::Allowed {
+    if round_guard::covers(scheme, &g.record, &b).verdict != Verdict::Allowed {
         refused += 1;
     }
     let mut c2 = r;
     if r.len > 0 {
         c2.preimage[r.len - 1] = r.preimage[r.len - 1] ^ 1;
         tried += 1;
-        if round_guard::covers(Scheme::Simulated, &g.record, &c2).verdict != Verdict::Allowed {
+        if round_guard::covers(scheme, &g.record, &c2).verdict != Verdict::Allowed {
             refused += 1;
         }
     }
@@ -327,7 +336,7 @@ fn check_request(g: &Guard, r: &SignRequest)
         t.has_timeout = true;
         t.timeout_view = r.view;
         tried += 1;
-        if round_guard::covers(Scheme::Simulated, &t, &r).verdict != Verdict::Allowed {
+        if round_guard::covers(scheme, &t, &r).verdict != Verdict::Allowed {
             refused += 1;
         }
     }
@@ -338,7 +347,11 @@ fn check_request(g: &Guard, r: &SignRequest)
     print_str("\n");
 }
 
-fn print_effects(fx: &Effects, g: &mut Guard)
+fn record_hash(scheme: Scheme) -> RecordHash {
+    if scheme == Scheme::Bls { RecordHash::Iroha } else { RecordHash::Sha256 }
+}
+
+fn print_effects(fx: &Effects, g: &mut Guard, scheme: Scheme)
     uses io
 {
     let mut i: usize = 0;
@@ -350,7 +363,7 @@ fn print_effects(fx: &Effects, g: &mut Guard)
         if o.kind == OutputKind::Persist {
             let rec = round_machine::persisted(&fx, o.index);
             let mut buf = [0u8; 8192];
-            let encoded = qc_wire::encode_safety_record_with(&rec, RecordHash::Sha256, &mut buf);
+            let encoded = qc_wire::encode_safety_record_with(&rec, record_hash(scheme), &mut buf);
             let len = match encoded {
                 Some(v) => v,
                 None => 0,
@@ -425,22 +438,88 @@ fn print_effects(fx: &Effects, g: &mut Guard)
     }
 }
 
+// Rust's signatures of the next event, in order (BLS traces, op 15).
+struct Answers {
+    count: usize,
+    next: usize,
+    len: [usize; 16],
+    pre: [u8; 3072],
+    sig: [u8; 1536],
+}
+
+fn no_answers() -> Answers {
+    Answers { count: 0, next: 0, len: [0usize; 16], pre: [0u8; 3072], sig: [0u8; 1536] }
+}
+
+// The next queued Rust signature if its preimage is exactly the request's, else zeros.
+fn answer(a: &mut Answers, r: &SignRequest) -> [u8; 96] {
+    let mut sig = [0u8; 96];
+    if a.next >= a.count || a.next >= 16 {
+        return sig;
+    }
+    let k = a.next;
+    a.next = k + 1;
+    if a.len[k] != r.len || r.len > 192 {
+        return sig;
+    }
+    let mut i: usize = 0;
+    while i < r.len
+        decreases r.len - i
+    {
+        if a.pre[k * 192 + i] != r.preimage[i] {
+            return sig;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        sig[i] = a.sig[k * 96 + i];
+        i += 1;
+    }
+    sig
+}
+
+// The consensus suite's relation for one key: e(pk, H(SHA-256(preimage))) = e(g1, sig).
+fn signature_verifies(key: &[u8; 48], r: &SignRequest, sig: &[u8; 96]) -> bool {
+    let digest = round_crypto::hash_prefix(Scheme::Simulated, &r.preimage, r.len);
+    bls_min_pk::verify_aggregate(&key, 48, &digest, &sig)
+}
+
 // Print the outputs of one input and answer each signing request at once, as the Rust
 // recording signer does inside the call.
-fn drive(m: &mut Machine, fx: &mut Effects, now: u64, key: &[u8; 48], g: &mut Guard)
+fn drive(
+    m: &mut Machine,
+    fx: &mut Effects,
+    now: u64,
+    key: &[u8; 48],
+    g: &mut Guard,
+    scheme: Scheme,
+    answers: &mut Answers,
+)
     uses io
 {
     let mut rounds: u32 = 0;
     while rounds < 64
         decreases 64 - rounds
     {
-        print_effects(&fx, &mut g);
+        print_effects(&fx, &mut g, scheme);
         if !fx.has_sign {
             return;
         }
         let r = fx.sign;
-        check_request(&g, &r);
-        let sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
+        check_request(&g, &r, scheme);
+        let mut sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
+        if scheme == Scheme::Bls {
+            let given = answer(&mut answers, &r);
+            sig = given;
+            if signature_verifies(&key, &r, &sig) {
+                print_str("V ok\n");
+            } else {
+                print_str("V bad\n");
+            }
+        }
         print_str("G ");
         if r.kind == SignKind::Proposal {
             print_str("proposal ");
@@ -557,7 +636,7 @@ struct Learned {
     listed: u32,
 }
 
-fn learn(committee: &Committee, data: &[u8], len: usize) -> Learned {
+fn learn(committee: &Committee, scheme: Scheme, data: &[u8], len: usize) -> Learned {
     let mut out = Learned { ok: false, block: [0u8; 32], mask: 0, listed: 0 };
     let pf = match qc_wire::decode_proposal(&data, len) {
         Some(v) => v,
@@ -565,8 +644,9 @@ fn learn(committee: &Committee, data: &[u8], len: usize) -> Learned {
             return out;
         }
     };
-    out.block = round_crypto::block_hash(Scheme::Simulated, &data, &pf);
+    out.block = round_crypto::block_hash(scheme, &data, &pf);
     out.listed = (pf.skipped_count & 4294967295) as u32;
+    let width = if committee.key_len > 48 { 48 } else { committee.key_len };
     let mut i: usize = 0;
     while i < pf.skipped_count && i < 64
         decreases 64 - i
@@ -577,10 +657,10 @@ fn learn(committee: &Committee, data: &[u8], len: usize) -> Learned {
         while s < committee.seats && s < 31
             decreases 31 - s
         {
-            let mut same = klen == 32;
+            let mut same = klen == width;
             let mut j: usize = 0;
-            while j < 32
-                decreases 32 - j
+            while j < width
+                decreases width - j
             {
                 if committee.keys[s * 48 + j] != key[j] {
                     same = false;
@@ -619,6 +699,8 @@ fn main() -> u8
         own: 0,
         record_key: [0u8; 48],
         leader_seed: [226u8; 32],
+        has_permutation: false,
+        permutation: [0u8; 31],
     };
     let mut settings = Settings {
         scheme: Scheme::Simulated,
@@ -647,7 +729,9 @@ fn main() -> u8
             epoch_length: 3600,
         },
     };
-    let roster = qc_wire::empty_roster();
+    let mut roster = qc_wire::empty_roster();
+    let mut has_roster = false;
+    let mut answers = no_answers();
     let mut fx = round_machine::new_effects();
     let empty = qc_wire::empty_record();
     let mut last_tip = no_tip();
@@ -702,6 +786,9 @@ fn main() -> u8
             committee.seats = n;
             committee.own = (own & 255) as u32;
             committee.keys = [0u8; 1488];
+            committee.key_len = 32;
+            settings.scheme = Scheme::Simulated;
+            has_roster = false;
             let mut s: usize = 0;
             while s < n && s < 31
                 decreases 31 - s
@@ -730,6 +817,113 @@ fn main() -> u8
             guard.has = false;
             known = 0;
             applied = round_machine::no_headers();
+        } else if op == 14 {
+            // A BLS trace: 48-byte keys in seat order, then their proofs of possession, admitted
+            // into the epoch roster the machine verifies against.
+            let n = word() as usize;
+            let own = word();
+            settings.genesis = word();
+            settings.window = word();
+            let epoch = word();
+            let instance = read32();
+            let epoch_context = read32();
+            committee.context = Context {
+                instance: instance,
+                epoch: epoch,
+                epoch_context: epoch_context,
+                height: 0,
+            };
+            committee.seats = n;
+            committee.own = (own & 255) as u32;
+            committee.keys = [0u8; 1488];
+            committee.key_len = 48;
+            settings.scheme = Scheme::Bls;
+            let mut listed = [0u8; 1554];
+            let seats = if n > 31 { 31 } else { n };
+            listed[0] = ((seats >> 24) & 255) as u8;
+            listed[1] = ((seats >> 16) & 255) as u8;
+            listed[2] = ((seats >> 8) & 255) as u8;
+            listed[3] = (seats & 255) as u8;
+            let mut s: usize = 0;
+            while s < seats
+                decreases seats - s
+            {
+                let mut k = [0u8; 48];
+                fill(&mut k, 0, 48);
+                listed[4 + s * 50] = 0;
+                listed[5 + s * 50] = 48;
+                let mut j: usize = 0;
+                while j < 48
+                    decreases 48 - j
+                {
+                    committee.keys[s * 48 + j] = k[j];
+                    listed[6 + s * 50 + j] = k[j];
+                    j += 1;
+                }
+                if s == committee.own as usize {
+                    key = k;
+                }
+                s += 1;
+            }
+            let mut proofs = [0u8; 2976];
+            fill(&mut proofs, 0, seats * 96);
+            let mut wide = [0u8; 48];
+            fill(&mut wide, 0, 48);
+            committee.record_key = wide;
+            settings.chain = chain_params();
+            settings.local = local_params();
+            let admitted = qc_wire::prepare_roster(
+                committee.context,
+                &listed,
+                4 + seats * 50,
+                &proofs,
+                seats * 96,
+            );
+            has_roster = false;
+            match admitted {
+                Some(v) => {
+                    roster = v;
+                    has_roster = true;
+                }
+                None => {
+                    print_str("A badroster\n");
+                }
+            }
+            present = false;
+            last_tip = no_tip();
+            guard.has = false;
+            known = 0;
+            applied = round_machine::no_headers();
+        } else if op == 15 {
+            // One of Rust's signatures of the next event: preimage, then 96 signature bytes.
+            let len = word() as usize;
+            let k = answers.count;
+            if k < 16 && len <= 192 {
+                let mut pre = [0u8; 192];
+                fill(&mut pre, 0, len);
+                let mut sig = [0u8; 96];
+                fill(&mut sig, 0, 96);
+                let mut j: usize = 0;
+                while j < 192
+                    decreases 192 - j
+                {
+                    answers.pre[k * 192 + j] = pre[j];
+                    j += 1;
+                }
+                j = 0;
+                while j < 96
+                    decreases 96 - j
+                {
+                    answers.sig[k * 96 + j] = sig[j];
+                    j += 1;
+                }
+                answers.len[k] = len;
+                answers.count = k + 1;
+            } else {
+                let mut skip = [0u8; 384];
+                fill(&mut skip, 0, len + 96);
+                print_str("A overflow\n");
+            }
         } else if op == 2 {
             let now = word();
             let height = word();
@@ -743,7 +937,11 @@ fn main() -> u8
             let mut record = qc_wire::empty_record();
             let mut has_record = false;
             if len > 0 {
-                let r = qc_wire::read_safety_record_unsigned(&data, len, RecordHash::Sha256);
+                let r = qc_wire::read_safety_record_unsigned(
+                    &data,
+                    len,
+                    record_hash(settings.scheme),
+                );
                 if r.check == RecordCheck::Valid {
                     has_record = true;
                     record = r.record;
@@ -764,7 +962,7 @@ fn main() -> u8
             m = round_machine::start(
                 &committee,
                 &settings,
-                false,
+                has_roster,
                 &roster,
                 now,
                 &tip,
@@ -774,7 +972,7 @@ fn main() -> u8
                 &mut fx,
             );
             present = true;
-            drive(&mut m, &mut fx, now, &key, &mut guard);
+            drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
             deadline = fx.deadline;
             print_state(&m, deadline);
         } else if op == 3 {
@@ -787,7 +985,7 @@ fn main() -> u8
             let now = word();
             if present {
                 round_machine::on_timer(&mut m, now, &mut fx);
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -810,7 +1008,7 @@ fn main() -> u8
                     len,
                     &mut fx,
                 );
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -831,7 +1029,7 @@ fn main() -> u8
                     &outcome,
                     &mut fx,
                 );
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -878,7 +1076,7 @@ fn main() -> u8
             }
             if present {
                 round_machine::on_applied(&mut m, now, height, &block, skipped, listed, &mut fx);
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -891,7 +1089,7 @@ fn main() -> u8
             let block = read32();
             if present {
                 round_machine::on_authored(&mut m, now, height, view, &block, &mut fx);
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -904,7 +1102,7 @@ fn main() -> u8
             let payload = word() == 1;
             if present {
                 round_machine::on_built(&mut m, now, height, view, payload, &mut fx);
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -916,7 +1114,7 @@ fn main() -> u8
             let block = read32();
             if present {
                 round_machine::on_body(&mut m, now, height, &block, &mut fx);
-                drive(&mut m, &mut fx, now, &key, &mut guard);
+                drive(&mut m, &mut fx, now, &key, &mut guard, settings.scheme, &mut answers);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -944,7 +1142,7 @@ fn main() -> u8
             if !ok {
                 return 13;
             }
-            let l = learn(&committee, &data, len);
+            let l = learn(&committee, settings.scheme, &data, len);
             if l.ok && known < 512 {
                 let mut j: usize = 0;
                 while j < 32
@@ -966,6 +1164,11 @@ fn main() -> u8
             }
         } else {
             return 9;
+        }
+        if op != 15 {
+            // Queued signatures belong to the event right after them.
+            answers.count = 0;
+            answers.next = 0;
         }
         print_str(".\n");
         steps += 1;

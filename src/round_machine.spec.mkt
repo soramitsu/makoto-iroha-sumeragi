@@ -70,6 +70,10 @@ pub struct Committee {
     pub record_key: [u8; 48],
     /// The epoch's leader seed (§2.1).
     pub leader_seed: [u8; 32],
+    /// A host that already derived `perm_C` from the same seed (for example from the
+    /// authenticated epoch assignment) passes it here instead; `leader_seed` is then unused.
+    pub has_permutation: bool,
+    pub permutation: [u8; 31],
 }
 
 #[derive(Copy)]
@@ -528,6 +532,13 @@ pub fn skipped_leaders(
 ) -> Attested;
 
 pub fn summary(m: &Machine) -> Summary;
+/// The own vote of `kind` the machine holds for the current view: signed now or restored
+/// from the record's retained Prepare signature (restart.rs). A lockstep host relays it.
+pub fn own_vote(m: &Machine, kind: VoteKind) -> Option<SignedVote>;
+/// Whether the vote pool holds a vote of `kind` from `seat` at `view` (views v − 1 ..= v + 1).
+pub fn pooled(m: &Machine, kind: VoteKind, view: u64, seat: u32) -> bool;
+/// The highest PrepareQC of the current height (formed, received or restored as the lock).
+pub fn high_qc(m: &Machine) -> Option<Certificate>;
 /// The leader of (current height, `view`).
 pub fn leader(m: &Machine, view: u64) -> u32;
 /// The committed tip and its CommitQC (for a later restart from the block store).
