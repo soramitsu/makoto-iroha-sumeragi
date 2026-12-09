@@ -1,0 +1,53 @@
+use qc_wire::SafetyRecord;
+use round_machine::SignRequest;
+use round_crypto::Scheme;
+
+/// The rules a signer's custody applies to the round machine's requests, independently of
+/// the machine (sumeragi.md §7.1 SR2–SR9, §7.4 O1–O3). A custody keeps one durable record per
+/// key and holds an exclusive lock around read, check, write and sign:
+///
+/// 1. `successor(durable, next)` before it replaces the durable record with `next`;
+/// 2. `covers(durable, request)` against the record now durable, before it signs.
+///
+/// Together they give one signature per height, view and phase, and nothing signed that is
+/// not durable. Within a height a record never lowers or rewrites a reservation: the
+/// proposal, Prepare, lock, timeout and high TC views never decrease, a view keeps its value
+/// (the timeout its high QC view) and a retained signature is never dropped or changed.
+/// A request is signed only when the durable record reserves exactly its value at its view
+/// and its preimage is the canonical one of that value. A Prepare or Commit is refused at or
+/// below a recorded timeout (SR4, SR6). Every rule accepts each transition and signature of
+/// stock Rust in the round-machine traces (conformance/round_machine).
+pub enum Verdict {
+    Allowed,
+    /// Another instance, epoch, epoch context or key.
+    Identity,
+    /// The record would move to a lower height.
+    Height,
+    /// The height's parent CommitQC would change or disappear.
+    Parent,
+    Proposal,
+    Prepare,
+    Lock,
+    Timeout,
+    HighTc,
+    /// The request's height or view is not the one the record reserves.
+    Round,
+    /// The preimage is not the canonical one of the reserved value.
+    Preimage,
+}
+
+/// The custody's answer to a signature request.
+#[derive(Copy)]
+pub struct Cover {
+    pub verdict: Verdict,
+    /// The durable record already holds this request's signature (a Prepare or proposal):
+    /// return `signature` and sign nothing.
+    pub retained: bool,
+    pub signature: [u8; 96],
+}
+
+/// Whether `next` may replace the durable record `prior` of the same key.
+pub fn successor(prior: &SafetyRecord, next: &SafetyRecord) -> Verdict;
+
+/// Whether the durable `record` reserves the request, and whether it retains its signature.
+pub fn covers(scheme: Scheme, record: &SafetyRecord, request: &SignRequest) -> Cover;

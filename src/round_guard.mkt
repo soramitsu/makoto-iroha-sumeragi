@@ -1,0 +1,348 @@
+use qc_wire::Certificate;
+use round_machine::SignKind;
+use sumeragi::VoteKind;
+
+fn same_certificate(a: &Certificate, b: &Certificate) -> bool {
+    a.subject.kind == b.subject.kind
+        && a.subject.context == b.subject.context
+        && a.subject.view == b.subject.view
+        && a.block_hash == b.block_hash
+        && a.execution_result == b.execution_result
+        && a.bitmap_bytes == b.bitmap_bytes
+        && a.bitmap == b.bitmap
+        && a.signature == b.signature
+}
+
+fn proposal_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
+    if !prior.has_proposal {
+        return true;
+    }
+    if !next.has_proposal || next.proposal_view < prior.proposal_view {
+        return false;
+    }
+    if next.proposal_view > prior.proposal_view {
+        return true;
+    }
+    if next.proposal_block != prior.proposal_block || next.has_justify != prior.has_justify {
+        return false;
+    }
+    if prior.has_justify && next.justify != prior.justify {
+        return false;
+    }
+    !prior.has_proposal_signature
+        || (next.has_proposal_signature && next.proposal_signature == prior.proposal_signature)
+}
+
+fn prepare_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
+    if !prior.has_prepare {
+        return true;
+    }
+    if !next.has_prepare || next.prepare_view < prior.prepare_view {
+        return false;
+    }
+    if next.prepare_view > prior.prepare_view {
+        return true;
+    }
+    if next.prepare_block != prior.prepare_block || next.prepare_result != prior.prepare_result {
+        return false;
+    }
+    !prior.has_prepare_signature
+        || (next.has_prepare_signature && next.prepare_signature == prior.prepare_signature)
+}
+
+fn lock_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
+    if !prior.has_lock {
+        return true;
+    }
+    if !next.has_lock || next.lock.subject.view < prior.lock.subject.view {
+        return false;
+    }
+    next.lock.subject.view > prior.lock.subject.view
+        || (next.lock.block_hash == prior.lock.block_hash
+            && next.lock.execution_result == prior.lock.execution_result)
+}
+
+fn timeout_kept(prior: &SafetyRecord, next: &SafetyRecord) -> bool {
+    if !prior.has_timeout {
+        return true;
+    }
+    if !next.has_timeout || next.timeout_view < prior.timeout_view {
+        return false;
+    }
+    if next.timeout_view > prior.timeout_view {
+        return true;
+    }
+    next.has_timeout_high == prior.has_timeout_high
+        && (!prior.has_timeout_high
+            || next.timeout_high.subject.view == prior.timeout_high.subject.view)
+}
+
+pub fn successor(prior: &SafetyRecord, next: &SafetyRecord) -> Verdict {
+    let a = prior.context;
+    let b = next.context;
+    if a.instance != b.instance || prior.key != next.key {
+        return Verdict::Identity;
+    }
+    if b.height < a.height {
+        return Verdict::Height;
+    }
+    if b.height > a.height {
+        return Verdict::Allowed;
+    }
+    if a.epoch != b.epoch || a.epoch_context != b.epoch_context {
+        return Verdict::Identity;
+    }
+    if prior.has_parent && (!next.has_parent || !same_certificate(&prior.parent, &next.parent)) {
+        return Verdict::Parent;
+    }
+    if !proposal_kept(&prior, &next) {
+        return Verdict::Proposal;
+    }
+    if !prepare_kept(&prior, &next) {
+        return Verdict::Prepare;
+    }
+    if !lock_kept(&prior, &next) {
+        return Verdict::Lock;
+    }
+    if !timeout_kept(&prior, &next) {
+        return Verdict::Timeout;
+    }
+    if prior.has_high_tc && (!next.has_high_tc || next.high_tc.view < prior.high_tc.view) {
+        return Verdict::HighTc;
+    }
+    Verdict::Allowed
+}
+
+fn refuse(verdict: Verdict) -> Cover {
+    Cover { verdict: verdict, retained: false, signature: [0u8; 96] }
+}
+
+fn same_preimage(request: &SignRequest, expected: &[u8; 192], len: usize) -> bool {
+    if request.len != len || len > 192 {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut same = true;
+    while i < len
+        decreases len - i
+    {
+        if request.preimage[i] != expected[i] {
+            same = false;
+        }
+        i += 1;
+    }
+    same
+}
+
+fn timed_out_at_or_above(record: &SafetyRecord, view: u64) -> bool {
+    record.has_timeout && record.timeout_view >= view
+}
+
+pub fn covers(scheme: Scheme, record: &SafetyRecord, request: &SignRequest) -> Cover {
+    let ctx = record.context;
+    if request.height != ctx.height {
+        return refuse(Verdict::Round);
+    }
+    let view = request.view;
+    let mut expected = [0u8; 192];
+    if request.kind == SignKind::Prepare {
+        if !record.has_prepare || record.prepare_view != view {
+            return refuse(Verdict::Round);
+        }
+        if record.prepare_block != request.block || record.prepare_result != request.value {
+            return refuse(Verdict::Prepare);
+        }
+        if timed_out_at_or_above(&record, view) {
+            return refuse(Verdict::Timeout);
+        }
+        let len = round_crypto::vote_preimage(
+            VoteKind::Prepare,
+            ctx,
+            view,
+            &record.prepare_block,
+            &record.prepare_result,
+            &mut expected,
+        );
+        if !same_preimage(&request, &expected, len) {
+            return refuse(Verdict::Preimage);
+        }
+        if record.has_prepare_signature {
+            return Cover {
+                verdict: Verdict::Allowed,
+                retained: true,
+                signature: record.prepare_signature,
+            };
+        }
+    } else if request.kind == SignKind::Commit {
+        if !record.has_lock || record.lock.subject.view != view {
+            return refuse(Verdict::Round);
+        }
+        let lock = record.lock;
+        if lock.subject.kind != VoteKind::Prepare
+            || lock.block_hash != request.block
+            || lock.execution_result != request.value {
+            return refuse(Verdict::Lock);
+        }
+        if timed_out_at_or_above(&record, view) {
+            return refuse(Verdict::Timeout);
+        }
+        let len = round_crypto::vote_preimage(
+            VoteKind::Commit,
+            ctx,
+            view,
+            &lock.block_hash,
+            &lock.execution_result,
+            &mut expected,
+        );
+        if !same_preimage(&request, &expected, len) {
+            return refuse(Verdict::Preimage);
+        }
+    } else if request.kind == SignKind::Timeout {
+        if !record.has_timeout || record.timeout_view != view {
+            return refuse(Verdict::Round);
+        }
+        let high = record.timeout_high.subject.view;
+        if request.has_hq != record.has_timeout_high
+            || (record.has_timeout_high && request.hq != high) {
+            return refuse(Verdict::Timeout);
+        }
+        let len = round_crypto::timeout_preimage(
+            ctx,
+            view,
+            record.has_timeout_high,
+            high,
+            &mut expected,
+        );
+        if !same_preimage(&request, &expected, len) {
+            return refuse(Verdict::Preimage);
+        }
+    } else {
+        if !record.has_proposal || record.proposal_view != view {
+            return refuse(Verdict::Round);
+        }
+        let attachments = round_crypto::attachment_digest(
+            scheme,
+            record.has_justify,
+            &record.justify,
+            record.has_parent,
+            &record.parent,
+        );
+        if record.proposal_block != request.block || attachments != request.value {
+            return refuse(Verdict::Proposal);
+        }
+        let len = round_crypto::proposal_preimage(
+            ctx,
+            view,
+            &record.proposal_block,
+            &attachments,
+            &mut expected,
+        );
+        if !same_preimage(&request, &expected, len) {
+            return refuse(Verdict::Preimage);
+        }
+        if record.has_proposal_signature {
+            return Cover {
+                verdict: Verdict::Allowed,
+                retained: true,
+                signature: record.proposal_signature,
+            };
+        }
+    }
+    Cover { verdict: Verdict::Allowed, retained: false, signature: [0u8; 96] }
+}
+
+#[test]
+fn a_height_keeps_every_reservation_and_signature() {
+    let mut prior = qc_wire::empty_record();
+    prior.context.height = 5;
+    prior.has_prepare = true;
+    prior.prepare_view = 2;
+    prior.prepare_block = [7u8; 32];
+    prior.prepare_result = [8u8; 32];
+    prior.has_prepare_signature = true;
+    prior.prepare_signature = [9u8; 96];
+    prior.has_timeout = true;
+    prior.timeout_view = 1;
+    let mut later = prior;
+    later.prepare_view = 3;
+    later.prepare_block = [1u8; 32];
+    later.has_prepare_signature = false;
+    later.timeout_view = 2;
+    let check1 = successor(&prior, &later);
+    assert check1 == Verdict::Allowed;
+    let mut rewritten = prior;
+    rewritten.prepare_block = [1u8; 32];
+    let check2 = successor(&prior, &rewritten);
+    assert check2 == Verdict::Prepare;
+    let mut unsigned = prior;
+    unsigned.has_prepare_signature = false;
+    let check3 = successor(&prior, &unsigned);
+    assert check3 == Verdict::Prepare;
+    let mut lowered = prior;
+    lowered.timeout_view = 0;
+    let check4 = successor(&prior, &lowered);
+    assert check4 == Verdict::Timeout;
+    let mut older = prior;
+    older.context.height = 4;
+    let check5 = successor(&prior, &older);
+    assert check5 == Verdict::Height;
+    let mut fresh = qc_wire::empty_record();
+    fresh.context.height = 6;
+    let check6 = successor(&prior, &fresh);
+    assert check6 == Verdict::Allowed;
+}
+
+#[test]
+fn only_the_reserved_value_is_signed() {
+    let mut record = qc_wire::empty_record();
+    record.context.height = 5;
+    record.has_prepare = true;
+    record.prepare_view = 2;
+    record.prepare_block = [7u8; 32];
+    record.prepare_result = [8u8; 32];
+    let mut preimage = [0u8; 192];
+    let len = round_crypto::vote_preimage(
+        VoteKind::Prepare,
+        record.context,
+        2,
+        &record.prepare_block,
+        &record.prepare_result,
+        &mut preimage,
+    );
+    let request = SignRequest {
+        kind: SignKind::Prepare,
+        height: 5,
+        view: 2,
+        block: [7u8; 32],
+        value: [8u8; 32],
+        has_hq: false,
+        hq: 0,
+        attested: round_machine::Attested { count: 0, seats: 0 },
+        preimage: preimage,
+        len: len,
+    };
+    let fresh = covers(Scheme::Bls, &record, &request);
+    assert fresh.verdict == Verdict::Allowed && !fresh.retained;
+    let mut other = request;
+    other.block = [6u8; 32];
+    let check7 = covers(Scheme::Bls, &record, &other);
+    assert check7.verdict == Verdict::Prepare;
+    let mut forged = request;
+    forged.preimage[len - 1] = forged.preimage[len - 1] ^ 1;
+    let check8 = covers(Scheme::Bls, &record, &forged);
+    assert check8.verdict == Verdict::Preimage;
+    let mut fenced = record;
+    fenced.has_timeout = true;
+    fenced.timeout_view = 2;
+    let check9 = covers(Scheme::Bls, &fenced, &request);
+    assert check9.verdict == Verdict::Timeout;
+    let mut commit = request;
+    commit.kind = SignKind::Commit;
+    let check10 = covers(Scheme::Bls, &record, &commit);
+    assert check10.verdict == Verdict::Round;
+    let mut signed = record;
+    signed.has_prepare_signature = true;
+    signed.prepare_signature = [3u8; 96];
+    let kept = covers(Scheme::Bls, &signed, &request);
+    assert kept.verdict == Verdict::Allowed && kept.retained && kept.signature == [3u8; 96];
+}

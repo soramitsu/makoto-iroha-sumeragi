@@ -213,6 +213,7 @@ def run(kamotsu, traces):
             ev = traces[ti].events[ei]
             ev["ours"] = {"A": [l[1:] for l in block if l[0] == "A"],
                           "G": [l[1:] for l in block if l[0] == "G"],
+                          "C": [l[1:] for l in block if l[0] == "C"],
                           "W": next((l[1] for l in block if l[0] == "W"), None),
                           "Z": next((l[1:] for l in block if l[0] == "Z"), None)}
         elif isinstance(what, tuple):
@@ -275,6 +276,16 @@ def compare(traces, corrupt=None):
                 st[check] += len(exp[check])
                 if exp[check] != got[check]:
                     failures.append((tr.name, ei, check, (exp[check], got[check])))
+            # Custody rules (round_guard): every transition and request of the replayed
+            # machine is allowed, and every mutation of it is refused.
+            for kind, verdict, tried, refused in ev["ours"].get("C", []):
+                st[f"guard {kind}"] += 1
+                if verdict == "allowed-retained":
+                    st["guard retained"] += 1
+                st[f"guard {kind} mutants"] += int(tried)
+                st[f"guard {kind} refused"] += int(refused)
+                if verdict not in ("allowed", "allowed-retained") or tried != refused:
+                    failures.append((tr.name, ei, "guard", (kind, verdict, tried, refused)))
             flags = [x[0] for x in ev["ours"]["A"] if x[0] in ("overflow", "noheader", "badrecord")]
             if flags:
                 failures.append((tr.name, ei, "harness", flags))
@@ -423,6 +434,12 @@ def main():
         dl = (f"deadline equal/earlier/later={total['deadline equal']}/"
               f"{total['deadline earlier']}/{total['deadline later']}")
         dl += f"; adversarial messages={total['adversarial']}"
+        dl += (f"; guard records={total['guard successor']} "
+               f"(mutants refused {total['guard successor refused']}/"
+               f"{total['guard successor mutants']}) requests={total['guard cover']} "
+               f"(retained {total['guard retained']}; mutants refused "
+               f"{total['guard cover refused']}/{total['guard cover mutants']})"
+               + (f"(!{bad['guard']})" if bad['guard'] else ""))
         verdict = "ok" if not any(bad.values()) else "DIVERGED"
         print(f"{scenario} seed {seed}: {len(trs)} replicas, {total['events']} events: "
               f"{checks}; {dl}: {verdict}")

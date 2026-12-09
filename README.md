@@ -186,6 +186,12 @@ iroha_sumeragi = { path = "../iroha_sumeragi" }
 
 ## License
 
+### Round machine and custody rules
+
+`round_machine` is the event-driven round of one validator (sumeragi.md §6, §7.4, §9). Inputs are a peer's frames, timer expiry, execution and authoring answers, and signatures. Each input returns `Effects` that the caller executes in order. A `Persist` is made durable first. The caller then signs the single `sign` request and answers with `on_signed`. Only after that are the sends transmitted. The machine signs, stores and sends nothing itself. Every Prepare, Commit and timeout decision goes through `round_core`. `round_crypto` holds the scheme-dependent preimages, digests and aggregates: BLS for peers, and the stock simulator's forgeable scheme for replays only. `round_guard` holds the rules a signer's custody applies independently of the machine. A record may replace the durable one only if it keeps every reservation of the height. A request is signed only if the durable record reserves exactly its value and its preimage is canonical.
+
+`conformance/round_machine` replays traces of stock Rust cores from the example `makoto_round_driver_traces` (Rust branch `round-core-traces`, a831850849). The scenarios are a view-1 and a view-3 decision, a lock carried across view changes, defective justifications, replayed old TCs, crashes inside a view change, and a happy path. The replay requires identical record bytes, signatures, consensus frames and recipients, safety state, tick timeouts, commits and leaders. It applies `round_guard` to every record and request, and to mutations of each, which must be refused. Run `makoto_round_driver_traces DIR 1 SEED`, then `python3 conformance/round_machine/compare.py --kamotsu "$KAMOTSU" --traces DIR [--traces DIR2 …] --self-test`.
+
 [Apache License 2.0](LICENSE).
 
 ## Recovering a persisted initial Commit lock

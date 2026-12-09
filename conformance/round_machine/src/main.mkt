@@ -16,6 +16,9 @@ use round_machine::OutputKind;
 use round_machine::Settings;
 use round_machine::SignKind;
 use round_machine::Tip;
+use round_machine::SignRequest;
+use qc_wire::SafetyRecord;
+use round_guard::Verdict;
 
 fn read_word() -> Option<u64>
     uses io
@@ -157,7 +160,185 @@ fn print_seats(to: &[u8; 31], count: usize)
     }
 }
 
-fn print_effects(fx: &Effects)
+// The custody rules (round_guard) applied to every record and signature request, as a
+// peer's custody applies them: each Rust transition must be allowed, and mutations of it
+// that lower or rewrite a reservation must be refused. One `C` line per check.
+#[derive(Copy)]
+struct Guard {
+    has: bool,
+    record: SafetyRecord,
+}
+
+fn print_verdict(v: Verdict)
+    uses io
+{
+    if v == Verdict::Allowed {
+        print_str("allowed");
+    } else if v == Verdict::Identity {
+        print_str("identity");
+    } else if v == Verdict::Height {
+        print_str("height");
+    } else if v == Verdict::Parent {
+        print_str("parent");
+    } else if v == Verdict::Proposal {
+        print_str("proposal");
+    } else if v == Verdict::Prepare {
+        print_str("prepare");
+    } else if v == Verdict::Lock {
+        print_str("lock");
+    } else if v == Verdict::Timeout {
+        print_str("timeout");
+    } else if v == Verdict::HighTc {
+        print_str("hightc");
+    } else if v == Verdict::Round {
+        print_str("round");
+    } else {
+        print_str("preimage");
+    }
+}
+
+// Mutant `k` of `next` against `prior`, or None when `prior` holds nothing it would break.
+fn mutant(prior: &SafetyRecord, next: &SafetyRecord, k: u32) -> Option<SafetyRecord> {
+    let mut m = next;
+    // Within a height every reservation is kept; a new height starts a fresh record.
+    let same = prior.context.height == next.context.height;
+    if k < 10 && !same {
+        return None;
+    }
+    if k == 0 && prior.has_prepare {
+        m.has_prepare = false;
+        m.has_prepare_signature = false;
+    } else if k == 1 && prior.has_prepare {
+        m.prepare_view = prior.prepare_view;
+        m.prepare_block = prior.prepare_block;
+        m.prepare_block[0] = prior.prepare_block[0] ^ 1;
+        m.prepare_result = prior.prepare_result;
+    } else if k == 2 && prior.has_prepare_signature {
+        m.has_prepare = true;
+        m.prepare_view = prior.prepare_view;
+        m.prepare_block = prior.prepare_block;
+        m.prepare_result = prior.prepare_result;
+        m.has_prepare_signature = false;
+    } else if k == 3 && prior.has_lock {
+        m.has_lock = false;
+    } else if k == 4 && prior.has_lock {
+        m.lock = prior.lock;
+        m.lock.execution_result[0] = prior.lock.execution_result[0] ^ 1;
+    } else if k == 5 && prior.has_timeout {
+        m.has_timeout = true;
+        m.timeout_view = prior.timeout_view;
+        m.has_timeout_high = !prior.has_timeout_high;
+        m.timeout_high = prior.timeout_high;
+    } else if k == 6 && prior.has_timeout && prior.timeout_view > 0 {
+        m.has_timeout = true;
+        m.timeout_view = prior.timeout_view - 1;
+    } else if k == 7 && prior.has_high_tc {
+        m.has_high_tc = false;
+    } else if k == 8 && prior.has_proposal {
+        m.has_proposal = false;
+        m.has_proposal_signature = false;
+    } else if k == 9 && prior.has_parent {
+        m.has_parent = false;
+    } else if k == 10 && prior.context.height > 0 {
+        m.context.height = prior.context.height - 1;
+    } else {
+        return None;
+    }
+    Some(m)
+}
+
+fn check_record(g: &mut Guard, next: &SafetyRecord)
+    uses io
+{
+    if g.has {
+        let v = round_guard::successor(&g.record, &next);
+        print_str("C successor ");
+        print_verdict(v);
+        let mut tried: u64 = 0;
+        let mut refused: u64 = 0;
+        let mut k: u32 = 0;
+        while k < 11
+            decreases 11 - k
+        {
+            match mutant(&g.record, &next, k) {
+                Some(bad) => {
+                    tried += 1;
+                    if round_guard::successor(&g.record, &bad) != Verdict::Allowed {
+                        refused += 1;
+                    }
+                }
+                None => {}
+            }
+            k += 1;
+        }
+        print_str(" ");
+        print_uint(tried);
+        print_str(" ");
+        print_uint(refused);
+        print_str("\n");
+    }
+    g.has = true;
+    g.record = next;
+}
+
+fn check_request(g: &Guard, r: &SignRequest)
+    uses io
+{
+    print_str("C cover ");
+    if !g.has {
+        print_str("norecord 0 0\n");
+        return;
+    }
+    let c = round_guard::covers(Scheme::Simulated, &g.record, &r);
+    print_verdict(c.verdict);
+    if c.retained {
+        print_str("-retained");
+    }
+    // Rejected variants: another view, another value, another preimage, and a recorded
+    // timeout at the view of a Prepare or Commit.
+    let mut tried: u64 = 0;
+    let mut refused: u64 = 0;
+    let mut a = r;
+    a.view = r.view + 1;
+    tried += 1;
+    if round_guard::covers(Scheme::Simulated, &g.record, &a).verdict != Verdict::Allowed {
+        refused += 1;
+    }
+    let mut b = r;
+    b.block[31] = r.block[31] ^ 1;
+    b.hq = r.hq + 1;
+    if r.kind == SignKind::Timeout {
+        b.has_hq = !r.has_hq;
+    }
+    tried += 1;
+    if round_guard::covers(Scheme::Simulated, &g.record, &b).verdict != Verdict::Allowed {
+        refused += 1;
+    }
+    let mut c2 = r;
+    if r.len > 0 {
+        c2.preimage[r.len - 1] = r.preimage[r.len - 1] ^ 1;
+        tried += 1;
+        if round_guard::covers(Scheme::Simulated, &g.record, &c2).verdict != Verdict::Allowed {
+            refused += 1;
+        }
+    }
+    if r.kind == SignKind::Prepare || r.kind == SignKind::Commit {
+        let mut t = g.record;
+        t.has_timeout = true;
+        t.timeout_view = r.view;
+        tried += 1;
+        if round_guard::covers(Scheme::Simulated, &t, &r).verdict != Verdict::Allowed {
+            refused += 1;
+        }
+    }
+    print_str(" ");
+    print_uint(tried);
+    print_str(" ");
+    print_uint(refused);
+    print_str("\n");
+}
+
+fn print_effects(fx: &Effects, g: &mut Guard)
     uses io
 {
     let mut i: usize = 0;
@@ -233,6 +414,10 @@ fn print_effects(fx: &Effects)
             print_hash(&o.block);
         }
         print_str("\n");
+        if o.kind == OutputKind::Persist {
+            let durable = round_machine::persisted(&fx, o.index);
+            check_record(&mut g, &durable);
+        }
         i += 1;
     }
     if fx.overflow {
@@ -242,18 +427,19 @@ fn print_effects(fx: &Effects)
 
 // Print the outputs of one input and answer each signing request at once, as the Rust
 // recording signer does inside the call.
-fn drive(m: &mut Machine, fx: &mut Effects, now: u64, key: &[u8; 48])
+fn drive(m: &mut Machine, fx: &mut Effects, now: u64, key: &[u8; 48], g: &mut Guard)
     uses io
 {
     let mut rounds: u32 = 0;
     while rounds < 64
         decreases 64 - rounds
     {
-        print_effects(&fx);
+        print_effects(&fx, &mut g);
         if !fx.has_sign {
             return;
         }
         let r = fx.sign;
+        check_request(&g, &r);
         let sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
         print_str("G ");
         if r.kind == SignKind::Proposal {
@@ -488,6 +674,7 @@ fn main() -> u8
     let mut deadline: u64 = 18446744073709551615u64;
     let mut key = [0u8; 48];
     let mut data = [0u8; 16384];
+    let mut guard = Guard { has: false, record: qc_wire::empty_record() };
     let mut steps: u64 = 0;
     while steps < 100000000
         decreases 100000000 - steps
@@ -540,6 +727,7 @@ fn main() -> u8
             settings.local = local_params();
             present = false;
             last_tip = no_tip();
+            guard.has = false;
             known = 0;
             applied = round_machine::no_headers();
         } else if op == 2 {
@@ -571,6 +759,8 @@ fn main() -> u8
                 qc: last_tip.qc,
             };
             tip.has_qc = last_tip.has_qc && last_tip.height == height && last_tip.block == block;
+            guard.has = has_record;
+            guard.record = record;
             m = round_machine::start(
                 &committee,
                 &settings,
@@ -584,7 +774,7 @@ fn main() -> u8
                 &mut fx,
             );
             present = true;
-            drive(&mut m, &mut fx, now, &key);
+            drive(&mut m, &mut fx, now, &key, &mut guard);
             deadline = fx.deadline;
             print_state(&m, deadline);
         } else if op == 3 {
@@ -597,7 +787,7 @@ fn main() -> u8
             let now = word();
             if present {
                 round_machine::on_timer(&mut m, now, &mut fx);
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -620,7 +810,7 @@ fn main() -> u8
                     len,
                     &mut fx,
                 );
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -641,7 +831,7 @@ fn main() -> u8
                     &outcome,
                     &mut fx,
                 );
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -688,7 +878,7 @@ fn main() -> u8
             }
             if present {
                 round_machine::on_applied(&mut m, now, height, &block, skipped, listed, &mut fx);
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -701,7 +891,7 @@ fn main() -> u8
             let block = read32();
             if present {
                 round_machine::on_authored(&mut m, now, height, view, &block, &mut fx);
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -714,7 +904,7 @@ fn main() -> u8
             let payload = word() == 1;
             if present {
                 round_machine::on_built(&mut m, now, height, view, payload, &mut fx);
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
@@ -726,7 +916,7 @@ fn main() -> u8
             let block = read32();
             if present {
                 round_machine::on_body(&mut m, now, height, &block, &mut fx);
-                drive(&mut m, &mut fx, now, &key);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
                 deadline = fx.deadline;
                 print_state(&m, deadline);
             } else {
