@@ -37,9 +37,19 @@ pub fn attachment(
     attached: Option<Certificate>,
 ) -> Option<[u8; 32]>;
 
-/// Commit heights of the last skipped origin for each canonical validator seat.
-/// An omitted seat retains its previous height.
-pub fn remember(last: [u64; 31], height: u64, skipped: u32) -> [u64; 31];
+/// §2.1 (Rust topology::skip_is_evidence): a committed header is demotion evidence only
+/// when its skipped list names at most f = (seats - 1) / 3 leaders. A longer list (an idle
+/// chain's views) skipped at least one honest leader and is evidence against none of them.
+/// This is the only place the rule lives.
+pub fn skip_is_evidence(listed: u32, seats: usize) -> bool
+    ensures seats >= 1 ==> result == ((listed as usize) <= (seats - 1) / 3);
+
+/// Commit heights of the last skipped origin for each canonical validator seat of an
+/// n = `seats` committee. `skipped` is the bitmap of seats the header's skipped list names
+/// and `listed` the list's length (Rust counts entries, not distinct seats). An omitted seat
+/// retains its previous height, and a header that is not evidence leaves every seat unchanged.
+pub fn remember(last: [u64; 31], height: u64, skipped: u32, listed: u32, seats: usize) -> [u64; 31]
+    ensures seats >= 1 && (listed as usize) > (seats - 1) / 3 ==> result == last;
 
 /// At height h consider only committed originals in [max(2,h-1-W),h-2].
 /// Select at most f candidates, latest skipped origin first and smaller seat on ties.

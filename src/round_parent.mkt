@@ -16,8 +16,24 @@ fn rotate(slot: usize, offset: usize, seats: usize) -> usize
     if offset >= tail { offset - tail } else { slot + offset }
 }
 
+pub fn skip_is_evidence(listed: u32, seats: usize) -> bool {
+    if seats == 0 {
+        return listed == 0;
+    }
+    (listed as usize) <= (seats - 1) / 3
+}
+
 /// Record the verified skipped leaders of one original after its one-height lag.
-pub fn remember(last: [u64; 31], height: u64, skipped: u32) -> [u64; 31] {
+pub fn remember(
+    last: [u64; 31],
+    height: u64,
+    skipped: u32,
+    listed: u32,
+    seats: usize,
+) -> [u64; 31] {
+    if !skip_is_evidence(listed, seats) {
+        return last;
+    }
     let mut out = last;
     let mut i: usize = 0;
     while i < 31
@@ -238,4 +254,24 @@ pub fn attachment(
 // A fresh nonzero view consumes exactly its immediate predecessor's timeout.
 pub fn preceding_view(view: u64) -> u64 {
     view - 1
+}
+
+#[test]
+fn headers_naming_more_than_f_skipped_leaders_are_not_evidence() {
+    // det_l7b (Rust topology.rs) and the idle n = 4 capture.
+    let at_bound = skip_is_evidence(1, 4);
+    let idle = skip_is_evidence(2, 4);
+    assert (at_bound && !idle);
+    let empty = [0u64; 31];
+    let alone = remember(empty, 6, 2, 1, 4);
+    let d = demotions(&alone, 4, 8, 128);
+    assert (d == Some(2u32));
+    let run = remember(empty, 6, 15, 5, 4);
+    let none = demotions(&run, 4, 8, 128);
+    assert (none == Some(0u32));
+    // A rejected header never displaces an earlier one.
+    let first = remember(empty, 10, 4, 1, 7);
+    let kept = remember(first, 12, 127, 7, 7);
+    let shown = demotions(&kept, 7, 15, 128);
+    assert (shown == Some(4u32));
 }

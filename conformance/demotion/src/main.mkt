@@ -1,0 +1,99 @@
+// Replays the stock Rust demotion vectors (topology::demoted_set with skip_is_evidence):
+// each case is n, height, window, k and k (height, bitmap, length) triples as little-endian
+// u64 words; each case prints the demoted bitmap, or `none` when no window applies.
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        value = value | ((byte as u64) << (8 * i));
+        i += 1;
+    }
+    Some(value)
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut cases: u64 = 0;
+    while cases < 10000000
+        decreases 10000000 - cases
+    {
+        let n = match read_word() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        let height = match read_word() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let window = match read_word() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        let k = match read_word() {
+            Some(v) => v,
+            None => {
+                return 1;
+            }
+        };
+        if n > 31 || k > 64 {
+            return 1;
+        }
+        let seats = n as usize;
+        let mut last = [0u64; 31];
+        let mut i: u64 = 0;
+        while i < k
+            decreases k - i
+        {
+            let at = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let mask = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            let listed = match read_word() {
+                Some(v) => v,
+                None => {
+                    return 1;
+                }
+            };
+            last = round_parent::remember(
+                last,
+                at,
+                (mask % 4294967296) as u32,
+                (listed % 4294967296) as u32,
+                seats,
+            );
+            i += 1;
+        }
+        match round_parent::demotions(&last, seats, height, window) {
+            Some(d) => print_uint(d as u64),
+            None => print_str("none"),
+        }
+        print_str("\n");
+        cases += 1;
+    }
+    0
+}

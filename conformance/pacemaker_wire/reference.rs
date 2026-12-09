@@ -102,7 +102,9 @@ impl Net {
     }
 
     fn qc(&self, kind: VoteKind, height: u64, view: u64, first: usize, block: u8) -> Qc {
-        let seats = (0..self.q()).map(|i| (first + i) % self.n).collect::<Vec<_>>();
+        let seats = (0..self.q())
+            .map(|i| (first + i) % self.n)
+            .collect::<Vec<_>>();
         let mut qc = Qc {
             kind,
             instance: I,
@@ -198,9 +200,15 @@ fn vote_lines(net: &Net, lines: &mut Vec<String>) {
         cases.push((enc(&vote), Some(vote)));
     }
     let boxed = net.timeout(2 % n as u32, V, Some(net.prepare_qc(5, 2, 0x25)));
-    cases.push((enc(&WireMessage::Timeout(Box::new(boxed.clone()))), Some(boxed)));
+    cases.push((
+        enc(&WireMessage::Timeout(Box::new(boxed.clone()))),
+        Some(boxed),
+    ));
     let boxed = net.timeout(0, V, None);
-    cases.push((enc(&WireMessage::Timeout(Box::new(boxed.clone()))), Some(boxed)));
+    cases.push((
+        enc(&WireMessage::Timeout(Box::new(boxed.clone()))),
+        Some(boxed),
+    ));
     let full = enc(&base);
     cases.push((full[..full.len() - 1].to_vec(), None));
     let mut trailing = full.clone();
@@ -404,7 +412,15 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     };
     let sign_prepare = |r: &mut SafetyRecord| {
         let v = r.prepare.unwrap();
-        let pre = vote_preimage(VoteKind::Prepare, &I, &epoch(), H, v.view, &v.block_hash, &v.result);
+        let pre = vote_preimage(
+            VoteKind::Prepare,
+            &I,
+            &epoch(),
+            H,
+            v.view,
+            &v.block_hash,
+            &v.result,
+        );
         r.prepare_signature = Some(Signature(net.sign(1, &pre)));
     };
     let mut good = vec![fresh.clone()];
