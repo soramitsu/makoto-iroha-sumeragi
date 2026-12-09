@@ -1,0 +1,534 @@
+use sumeragi::Context;
+use sumeragi::VoteKind;
+use qc_wire::Certificate;
+use qc_wire::SignedVote;
+use qc_wire::TimeoutVote;
+use qc_wire::TimeoutCertificate;
+use qc_wire::SafetyRecord;
+use qc_wire::AdmittedRoster;
+use pacemaker::LocalParams;
+use pacemaker::ChainParams;
+use pacemaker::Pacemaker;
+use round_crypto::Scheme;
+use qc_wire::TimeoutCheck;
+use round_core::Sign;
+use view_change::RestartPlan;
+
+/// The event-driven consensus round of one validator (sumeragi.md §6, §7.4, §9, §12), sans IO.
+///
+/// The machine never signs, stores or transmits. Every input returns an `Effects` whose
+/// `outputs` are to be executed in order: a `Persist` must be durable before any later
+/// output, exactly as Rust's `PersistSafety` precedes the effects after it (O1, O2). At most
+/// one `sign` request ends an `Effects`; the caller signs `sign.preimage[..sign.len]` with
+/// the validator key and passes the signature to `on_signed`, which continues the same
+/// handler and returns the next `Effects` (for example Rust's second Prepare record holding
+/// `prepare_signature`, then the vote's send). Until `on_signed` (or `on_sign_failed`) is
+/// called every other input is ignored. Persist, then sign, then `on_signed`, then transmit.
+///
+/// Rules settled from stock Rust (crates/iroha_sumeragi/src/machine at the trace revision):
+/// - persist() writes the lock and high TC into the record before every signature
+///   (mod.rs `persist`); a fresh Prepare also writes its reservation first and its signature
+///   in a second record (proposal.rs `try_prepare`, votes.rs `record_vote`), and a fresh
+///   proposal likewise (propose.rs `propose_block`, `send_proposal`).
+/// - A PrepareQC formed or received in the current view consumes the Prepare retransmit
+///   (votes.rs `on_qc` takes `retx[0]`); a TC's high PrepareQC only raises the lock.
+/// - A TC of view u64::MAX is dropped whole (timeout.rs `on_verified_tc`).
+/// - Restart (restart.rs `restore_round`): the resumed view is §7.4's `resume_view`; the
+///   recorded timeout is signed again with its recorded high QC, a retained Prepare signature
+///   is reused without signing, and nothing is persisted until the next signing step.
+/// - Votes of the current view at stage 0–1 go to the proxy tail, at stage 2 to every other
+///   member; f + 1 other signers in the view raise stage 2 (§5.2, votes.rs).
+/// - The demotion set of height h reads only headers of heights h − 1 − W ..= h − 2 (§2.1,
+///   topology.rs `demotion_window`); Rust learns them from applied headers and
+///   `Init.recent_headers`, so a restarted machine needs `Headers` and `on_applied`'s skipped
+///   leaders: a proposal it never saw cannot tell it.
+/// - A non-empty `PayloadBuilt` lifts the build deadline until the payload is authored
+///   (propose.rs `on_payload_built`); an empty one retries after `payload_retry_interval`.
+/// - The rebroadcast cadence of a tick re-sends the own timeout of the view even when the same
+///   tick has just signed it (timers.rs `on_tick` order).
+///
+/// Deliberate differences from Rust: `Commit` is output when the height is decided, while
+/// Rust holds `CommitBlock` until the body is stored (round.rs `flush_pending_apply`); the
+/// host applies committed blocks in height order once it holds their bodies. The deadline
+/// covers only the round's timers: Status keep-alives, probes, payload fetch retries and
+/// block sync wake a Rust core earlier and belong to the host.
+///
+/// Not modelled (the caller or other modules own them): Status emission and proposal
+/// re-push on request, payload and block sync, availability chunks, control witnesses,
+/// probe echoes (R2), R5 recommit, committee changes (one epoch committee for every height),
+/// evidence frames (reported as `Defect` notes only).
+#[derive(Copy)]
+pub struct Committee {
+    /// Instance and scheduling epoch; `height` is ignored.
+    pub context: Context,
+    pub seats: usize,
+    /// Seat `i`'s public key at `i * 48`, `key_len` bytes (48 for BLS, 32 for the simulator).
+    pub keys: [u8; 1488],
+    pub key_len: usize,
+    pub own: u32,
+    /// The key written into the safety record (48 bytes).
+    pub record_key: [u8; 48],
+    /// The epoch's leader seed (§2.1).
+    pub leader_seed: [u8; 32],
+}
+
+#[derive(Copy)]
+pub struct Settings {
+    pub scheme: Scheme,
+    /// Genesis height `g`; the first round is `g + 1`.
+    pub genesis: u64,
+    /// Demotion window `W` (§2.1).
+    pub window: u64,
+    pub local: LocalParams,
+    pub chain: ChainParams,
+}
+
+/// The committed tip the machine starts from, with its CommitQC when the store holds it.
+#[derive(Copy)]
+pub struct Tip {
+    pub height: u64,
+    pub block: [u8; 32],
+    pub outcome: [u8; 32],
+    pub has_qc: bool,
+    pub qc: Certificate,
+}
+
+/// Committed headers the block store holds at or below the tip (Rust `Init.recent_headers`),
+/// for the demotion set `D_h` (§2.1): the height, the seats among the header's skipped
+/// leaders (bit `s` for seat `s`) and how many skipped leaders the header lists. Only headers
+/// of the last `window + 2` heights matter; entries past `count` are ignored.
+#[derive(Copy)]
+pub struct Headers {
+    pub count: usize,
+    pub height: [u64; 64],
+    pub skipped: [u32; 64],
+    pub listed: [u32; 64],
+}
+
+pub enum SignKind {
+    Proposal,
+    Prepare,
+    Commit,
+    Timeout,
+}
+
+/// Seats whose held work a timeout attests. Empty today: the attestation is not yet part of
+/// any signed preimage, and `attested_set` is its only source.
+#[derive(Copy)]
+pub struct Attested {
+    pub count: u32,
+    pub seats: u32,
+}
+
+#[derive(Copy)]
+pub struct SignRequest {
+    pub kind: SignKind,
+    pub height: u64,
+    pub view: u64,
+    /// The signed block and result (Prepare, Commit), or block and attachment digest (Proposal).
+    pub block: [u8; 32],
+    pub value: [u8; 32],
+    /// A timeout's high PrepareQC view.
+    pub has_hq: bool,
+    pub hq: u64,
+    pub attested: Attested,
+    pub preimage: [u8; 192],
+    pub len: usize,
+}
+
+pub enum OutputKind {
+    /// Write `records[index]` durably.
+    Persist,
+    /// Transmit `frame index` to the one seat `to[0]`.
+    Send,
+    /// Transmit `frame index` to `to[..count]`, in that order.
+    Broadcast,
+    /// Execute block `block` of `height` and answer with `on_executed`.
+    Execute,
+    /// Build and author a fresh proposal for (`height`, `view`) whose header lists the
+    /// skipped leaders `to[..count]`; answer with `on_built`, then `on_authored`.
+    Build,
+    /// Publish the own proposal of `block` at (`height`, `view`) with `publish_*`.
+    Publish,
+    /// Block `block` of `height` with `outcome` is committed at `view`; `frame index` holds its
+    /// CommitQC (the typed `iroha_sumeragi::Qc` frame).
+    Commit,
+    /// Acquire the body of `block` and answer with `on_body`.
+    Fetch,
+    /// The proposal of `view` is defective or equivocating (evidence is the caller's).
+    Defect,
+    /// The uncertified proposal `block` executed invalid; its view is abandoned.
+    Rejected,
+}
+
+#[derive(Copy)]
+pub struct Output {
+    pub kind: OutputKind,
+    pub height: u64,
+    pub view: u64,
+    pub block: [u8; 32],
+    pub outcome: [u8; 32],
+    pub index: usize,
+    pub to: [u8; 31],
+    pub count: usize,
+}
+
+/// The effects of one input. Read output `i < output_count` with `output(fx, i)`, record `j`
+/// with `persisted(fx, j)` and frame `k` at `frames[k * 2048 ..][.. frame_len[k]]`.
+pub struct Effects {
+    pub output_count: usize,
+    pub out_kind: [u8; 32],
+    pub out_height: [u64; 32],
+    pub out_view: [u64; 32],
+    pub out_block: [u8; 1024],
+    pub out_value: [u8; 1024],
+    pub out_index: [usize; 32],
+    pub out_to: [u8; 992],
+    pub out_count: [usize; 32],
+    pub record_count: usize,
+    pub record0: SafetyRecord,
+    pub record1: SafetyRecord,
+    pub record2: SafetyRecord,
+    pub record3: SafetyRecord,
+    /// Up to 12 frames of at most 2048 bytes, frame `i` at `i * 2048`.
+    pub frames: [u8; 24576],
+    pub frame_len: [usize; 12],
+    pub frame_count: usize,
+    pub has_sign: bool,
+    pub sign: SignRequest,
+    pub publish_signature: [u8; 96],
+    pub publish_has_justify: bool,
+    pub publish_justify: TimeoutCertificate,
+    pub publish_has_parent: bool,
+    pub publish_parent: Certificate,
+    /// The next timer deadline (call `on_timer` then), u64::MAX when none.
+    pub deadline: u64,
+    /// An output, record or frame did not fit (a machine defect).
+    pub overflow: bool,
+}
+
+/// The externally visible round state.
+#[derive(Copy)]
+pub struct Summary {
+    pub height: u64,
+    pub view: u64,
+    pub has_lock: bool,
+    pub lock_view: u64,
+    pub lock_block: [u8; 32],
+    pub lock_result: [u8; 32],
+    pub has_high_tc: bool,
+    pub high_tc_view: u64,
+    pub has_timeout: bool,
+    pub timeout_view: u64,
+    pub awaiting: bool,
+    pub halted: bool,
+    /// Signing steps the round_core reducer refused (stays 0 unless the machine is wrong).
+    pub guard_refusals: u32,
+}
+
+#[derive(Copy)]
+struct Held {
+    on: bool,
+    view: u64,
+    block: [u8; 32],
+    attach: [u8; 32],
+    signature: [u8; 96],
+    has_expected: bool,
+    expected: [u8; 32],
+}
+
+#[derive(Copy)]
+struct PoolSlot {
+    on: bool,
+    vote: SignedVote,
+}
+
+/// A continuation on the machine's stack: where a handler resumes once the handler it
+/// called (and everything that one called) has finished.
+#[derive(Copy)]
+struct Frame {
+    step: u8,
+    h0: u64,
+    phase: u32,
+    kind: VoteKind,
+    view: u64,
+    block: [u8; 32],
+    value: [u8; 32],
+}
+
+/// The next handler to run, with its arguments. Rust's handlers call each other in cycles;
+/// here a handler ends with at most one `go(task)` in tail position (non-tail calls push a
+/// `Frame` first), and one loop runs tasks and frames until a signature is requested.
+#[derive(Copy)]
+struct Task {
+    code: u8,
+    a: u64,
+    b: u64,
+    flag: bool,
+    kind: VoteKind,
+    block: [u8; 32],
+    value: [u8; 32],
+    sig: [u8; 96],
+    vote: SignedVote,
+    cert: Certificate,
+    tc: TimeoutCertificate,
+    timeout: TimeoutVote,
+}
+
+#[derive(Copy)]
+struct Pending {
+    on: bool,
+    request: SignRequest,
+    restore: bool,
+    has_high: bool,
+    high: Certificate,
+}
+
+#[derive(Copy)]
+struct Recipients {
+    to: [u8; 31],
+    count: usize,
+}
+
+#[derive(Copy)]
+struct SkipRule {
+    seats: [u8; 31],
+    count: usize,
+    matches: bool,
+}
+
+pub struct Machine {
+    committee: Committee,
+    settings: Settings,
+    has_roster: bool,
+    roster: AdmittedRoster,
+    perm: [u8; 31],
+    now: u64,
+    halted: bool,
+    tip: Tip,
+    tip_exec_ok: bool,
+    tip_exec_pending: bool,
+    applied: u64,
+    skip_last: [u64; 31],
+    skip_prev: [u64; 31],
+    seen_on: [bool; 8],
+    seen_block: [u8; 256],
+    seen_mask: [u32; 8],
+    seen_listed: [u32; 8],
+    height: u64,
+    view: u64,
+    awaiting: bool,
+    demoted: u32,
+    nd: [u8; 31],
+    active: usize,
+    k0: usize,
+    order: [u8; 31],
+    t_enter: u64,
+    has_t_prop: bool,
+    t_prop: u64,
+    has_t_body: bool,
+    t_body: u64,
+    late_entry: bool,
+    stage: u8,
+    hint: u8,
+    has_t_ready: bool,
+    t_ready: u64,
+    has_t_pqc: bool,
+    t_pqc: u64,
+    has_t_lastvote: bool,
+    t_lastvote: u64,
+    retx_on: [bool; 2],
+    retx_next: [u64; 2],
+    retx_k: [u32; 2],
+    retx_sent: [u64; 2],
+    build: u8,
+    build_at: u64,
+    repropose: bool,
+    has_resend: bool,
+    resend_block: [u8; 32],
+    signs: bool,
+    has_safety: bool,
+    safety: SafetyRecord,
+    has_timeout_view: bool,
+    timeout_view: u64,
+    held: Held,
+    mine_prepare: PoolSlot,
+    mine_commit: PoolSlot,
+    has_mine_timeout: bool,
+    mine_timeout: TimeoutVote,
+    mine_proposal: bool,
+    /// Votes of views v - 1 ..= v + 1 at slot ((view % 3) * 2 + kind) * 31 + seat.
+    pool_on: [bool; 186],
+    pool_view: [u64; 186],
+    pool_block: [u8; 5952],
+    pool_value: [u8; 5952],
+    pool_sig: [u8; 17856],
+    answered_view: [u64; 3],
+    answered_mask: [u32; 3],
+    answered_on: [bool; 3],
+    /// The latest timeout of each seat, its carried PrepareQC alongside.
+    to_on: [bool; 31],
+    to_view: [u64; 31],
+    to_sig: [u8; 2976],
+    to_has_high: [bool; 31],
+    to_high_view: [u64; 31],
+    to_high_block: [u8; 992],
+    to_high_value: [u8; 992],
+    to_high_bitmap: [u8; 124],
+    to_high_bits: [usize; 31],
+    to_high_sig: [u8; 2976],
+    has_high_pqc: bool,
+    high_pqc: Certificate,
+    has_high_tc: bool,
+    high_tc: TimeoutCertificate,
+    /// Executions: 0 pending, 1 retry at `ex_at`, 2 valid, 3 invalid.
+    ex_on: [bool; 4],
+    ex_block: [u8; 128],
+    ex_state: [u8; 4],
+    ex_since: [u64; 4],
+    ex_at: [u64; 4],
+    ex_attempt: [u32; 4],
+    ex_value: [u8; 128],
+    bodies: [u8; 256],
+    body_on: [bool; 8],
+    wants: [u8; 256],
+    want_on: [bool; 8],
+    pm: Pacemaker,
+    last_rebroadcast: u64,
+    peer_known: [bool; 31],
+    peer_has_status: [bool; 31],
+    peer_status_at: [u64; 31],
+    peer_committed: [u64; 31],
+    work_held: bool,
+    work_at: u64,
+    accepted_at: u64,
+    pending: Pending,
+    fr_step: [u8; 32],
+    fr_h0: [u64; 32],
+    fr_phase: [u32; 32],
+    fr_kind: [u8; 32],
+    fr_view: [u64; 32],
+    fr_block: [u8; 1024],
+    fr_value: [u8; 1024],
+    frame_len: usize,
+    has_next: bool,
+    next: Task,
+    deferred_timeout: TimeoutVote,
+    deferred_status: qc_wire::Status,
+    dp_view: u64,
+    dp_block: [u8; 32],
+    dp_attach: [u8; 32],
+    dp_sig: [u8; 96],
+    dp_has_justify: bool,
+    dp_justify: TimeoutCertificate,
+    dp_defect: bool,
+    has_restore: bool,
+    restore_record: SafetyRecord,
+    guard_refusals: u32,
+}
+
+/// An empty `Effects` for the caller to pass in (every input clears it first).
+pub fn new_effects() -> Effects;
+/// No recent headers.
+pub fn no_headers() -> Headers;
+/// Output `i` of `fx`.
+pub fn output(fx: &Effects, i: usize) -> Output;
+/// The record a `Persist` output names.
+pub fn persisted(fx: &Effects, i: usize) -> SafetyRecord;
+
+/// Start (or restart) at `tip` (Rust `Core::new` and `restore`, §7.4). `record` is the
+/// signing key's durable record when `has_record`: at `tip.height + 1` it resumes that round
+/// (R4) at `qc_wire::record_resume_view`, re-signing its timeout (the first `Effects` may
+/// request that signature); an older record is superseded by a fresh one (R3). A record
+/// above `tip.height + 1` (R6) or none (R2, unanchored) leaves the machine an observer, and
+/// a record that disagrees with the tip or whose retained signatures fail halts it.
+/// `roster` (admitted by `qc_wire::prepare_roster`) is required for `Scheme::Bls`.
+pub fn start(
+    committee: &Committee,
+    settings: &Settings,
+    has_roster: bool,
+    roster: &AdmittedRoster,
+    now: u64,
+    tip: &Tip,
+    has_record: bool,
+    record: &SafetyRecord,
+    headers: &Headers,
+    fx: &mut Effects,
+) -> Machine;
+
+/// A WireMessage frame from the authenticated committee seat `seat` (§6.1): proposals,
+/// votes, QCs, timeouts, TCs, and of a Status only its committed QC, high PrepareQC and
+/// high TC.
+pub fn on_message(
+    m: &mut Machine,
+    now: u64,
+    seat: u32,
+    frame: &[u8],
+    used: usize,
+    fx: &mut Effects,
+);
+/// A timer deadline passed (§6.11).
+pub fn on_timer(m: &mut Machine, now: u64, fx: &mut Effects);
+/// The current execution request of `block` finished: valid with `outcome`, invalid, or
+/// (neither) failed and to be retried.
+pub fn on_executed(
+    m: &mut Machine,
+    now: u64,
+    block: &[u8; 32],
+    valid: bool,
+    invalid: bool,
+    outcome: &[u8; 32],
+    fx: &mut Effects,
+);
+/// The fresh proposal requested by `Build` for (`height`, `view`) was authored as `block`.
+pub fn on_authored(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    view: u64,
+    block: &[u8; 32],
+    fx: &mut Effects,
+);
+/// The builder answered the `Build` of (`height`, `view`) (Rust `Event::PayloadBuilt`). With
+/// a payload the build deadline is lifted until `on_authored`; without one the machine retries
+/// after `payload_retry_interval`.
+pub fn on_built(m: &mut Machine, now: u64, height: u64, view: u64, payload: bool, fx: &mut Effects);
+/// The body of `block` at `height` is held locally.
+pub fn on_body(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mut Effects);
+/// The driver applied committed `height` (`block`) whose header names `listed` skipped
+/// leaders, the members among them in `skipped` (Rust `Event::BlockApplied`; §2.1 demotion).
+pub fn on_applied(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    block: &[u8; 32],
+    skipped: u32,
+    listed: u32,
+    fx: &mut Effects,
+);
+/// The requested signature.
+pub fn on_signed(m: &mut Machine, now: u64, signature: &[u8; 96], fx: &mut Effects);
+/// The requested signature was refused: the durable reservation stays and is retried on the
+/// rebroadcast cadence (mod.rs `signing_outcome`).
+pub fn on_sign_failed(m: &mut Machine, now: u64, fx: &mut Effects);
+/// The local builder holds (or no longer holds) work. Recorded with its time only.
+pub fn on_work(m: &mut Machine, now: u64, held: bool);
+
+/// The opaque set of attested work holders a timeout would carry: empty today.
+pub fn attested_set(m: &Machine) -> Attested;
+/// The skipped leaders a fresh proposal of `view` lists (seat mask and count): the leaders
+/// of views `0..min(view, a_h)` (topology.rs `skipped_leaders`). The justifying TC is an
+/// input so that a later rule can draw on it; today it is unused. A received proposal is
+/// checked against the same rule.
+pub fn skipped_leaders(
+    m: &Machine,
+    view: u64,
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+) -> Attested;
+
+pub fn summary(m: &Machine) -> Summary;
+/// The leader of (current height, `view`).
+pub fn leader(m: &Machine, view: u64) -> u32;
+/// The committed tip and its CommitQC (for a later restart from the block store).
+pub fn tip(m: &Machine) -> Tip;

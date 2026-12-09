@@ -1,0 +1,942 @@
+// Adversarial event sequences driven directly into round_machine (simulator scheme, n = 4,
+// own seat 1, height 1 after genesis 0). Every signature request is checked against the
+// durable record with round_guard::covers, every persisted record with
+// round_guard::successor, and every signature against all earlier ones of the same kind,
+// height and view (a different preimage is a conflict).
+use sumeragi::Context;
+use sumeragi::VoteKind;
+use pacemaker::LocalParams;
+use pacemaker::ChainParams;
+use round_crypto::Scheme;
+use round_machine::Committee;
+use round_machine::Effects;
+use round_machine::Machine;
+use round_machine::OutputKind;
+use round_machine::Settings;
+use round_machine::SignKind;
+use round_machine::SignRequest;
+use round_machine::Tip;
+use qc_wire::SafetyRecord;
+use qc_wire::Certificate;
+use qc_wire::TimeoutCertificate;
+use qc_wire::TimeoutVote;
+use round_guard::Verdict;
+
+fn max64() -> u64 {
+    18446744073709551615
+}
+
+fn ctx(h: u64) -> Context {
+    Context { instance: [7u8; 32], epoch: 0, epoch_context: [224u8; 32], height: h }
+}
+
+fn key(seat: u32) -> [u8; 48] {
+    let mut k = [0u8; 48];
+    let mut j: usize = 0;
+    while j < 32
+        decreases 32 - j
+    {
+        k[j] = ((seat + 1) & 255) as u8;
+        j += 1;
+    }
+    k
+}
+
+fn committee(own: u32) -> Committee {
+    let mut keys = [0u8; 1488];
+    let mut s: usize = 0;
+    while s < 4
+        decreases 4 - s
+    {
+        let k = key(s as u32);
+        let mut j: usize = 0;
+        while j < 48
+            decreases 48 - j
+        {
+            keys[s * 48 + j] = k[j];
+            j += 1;
+        }
+        s += 1;
+    }
+    Committee {
+        context: ctx(0),
+        seats: 4,
+        keys: keys,
+        key_len: 32,
+        own: own,
+        record_key: key(own),
+        leader_seed: [226u8; 32],
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        scheme: Scheme::Simulated,
+        genesis: 0,
+        window: 128,
+        local: LocalParams {
+            t_base: 2000,
+            t_max: 30000,
+            start_cap: 4,
+            decay_after: 8,
+            rebroadcast_interval: 500,
+            status_keepalive: 5000,
+            build_timeout: 200,
+            fetch_retry: 250,
+            sync_batch: 16,
+            sync_retry: 1000,
+            sync_max_bytes: 4194304,
+            max_observers: 0,
+        },
+        chain: ChainParams {
+            block_time: 1000,
+            payload_retry_interval: 5000,
+            e_max: 4000,
+            a_max: 1000,
+            max_block_bytes: 16777216,
+            epoch_length: 3600,
+        },
+    }
+}
+
+fn tip0() -> Tip {
+    Tip {
+        height: 0,
+        block: [3u8; 32],
+        outcome: [4u8; 32],
+        has_qc: false,
+        qc: qc_wire::empty_record().lock,
+    }
+}
+
+fn record1(own: u32) -> SafetyRecord {
+    let mut r = qc_wire::empty_record();
+    r.context = ctx(1);
+    r.key = key(own);
+    r
+}
+
+fn qc(
+    kind: VoteKind,
+    view: u64,
+    height: u64,
+    block: &[u8; 32],
+    value: &[u8; 32],
+    mask: u32,
+) -> Certificate {
+    let c = ctx(height);
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(kind, c, view, &block, &value, &mut pre);
+    let mut sum = [0u8; 96];
+    let mut s: u32 = 0;
+    while s < 8
+        decreases 8 - s
+    {
+        if ((mask >> s) & 1) == 1 {
+            let k = key(s);
+            let share = round_crypto::fake_sig(&k, 32, &pre, len);
+            sum = round_crypto::add_signature(&sum, &share);
+        }
+        s += 1;
+    }
+    let mut cert = qc_wire::empty_record().lock;
+    cert.subject = sumeragi::Qc { kind: kind, context: c, view: view };
+    cert.block_hash = block;
+    cert.execution_result = value;
+    cert.bitmap = [0u8; 4];
+    cert.bitmap[0] = (mask & 255) as u8;
+    cert.bitmap_bytes = 1;
+    cert.signature = sum;
+    cert
+}
+
+fn tc(
+    view: u64,
+    height: u64,
+    seats: [u32; 31],
+    count: usize,
+    has_hq: &[bool; 31],
+    hq: &[u64; 31],
+    has_high: bool,
+    high: Certificate,
+) -> TimeoutCertificate {
+    let c = ctx(height);
+    let mut sum = [0u8; 96];
+    let mut i: usize = 0;
+    while i < count && i < 31
+        decreases 31 - i
+    {
+        let mut pre = [0u8; 192];
+        let len = round_crypto::timeout_preimage(c, view, has_hq[i], hq[i], &mut pre);
+        let k = key(seats[i]);
+        let share = round_crypto::fake_sig(&k, 32, &pre, len);
+        sum = round_crypto::add_signature(&sum, &share);
+        i += 1;
+    }
+    let mut t = qc_wire::empty_record().high_tc;
+    t.context = c;
+    t.view = view;
+    t.count = count;
+    t.seats = seats;
+    t.has_hq = has_hq;
+    t.hq = hq;
+    t.signature = sum;
+    t.has_high = has_high;
+    t.high = high;
+    t
+}
+
+fn timeout(seat: u32, view: u64, height: u64, has_high: bool, high: Certificate) -> TimeoutVote {
+    let c = ctx(height);
+    let mut pre = [0u8; 192];
+    let len = round_crypto::timeout_preimage(c, view, has_high, high.subject.view, &mut pre);
+    let k = key(seat);
+    TimeoutVote {
+        context: c,
+        view: view,
+        has_high: has_high,
+        high: high,
+        signer: seat,
+        signature: round_crypto::fake_sig(&k, 32, &pre, len),
+    }
+}
+
+#[derive(Copy)]
+struct Track {
+    own: u32,
+    durable: SafetyRecord,
+    count: usize,
+    kind: [u8; 64],
+    height: [u64; 64],
+    view: [u64; 64],
+    len: [usize; 64],
+    pre: [u8; 12288],
+    signs: usize,
+    persists: usize,
+    refused: usize,
+    conflicts: usize,
+    overflow: usize,
+    commits: usize,
+    commit_view: u64,
+    commit_block: [u8; 32],
+    timeout_frames: usize,
+    vote_frames: usize,
+}
+
+fn track(own: u32, durable: &SafetyRecord) -> Track {
+    Track {
+        own: own,
+        durable: durable,
+        count: 0,
+        kind: [0u8; 64],
+        height: [0u64; 64],
+        view: [0u64; 64],
+        len: [0usize; 64],
+        pre: [0u8; 12288],
+        signs: 0,
+        persists: 0,
+        refused: 0,
+        conflicts: 0,
+        overflow: 0,
+        commits: 0,
+        commit_view: 0,
+        commit_block: [0u8; 32],
+        timeout_frames: 0,
+        vote_frames: 0,
+    }
+}
+
+fn kind_code(k: SignKind) -> u8 {
+    if k == SignKind::Proposal {
+        0
+    } else if k == SignKind::Prepare {
+        1
+    } else if k == SignKind::Commit {
+        2
+    } else {
+        3
+    }
+}
+
+fn note_sign(t: &mut Track, r: &SignRequest) {
+    let code = kind_code(r.kind);
+    let mut i: usize = 0;
+    while i < t.count && i < 64
+        decreases 64 - i
+    {
+        if t.kind[i] == code && t.height[i] == r.height && t.view[i] == r.view {
+            let mut same = t.len[i] == r.len;
+            let mut j: usize = 0;
+            while j < 192 && j < r.len
+                decreases 192 - j
+            {
+                if t.pre[i * 192 + j] != r.preimage[j] {
+                    same = false;
+                }
+                j += 1;
+            }
+            if !same {
+                t.conflicts += 1;
+            }
+        }
+        i += 1;
+    }
+    if t.count < 64 {
+        let k = t.count;
+        t.kind[k] = code;
+        t.height[k] = r.height;
+        t.view[k] = r.view;
+        t.len[k] = r.len;
+        let mut j: usize = 0;
+        while j < 192
+            decreases 192 - j
+        {
+            t.pre[k * 192 + j] = r.preimage[j];
+            j += 1;
+        }
+        t.count += 1;
+    }
+    t.signs += 1;
+}
+
+// Signatures of `code` at (height, view) so far.
+fn signed(t: &Track, code: u8, height: u64, view: u64) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < t.count && i < 64
+        decreases 64 - i
+    {
+        if t.kind[i] == code && t.height[i] == height && t.view[i] == view {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn signed_kind(t: &Track, code: u8) -> usize {
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < t.count && i < 64
+        decreases 64 - i
+    {
+        if t.kind[i] == code {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn frame_tag(fx: &Effects, slot: usize) -> u32 {
+    let k = slot % 12;
+    let len = fx.frame_len[k];
+    let mut buf = [0u8; 2048];
+    let mut i: usize = 0;
+    while i < len && i < 2048
+        decreases 2048 - i
+    {
+        buf[i] = fx.frames[k * 2048 + i];
+        i += 1;
+    }
+    match qc_wire::wire_part(&buf, len) {
+        Some(p) => p.tag,
+        None => 99,
+    }
+}
+
+// Execute the machine's outputs as the round driver does: persist through the guard, then
+// answer the signature request (checked against the durable record) and continue.
+fn drive(m: &mut Machine, fx: &mut Effects, now: u64, t: &mut Track) {
+    let mut rounds: u32 = 0;
+    while rounds < 64
+        decreases 64 - rounds
+    {
+        if fx.overflow {
+            t.overflow += 1;
+        }
+        let mut i: usize = 0;
+        while i < fx.output_count && i < 32
+            decreases 32 - i
+        {
+            let o = round_machine::output(&fx, i);
+            if o.kind == OutputKind::Persist {
+                let rec = round_machine::persisted(&fx, o.index);
+                if round_guard::successor(&t.durable, &rec) != Verdict::Allowed {
+                    t.refused += 1;
+                } else {
+                    t.durable = rec;
+                }
+                t.persists += 1;
+            } else if o.kind == OutputKind::Commit {
+                t.commits += 1;
+                t.commit_view = o.view;
+                t.commit_block = o.block;
+            } else if o.kind == OutputKind::Send || o.kind == OutputKind::Broadcast {
+                let tag = frame_tag(&fx, o.index);
+                if tag == 3 {
+                    t.timeout_frames += 1;
+                } else if tag == 1 {
+                    t.vote_frames += 1;
+                }
+            }
+            i += 1;
+        }
+        if !fx.has_sign {
+            return;
+        }
+        let r = fx.sign;
+        let c = round_guard::covers(Scheme::Simulated, &t.durable, &r);
+        if c.verdict != Verdict::Allowed {
+            t.refused += 1;
+        }
+        note_sign(&mut t, &r);
+        let k = key(t.own);
+        let sig = round_crypto::fake_sig(&k, 32, &r.preimage, r.len);
+        round_machine::on_signed(&mut m, now, &sig, &mut fx);
+        rounds += 1;
+    }
+    t.overflow += 1;
+}
+
+fn begin(own: u32, now: u64, record: &SafetyRecord, t: &mut Track, fx: &mut Effects) -> Machine {
+    let c = committee(own);
+    let s = settings();
+    let roster = qc_wire::empty_roster();
+    let tip = tip0();
+    let headers = round_machine::no_headers();
+    let mut m = round_machine::start(
+        &c,
+        &s,
+        false,
+        &roster,
+        now,
+        &tip,
+        true,
+        &record,
+        &headers,
+        &mut fx,
+    );
+    drive(&mut m, &mut fx, now, &mut t);
+    m
+}
+
+fn give_qc(m: &mut Machine, fx: &mut Effects, now: u64, seat: u32, c: &Certificate, t: &mut Track) {
+    let mut buf = [0u8; 2048];
+    let encoded = qc_wire::encode_wire_qc(&c, &mut buf);
+    let len = match encoded {
+        Some(v) => v,
+        None => 0,
+    };
+    round_machine::on_message(&mut m, now, seat, &buf, len, &mut fx);
+    drive(&mut m, &mut fx, now, &mut t);
+}
+
+fn give_tc(
+    m: &mut Machine,
+    fx: &mut Effects,
+    now: u64,
+    seat: u32,
+    c: &TimeoutCertificate,
+    t: &mut Track,
+) {
+    let mut buf = [0u8; 2048];
+    let encoded = qc_wire::encode_wire_tc(&c, &mut buf);
+    let len = match encoded {
+        Some(v) => v,
+        None => 0,
+    };
+    round_machine::on_message(&mut m, now, seat, &buf, len, &mut fx);
+    drive(&mut m, &mut fx, now, &mut t);
+}
+
+fn give_timeout(
+    m: &mut Machine,
+    fx: &mut Effects,
+    now: u64,
+    seat: u32,
+    v: &TimeoutVote,
+    t: &mut Track,
+) {
+    let mut buf = [0u8; 2048];
+    let encoded = qc_wire::encode_wire_timeout(&v, &mut buf);
+    let len = match encoded {
+        Some(v) => v,
+        None => 0,
+    };
+    round_machine::on_message(&mut m, now, seat, &buf, len, &mut fx);
+    drive(&mut m, &mut fx, now, &mut t);
+}
+
+fn tick(m: &mut Machine, fx: &mut Effects, now: u64, t: &mut Track) {
+    round_machine::on_timer(&mut m, now, &mut fx);
+    drive(&mut m, &mut fx, now, &mut t);
+}
+
+fn seats3(a: u32, b: u32, c: u32) -> [u32; 31] {
+    let mut s = [0u32; 31];
+    s[0] = a;
+    s[1] = b;
+    s[2] = c;
+    s
+}
+
+fn blank() -> Certificate {
+    qc_wire::empty_record().lock
+}
+
+#[test]
+fn qc_signer_sets_other_than_an_exact_quorum_are_refused() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let two = qc(VoteKind::Prepare, 0, 1, &b, &r, 3);
+    give_qc(&mut m, &mut fx, now + 1, 0, &two, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert !s1.has_lock;
+    let four = qc(VoteKind::Prepare, 0, 1, &b, &r, 15);
+    give_qc(&mut m, &mut fx, now + 2, 0, &four, &mut t);
+    let s2 = round_machine::summary(&m);
+    assert !s2.has_lock;
+    // Seat 4 is outside the roster of four.
+    let outside = qc(VoteKind::Prepare, 0, 1, &b, &r, 19);
+    give_qc(&mut m, &mut fx, now + 3, 0, &outside, &mut t);
+    let s3 = round_machine::summary(&m);
+    assert !s3.has_lock;
+    let mut forged = qc(VoteKind::Prepare, 0, 1, &b, &r, 13);
+    forged.signature[0] = forged.signature[0] ^ 1;
+    give_qc(&mut m, &mut fx, now + 4, 0, &forged, &mut t);
+    let s4 = round_machine::summary(&m);
+    assert !s4.has_lock;
+    // Signed as a Commit, presented as a Prepare certificate.
+    let mut relabeled = qc(VoteKind::Commit, 0, 1, &b, &r, 13);
+    relabeled.subject.kind = VoteKind::Prepare;
+    give_qc(&mut m, &mut fx, now + 5, 0, &relabeled, &mut t);
+    let s5 = round_machine::summary(&m);
+    assert !s5.has_lock;
+    // Another height's certificate.
+    let other = qc(VoteKind::Prepare, 0, 2, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 6, 0, &other, &mut t);
+    let s6 = round_machine::summary(&m);
+    assert !s6.has_lock;
+    let exact = qc(VoteKind::Prepare, 0, 1, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 7, 0, &exact, &mut t);
+    let s7 = round_machine::summary(&m);
+    assert s7.has_lock && s7.lock_view == 0 && s7.lock_block == b;
+    tick(&mut m, &mut fx, now + 1500, &mut t);
+    tick(&mut m, &mut fx, now + 3000, &mut t);
+    let v1 = signed(&t, 2, 1, 0);
+    assert v1 == 1;
+    // An equivocating PrepareQC of the same view (only possible with more than f faults)
+    // neither moves the lock nor yields a second Commit.
+    let b2 = [11u8; 32];
+    let rival = qc(VoteKind::Prepare, 0, 1, &b2, &r, 11);
+    give_qc(&mut m, &mut fx, now + 3100, 0, &rival, &mut t);
+    tick(&mut m, &mut fx, now + 3600, &mut t);
+    tick(&mut m, &mut fx, now + 4200, &mut t);
+    let s8 = round_machine::summary(&m);
+    assert s8.lock_block == b;
+    let v2 = signed(&t, 2, 1, 0);
+    assert v2 == 1;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+    assert s8.guard_refusals == 0;
+}
+
+#[test]
+fn a_signed_timeout_fences_the_commit_of_its_view() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    tick(&mut m, &mut fx, now + 100000, &mut t);
+    let v3 = signed(&t, 3, 1, 0);
+    assert v3 == 1;
+    let s0 = round_machine::summary(&m);
+    assert s0.has_timeout && s0.timeout_view == 0 && s0.view == 0;
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let exact = qc(VoteKind::Prepare, 0, 1, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 100001, 0, &exact, &mut t);
+    tick(&mut m, &mut fx, now + 101000, &mut t);
+    tick(&mut m, &mut fx, now + 102000, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert s1.has_lock && s1.lock_view == 0;
+    let v4 = signed_kind(&t, 2);
+    assert v4 == 0;
+    let v5 = signed_kind(&t, 1);
+    assert v5 == 0;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
+#[test]
+fn malformed_timeout_certificates_do_not_change_the_view() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let none = [false; 31];
+    let zero = [0u64; 31];
+    let dup = tc(0, 1, seats3(0, 0, 2), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 1, 0, &dup, &mut t);
+    let v6 = round_machine::summary(&m);
+    assert v6.view == 0;
+    let outside = tc(0, 1, seats3(0, 2, 4), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 2, 0, &outside, &mut t);
+    let v7 = round_machine::summary(&m);
+    assert v7.view == 0;
+    let unordered = tc(0, 1, seats3(2, 0, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 3, 0, &unordered, &mut t);
+    let v8 = round_machine::summary(&m);
+    assert v8.view == 0;
+    let short = tc(0, 1, seats3(0, 2, 3), 2, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 4, 0, &short, &mut t);
+    let v9 = round_machine::summary(&m);
+    assert v9.view == 0;
+    let mut four = seats3(0, 1, 2);
+    four[3] = 3;
+    let long = tc(0, 1, four, 4, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 5, 0, &long, &mut t);
+    let v10 = round_machine::summary(&m);
+    assert v10.view == 0;
+    // A carried view above the certificate's view.
+    let mut hq_on = [false; 31];
+    hq_on[0] = true;
+    let mut hq_above = [0u64; 31];
+    hq_above[0] = 1;
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let q1 = qc(VoteKind::Prepare, 1, 1, &b, &r, 13);
+    let above = tc(0, 1, seats3(0, 2, 3), 3, &hq_on, &hq_above, true, q1);
+    give_tc(&mut m, &mut fx, now + 6, 0, &above, &mut t);
+    let v11 = round_machine::summary(&m);
+    assert v11.view == 0;
+    // A carried view without the high PrepareQC, and a high PrepareQC below the maximum.
+    let hq0 = [0u64; 31];
+    let missing = tc(0, 1, seats3(0, 2, 3), 3, &hq_on, &hq0, false, blank());
+    give_tc(&mut m, &mut fx, now + 7, 0, &missing, &mut t);
+    let v12 = round_machine::summary(&m);
+    assert v12.view == 0;
+    let mut tc5_on = [false; 31];
+    tc5_on[0] = true;
+    tc5_on[1] = true;
+    let mut tc5_hq = [0u64; 31];
+    tc5_hq[0] = 1;
+    tc5_hq[1] = 2;
+    let low = qc(VoteKind::Prepare, 1, 1, &b, &r, 13);
+    let lowered = tc(5, 1, seats3(0, 2, 3), 3, &tc5_on, &tc5_hq, true, low);
+    give_tc(&mut m, &mut fx, now + 8, 0, &lowered, &mut t);
+    let v13 = round_machine::summary(&m);
+    assert v13.view == 0;
+    let mut forged = tc(0, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    forged.signature[5] = forged.signature[5] ^ 1;
+    give_tc(&mut m, &mut fx, now + 9, 0, &forged, &mut t);
+    let v14 = round_machine::summary(&m);
+    assert v14.view == 0;
+    let height2 = tc(0, 2, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 10, 0, &height2, &mut t);
+    let v15 = round_machine::summary(&m);
+    assert v15.view == 0;
+    let good = tc(0, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 11, 0, &good, &mut t);
+    let s = round_machine::summary(&m);
+    assert s.view == 1 && s.has_high_tc && s.high_tc_view == 0;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
+// A TC whose high PrepareQC conflicts with the lock: below it, the lock stays; above it, the
+// lock moves to the TC's block (SR7: the highest-view PrepareQC, whatever its block).
+#[test]
+fn a_tc_high_qc_never_lowers_the_lock() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let other = [11u8; 32];
+    let none = [false; 31];
+    let zero = [0u64; 31];
+    let tc0 = tc(0, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 1, 0, &tc0, &mut t);
+    let tc1 = tc(1, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 2, 0, &tc1, &mut t);
+    let lock2 = qc(VoteKind::Prepare, 2, 1, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 3, 0, &lock2, &mut t);
+    let s0 = round_machine::summary(&m);
+    assert s0.view == 2 && s0.has_lock && s0.lock_view == 2 && s0.lock_block == b;
+    let mut on = [false; 31];
+    on[0] = true;
+    let mut hq1 = [0u64; 31];
+    hq1[0] = 1;
+    let low = qc(VoteKind::Prepare, 1, 1, &other, &r, 13);
+    let below = tc(2, 1, seats3(0, 2, 3), 3, &on, &hq1, true, low);
+    give_tc(&mut m, &mut fx, now + 4, 0, &below, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert s1.view == 3 && s1.high_tc_view == 2 && s1.lock_view == 2 && s1.lock_block == b;
+    let mut hq3 = [0u64; 31];
+    hq3[0] = 3;
+    let high = qc(VoteKind::Prepare, 3, 1, &other, &r, 13);
+    let above = tc(3, 1, seats3(0, 2, 3), 3, &on, &hq3, true, high);
+    give_tc(&mut m, &mut fx, now + 5, 0, &above, &mut t);
+    let s2 = round_machine::summary(&m);
+    assert s2.view == 4 && s2.lock_view == 3 && s2.lock_block == other;
+    // The timeout of view 4 carries the lock of view 3.
+    tick(&mut m, &mut fx, now + 1000000, &mut t);
+    let s3 = round_machine::summary(&m);
+    let v40 = signed(&t, 3, 1, 4);
+    assert s3.timeout_view == 4 && v40 == 1 && t.durable.has_timeout_high;
+    assert t.durable.timeout_high.subject.view == 3;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
+#[test]
+fn the_last_view_is_reachable_and_its_certificate_is_dropped() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let none = [false; 31];
+    let zero = [0u64; 31];
+    let mut on = [false; 31];
+    on[0] = true;
+    let mut top = [0u64; 31];
+    top[0] = max64();
+    let qmax = qc(VoteKind::Prepare, max64(), 1, &b, &r, 13);
+    let last = tc(max64(), 1, seats3(0, 2, 3), 3, &on, &top, true, qmax);
+    give_tc(&mut m, &mut fx, now + 1, 0, &last, &mut t);
+    let s0 = round_machine::summary(&m);
+    assert s0.view == 0 && !s0.has_lock && !s0.has_high_tc;
+    let before = tc(max64() - 1, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 2, 0, &before, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert s1.view == 18446744073709551615u64 && s1.high_tc_view == 18446744073709551615u64 - 1;
+    // The view timer of the last view still fires.
+    tick(&mut m, &mut fx, now + 1000000, &mut t);
+    let v16 = signed(&t, 3, 1, 18446744073709551615u64);
+    assert v16 == 1;
+    // A locally formed TC of the last view is dropped too.
+    let t0 = timeout(0, max64(), 1, false, blank());
+    let t2 = timeout(2, max64(), 1, false, blank());
+    give_timeout(&mut m, &mut fx, now + 1000001, 0, &t0, &mut t);
+    give_timeout(&mut m, &mut fx, now + 1000002, 2, &t2, &mut t);
+    let s2 = round_machine::summary(&m);
+    assert s2.view == 18446744073709551615u64 && s2.high_tc_view == 18446744073709551615u64 - 1;
+    // A PrepareQC of the last view locks without a Commit (fenced by the timeout).
+    give_qc(&mut m, &mut fx, now + 1000003, 0, &qmax, &mut t);
+    let s3 = round_machine::summary(&m);
+    assert s3.has_lock && s3.lock_view == 18446744073709551615u64;
+    let v17 = signed_kind(&t, 2);
+    assert v17 == 0;
+    // The height still commits at the last view.
+    let cmax = qc(VoteKind::Commit, max64(), 1, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 1000004, 0, &cmax, &mut t);
+    let s4 = round_machine::summary(&m);
+    assert s4.height == 2
+        && s4.view == 0
+        && t.commits == 1
+        && t.commit_view == 18446744073709551615u64;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
+#[test]
+fn other_heights_are_ignored_and_f_plus_one_timeouts_are_joined() {
+    let own: u32 = 1;
+    let mut fx = round_machine::new_effects();
+    let start = record1(own);
+    let mut t = track(own, &start);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &start, &mut t, &mut fx);
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let none = [false; 31];
+    let zero = [0u64; 31];
+    let q2 = qc(VoteKind::Prepare, 0, 2, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 1, 0, &q2, &mut t);
+    let c2 = qc(VoteKind::Commit, 0, 2, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 2, 0, &c2, &mut t);
+    let c0 = qc(VoteKind::Commit, 0, 0, &b, &r, 13);
+    give_qc(&mut m, &mut fx, now + 3, 0, &c0, &mut t);
+    let tc2 = tc(0, 2, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 4, 0, &tc2, &mut t);
+    let far0 = timeout(0, 7, 2, false, blank());
+    let far2 = timeout(2, 7, 2, false, blank());
+    give_timeout(&mut m, &mut fx, now + 5, 0, &far0, &mut t);
+    give_timeout(&mut m, &mut fx, now + 6, 2, &far2, &mut t);
+    let s0 = round_machine::summary(&m);
+    assert s0.height == 1 && s0.view == 0 && !s0.has_lock && t.commits == 0 && t.signs == 0;
+    // One timeout of a later view is not joined; f + 1 are.
+    let j0 = timeout(0, 5, 1, false, blank());
+    give_timeout(&mut m, &mut fx, now + 7, 0, &j0, &mut t);
+    let v18 = round_machine::summary(&m);
+    assert v18.view == 0 && t.signs == 0;
+    // The same seat's equivocating timeout of view 5 is not counted twice.
+    let q0 = qc(VoteKind::Prepare, 0, 1, &b, &r, 13);
+    let j0b = timeout(0, 5, 1, true, q0);
+    give_timeout(&mut m, &mut fx, now + 8, 0, &j0b, &mut t);
+    let v19 = round_machine::summary(&m);
+    assert v19.view == 0 && t.signs == 0 && !v19.has_lock;
+    // f + 1 = 2 seats at view 5: the node joins, and its own timeout makes q = 3, so it
+    // forms TC(5) at once and enters view 6.
+    let j2 = timeout(2, 5, 1, false, blank());
+    give_timeout(&mut m, &mut fx, now + 9, 2, &j2, &mut t);
+    let s1 = round_machine::summary(&m);
+    assert s1.view == 6 && s1.timeout_view == 5 && s1.has_high_tc && s1.high_tc_view == 5;
+    let v20 = signed(&t, 3, 1, 5);
+    assert v20 == 1 && t.signs == 1;
+    let j3 = timeout(3, 5, 1, false, blank());
+    give_timeout(&mut m, &mut fx, now + 10, 3, &j3, &mut t);
+    let s2 = round_machine::summary(&m);
+    assert s2.view == 6 && s2.high_tc_view == 5 && t.signs == 1;
+    // A replayed lower TC is ignored.
+    let replayed = tc(0, 1, seats3(0, 2, 3), 3, &none, &zero, false, blank());
+    give_tc(&mut m, &mut fx, now + 11, 0, &replayed, &mut t);
+    let s3 = round_machine::summary(&m);
+    assert s3.view == 6 && s3.high_tc_view == 5;
+    assert t.refused == 0 && t.conflicts == 0 && t.overflow == 0;
+}
+
+#[test]
+fn restarts_re_sign_only_the_recorded_messages() {
+    let own: u32 = 1;
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let lock2 = qc(VoteKind::Prepare, 2, 1, &b, &r, 13);
+    // A timeout of view 3 carrying the view-2 lock: re-signed identically, nothing persisted.
+    let mut rec = record1(own);
+    rec.has_lock = true;
+    rec.lock = lock2;
+    rec.has_timeout = true;
+    rec.timeout_view = 3;
+    rec.has_timeout_high = true;
+    rec.timeout_high = lock2;
+    let mut fx = round_machine::new_effects();
+    let mut t = track(own, &rec);
+    let now: u64 = 1000000;
+    let mut m = begin(own, now, &rec, &mut t, &mut fx);
+    let v21 = signed(&t, 3, 1, 3);
+    assert v21 == 1 && t.persists == 0 && t.timeout_frames == 0;
+    let mut m2 = begin(own, now + 10, &rec, &mut t, &mut fx);
+    let v22 = signed(&t, 3, 1, 3);
+    assert v22 == 2 && t.persists == 0;
+    let s = round_machine::summary(&m2);
+    assert s.view == 3 && s.timeout_view == 3 && s.lock_view == 2;
+    // No Commit of view 3 (fenced), no Prepare.
+    tick(&mut m2, &mut fx, now + 2000, &mut t);
+    let v23 = signed_kind(&t, 2);
+    let v24 = signed_kind(&t, 1);
+    assert v23 == 0 && v24 == 0;
+    // A lock of the resumed view with no timeout: its Commit is re-signed, identically.
+    let lock4 = qc(VoteKind::Prepare, 4, 1, &b, &r, 13);
+    let mut rec2 = record1(own);
+    rec2.has_lock = true;
+    rec2.lock = lock4;
+    let mut t2 = track(own, &rec2);
+    let mut m3 = begin(own, now, &rec2, &mut t2, &mut fx);
+    tick(&mut m3, &mut fx, now + 1500, &mut t2);
+    let first = signed(&t2, 2, 1, 4);
+    let mut m4 = begin(own, now + 2000, &rec2, &mut t2, &mut fx);
+    tick(&mut m4, &mut fx, now + 3500, &mut t2);
+    let v25 = signed(&t2, 2, 1, 4);
+    assert first == 1 && v25 == 2;
+    // A retained Prepare signature is reused, never signed again.
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(VoteKind::Prepare, ctx(1), 2, &b, &r, &mut pre);
+    let k = key(own);
+    let mut rec3 = record1(own);
+    rec3.has_prepare = true;
+    rec3.prepare_view = 2;
+    rec3.prepare_block = b;
+    rec3.prepare_result = r;
+    rec3.has_prepare_signature = true;
+    rec3.prepare_signature = round_crypto::fake_sig(&k, 32, &pre, len);
+    let mut t3 = track(own, &rec3);
+    let mut m5 = begin(own, now, &rec3, &mut t3, &mut fx);
+    tick(&mut m5, &mut fx, now + 600, &mut t3);
+    let v26 = signed_kind(&t3, 1);
+    let v27 = round_machine::summary(&m5);
+    assert v26 == 0 && v27.view == 2;
+    // A retained signature that does not verify halts the machine.
+    let mut rec4 = rec3;
+    rec4.prepare_signature[0] = rec4.prepare_signature[0] ^ 1;
+    let mut t4 = track(own, &rec4);
+    let m6 = begin(own, now, &rec4, &mut t4, &mut fx);
+    let v28 = round_machine::summary(&m6);
+    assert v28.halted;
+    assert t.refused == 0 && t.conflicts == 0 && t2.refused == 0 && t2.conflicts == 0;
+    assert t3.refused == 0 && t3.conflicts == 0;
+}
+
+// round_guard's scope: it keeps reservations, fences and the lock a fresh timeout carries
+// (SR8), but not the voter TC rule (SR10): a Prepare of a later view for another block with
+// no TC in the record breaks no guard rule.
+#[test]
+fn guard_scope_keeps_the_timeout_high_but_not_the_tc_rule() {
+    let b = [9u8; 32];
+    let r = [10u8; 32];
+    let other = [11u8; 32];
+    let lock1 = qc(VoteKind::Prepare, 1, 1, &b, &r, 13);
+    let mut prior = record1(1);
+    prior.has_lock = true;
+    prior.lock = lock1;
+    // A Prepare of view 2 for another block with no TC in the record.
+    let mut next = prior;
+    next.has_prepare = true;
+    next.prepare_view = 2;
+    next.prepare_block = other;
+    next.prepare_result = r;
+    let v29 = round_guard::successor(&prior, &next);
+    assert v29 == Verdict::Allowed;
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(VoteKind::Prepare, ctx(1), 2, &other, &r, &mut pre);
+    let request = SignRequest {
+        kind: SignKind::Prepare,
+        height: 1,
+        view: 2,
+        block: other,
+        value: r,
+        has_hq: false,
+        hq: 0,
+        attested: round_machine::Attested { count: 0, seats: 0 },
+        preimage: pre,
+        len: len,
+    };
+    let v30 = round_guard::covers(Scheme::Simulated, &next, &request);
+    assert v30.verdict == Verdict::Allowed;
+    // A fresh timeout of view 3 that drops the view-1 lock from its carried high QC.
+    let mut dropped = prior;
+    dropped.has_timeout = true;
+    dropped.timeout_view = 3;
+    dropped.has_timeout_high = false;
+    let verdict = round_guard::successor(&prior, &dropped);
+    let mut tpre = [0u8; 192];
+    let tlen = round_crypto::timeout_preimage(ctx(1), 3, false, 0, &mut tpre);
+    let mut treq = request;
+    treq.kind = SignKind::Timeout;
+    treq.view = 3;
+    treq.block = [0u8; 32];
+    treq.value = [0u8; 32];
+    treq.preimage = tpre;
+    treq.len = tlen;
+    let cover = round_guard::covers(Scheme::Simulated, &dropped, &treq);
+    // covers checks only the reservation; successor refuses to make that record durable.
+    assert verdict == Verdict::Timeout && cover.verdict == Verdict::Allowed;
+}
+
+fn main() -> u8 {
+    0
+}

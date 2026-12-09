@@ -1,0 +1,974 @@
+// Replays stock Rust round-driver traces (compare.py) through round_machine. Input: one
+// command after another, an op byte then little-endian u64 words and byte strings (a byte
+// string is a word length and its bytes). Every command prints the machine's outputs in
+// order, one `G` line per signature the harness produced, a `W` and a `Z` line, then `.`.
+use sumeragi::Context;
+use qc_wire::RecordHash;
+use qc_wire::RecordCheck;
+use pacemaker::LocalParams;
+use pacemaker::ChainParams;
+use round_crypto::Scheme;
+use round_machine::Committee;
+use round_machine::Effects;
+use round_machine::Headers;
+use round_machine::Machine;
+use round_machine::OutputKind;
+use round_machine::Settings;
+use round_machine::SignKind;
+use round_machine::Tip;
+use round_machine::SignRequest;
+use qc_wire::SafetyRecord;
+use round_guard::Verdict;
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        value = value | ((byte as u64) << (8 * i));
+        i += 1;
+    }
+    Some(value)
+}
+
+fn word() -> u64
+    uses io
+{
+    match read_word() {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn fill(out: &mut [u8], at: usize, n: usize) -> bool
+    uses io
+{
+    if at > out.len() || n > out.len() - at {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        out[at + i] = match read_byte() {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        i += 1;
+    }
+    true
+}
+
+fn read32() -> [u8; 32]
+    uses io
+{
+    let mut out = [0u8; 32];
+    fill(&mut out, 0, 32);
+    out
+}
+
+fn print_nibble(v: u8)
+    uses io
+{
+    if v == 0 {
+        print_str("0");
+    } else if v == 1 {
+        print_str("1");
+    } else if v == 2 {
+        print_str("2");
+    } else if v == 3 {
+        print_str("3");
+    } else if v == 4 {
+        print_str("4");
+    } else if v == 5 {
+        print_str("5");
+    } else if v == 6 {
+        print_str("6");
+    } else if v == 7 {
+        print_str("7");
+    } else if v == 8 {
+        print_str("8");
+    } else if v == 9 {
+        print_str("9");
+    } else if v == 10 {
+        print_str("a");
+    } else if v == 11 {
+        print_str("b");
+    } else if v == 12 {
+        print_str("c");
+    } else if v == 13 {
+        print_str("d");
+    } else if v == 14 {
+        print_str("e");
+    } else {
+        print_str("f");
+    }
+}
+
+fn print_hex(bytes: &[u8], start: usize, n: usize)
+    uses io
+{
+    let mut i: usize = 0;
+    while i < n && start + i < bytes.len()
+        decreases n - i
+    {
+        print_nibble(bytes[start + i] >> 4);
+        print_nibble(bytes[start + i] & 15);
+        i += 1;
+    }
+}
+
+fn print_hash(h: &[u8; 32])
+    uses io
+{
+    print_hex(&h, 0, 32);
+}
+
+fn print_opt(has: bool, v: u64)
+    uses io
+{
+    if has {
+        print_uint(v);
+    } else {
+        print_str("-");
+    }
+}
+
+fn print_seats(to: &[u8; 31], count: usize)
+    uses io
+{
+    let mut i: usize = 0;
+    while i < count && i < 31
+        decreases 31 - i
+    {
+        if i > 0 {
+            print_str(",");
+        }
+        print_uint(to[i] as u64);
+        i += 1;
+    }
+}
+
+// The custody rules (round_guard) applied to every record and signature request, as a
+// peer's custody applies them: each Rust transition must be allowed, and mutations of it
+// that lower or rewrite a reservation must be refused. One `C` line per check.
+#[derive(Copy)]
+struct Guard {
+    has: bool,
+    record: SafetyRecord,
+}
+
+fn print_verdict(v: Verdict)
+    uses io
+{
+    if v == Verdict::Allowed {
+        print_str("allowed");
+    } else if v == Verdict::Identity {
+        print_str("identity");
+    } else if v == Verdict::Height {
+        print_str("height");
+    } else if v == Verdict::Parent {
+        print_str("parent");
+    } else if v == Verdict::Proposal {
+        print_str("proposal");
+    } else if v == Verdict::Prepare {
+        print_str("prepare");
+    } else if v == Verdict::Lock {
+        print_str("lock");
+    } else if v == Verdict::Timeout {
+        print_str("timeout");
+    } else if v == Verdict::HighTc {
+        print_str("hightc");
+    } else if v == Verdict::Round {
+        print_str("round");
+    } else {
+        print_str("preimage");
+    }
+}
+
+// Mutant `k` of `next` against `prior`, or None when `prior` holds nothing it would break.
+fn mutant(prior: &SafetyRecord, next: &SafetyRecord, k: u32) -> Option<SafetyRecord> {
+    let mut m = next;
+    // Within a height every reservation is kept; a new height starts a fresh record.
+    let same = prior.context.height == next.context.height;
+    if k < 10 && !same {
+        return None;
+    }
+    if k == 0 && prior.has_prepare {
+        m.has_prepare = false;
+        m.has_prepare_signature = false;
+    } else if k == 1 && prior.has_prepare {
+        m.prepare_view = prior.prepare_view;
+        m.prepare_block = prior.prepare_block;
+        m.prepare_block[0] = prior.prepare_block[0] ^ 1;
+        m.prepare_result = prior.prepare_result;
+    } else if k == 2 && prior.has_prepare_signature {
+        m.has_prepare = true;
+        m.prepare_view = prior.prepare_view;
+        m.prepare_block = prior.prepare_block;
+        m.prepare_result = prior.prepare_result;
+        m.has_prepare_signature = false;
+    } else if k == 3 && prior.has_lock {
+        m.has_lock = false;
+    } else if k == 4 && prior.has_lock {
+        m.lock = prior.lock;
+        m.lock.execution_result[0] = prior.lock.execution_result[0] ^ 1;
+    } else if k == 5 && prior.has_timeout {
+        m.has_timeout = true;
+        m.timeout_view = prior.timeout_view;
+        m.has_timeout_high = !prior.has_timeout_high;
+        m.timeout_high = prior.timeout_high;
+    } else if k == 6 && prior.has_timeout && prior.timeout_view > 0 {
+        m.has_timeout = true;
+        m.timeout_view = prior.timeout_view - 1;
+    } else if k == 7 && prior.has_high_tc {
+        m.has_high_tc = false;
+    } else if k == 8 && prior.has_proposal {
+        m.has_proposal = false;
+        m.has_proposal_signature = false;
+    } else if k == 9 && prior.has_parent {
+        m.has_parent = false;
+    } else if k == 10 && prior.context.height > 0 {
+        m.context.height = prior.context.height - 1;
+    } else {
+        return None;
+    }
+    Some(m)
+}
+
+fn check_record(g: &mut Guard, next: &SafetyRecord)
+    uses io
+{
+    if g.has {
+        let v = round_guard::successor(&g.record, &next);
+        print_str("C successor ");
+        print_verdict(v);
+        let mut tried: u64 = 0;
+        let mut refused: u64 = 0;
+        let mut k: u32 = 0;
+        while k < 11
+            decreases 11 - k
+        {
+            match mutant(&g.record, &next, k) {
+                Some(bad) => {
+                    tried += 1;
+                    if round_guard::successor(&g.record, &bad) != Verdict::Allowed {
+                        refused += 1;
+                    }
+                }
+                None => {}
+            }
+            k += 1;
+        }
+        print_str(" ");
+        print_uint(tried);
+        print_str(" ");
+        print_uint(refused);
+        print_str("\n");
+    }
+    g.has = true;
+    g.record = next;
+}
+
+fn check_request(g: &Guard, r: &SignRequest)
+    uses io
+{
+    print_str("C cover ");
+    if !g.has {
+        print_str("norecord 0 0\n");
+        return;
+    }
+    let c = round_guard::covers(Scheme::Simulated, &g.record, &r);
+    print_verdict(c.verdict);
+    if c.retained {
+        print_str("-retained");
+    }
+    // Rejected variants: another view, another value, another preimage, and a recorded
+    // timeout at the view of a Prepare or Commit.
+    let mut tried: u64 = 0;
+    let mut refused: u64 = 0;
+    let mut a = r;
+    a.view = r.view + 1;
+    tried += 1;
+    if round_guard::covers(Scheme::Simulated, &g.record, &a).verdict != Verdict::Allowed {
+        refused += 1;
+    }
+    let mut b = r;
+    b.block[31] = r.block[31] ^ 1;
+    b.hq = r.hq + 1;
+    if r.kind == SignKind::Timeout {
+        b.has_hq = !r.has_hq;
+    }
+    tried += 1;
+    if round_guard::covers(Scheme::Simulated, &g.record, &b).verdict != Verdict::Allowed {
+        refused += 1;
+    }
+    let mut c2 = r;
+    if r.len > 0 {
+        c2.preimage[r.len - 1] = r.preimage[r.len - 1] ^ 1;
+        tried += 1;
+        if round_guard::covers(Scheme::Simulated, &g.record, &c2).verdict != Verdict::Allowed {
+            refused += 1;
+        }
+    }
+    if r.kind == SignKind::Prepare || r.kind == SignKind::Commit {
+        let mut t = g.record;
+        t.has_timeout = true;
+        t.timeout_view = r.view;
+        tried += 1;
+        if round_guard::covers(Scheme::Simulated, &t, &r).verdict != Verdict::Allowed {
+            refused += 1;
+        }
+    }
+    print_str(" ");
+    print_uint(tried);
+    print_str(" ");
+    print_uint(refused);
+    print_str("\n");
+}
+
+fn print_effects(fx: &Effects, g: &mut Guard)
+    uses io
+{
+    let mut i: usize = 0;
+    while i < fx.output_count && i < 32
+        decreases 32 - i
+    {
+        let o = round_machine::output(&fx, i);
+        print_str("A ");
+        if o.kind == OutputKind::Persist {
+            let rec = round_machine::persisted(&fx, o.index);
+            let mut buf = [0u8; 8192];
+            let encoded = qc_wire::encode_safety_record_with(&rec, RecordHash::Sha256, &mut buf);
+            let len = match encoded {
+                Some(v) => v,
+                None => 0,
+            };
+            print_str("persist ");
+            print_hex(&buf, 0, len);
+        } else if o.kind == OutputKind::Send || o.kind == OutputKind::Broadcast {
+            if o.kind == OutputKind::Send {
+                print_str("send ");
+            } else {
+                print_str("bcast ");
+            }
+            print_seats(&o.to, o.count);
+            print_str(" ");
+            let k = o.index % 12;
+            print_hex(&fx.frames, k * 2048, fx.frame_len[k]);
+        } else if o.kind == OutputKind::Commit {
+            print_str("commit ");
+            print_uint(o.height);
+            print_str(" ");
+            print_uint(o.view);
+            print_str(" ");
+            print_hash(&o.block);
+            print_str(" ");
+            print_hash(&o.outcome);
+        } else if o.kind == OutputKind::Execute {
+            print_str("execute ");
+            print_uint(o.height);
+            print_str(" ");
+            print_hash(&o.block);
+        } else if o.kind == OutputKind::Build {
+            print_str("build ");
+            print_uint(o.height);
+            print_str(" ");
+            print_uint(o.view);
+        } else if o.kind == OutputKind::Publish {
+            print_str("publish ");
+            print_uint(o.height);
+            print_str(" ");
+            print_uint(o.view);
+            print_str(" ");
+            print_hash(&o.block);
+        } else if o.kind == OutputKind::Fetch {
+            print_str("fetch ");
+            print_uint(o.height);
+            print_str(" ");
+            print_hash(&o.block);
+        } else if o.kind == OutputKind::Defect {
+            print_str("defect ");
+            print_uint(o.height);
+            print_str(" ");
+            print_uint(o.view);
+            print_str(" ");
+            print_hash(&o.block);
+        } else {
+            print_str("rejected ");
+            print_uint(o.height);
+            print_str(" ");
+            print_uint(o.view);
+            print_str(" ");
+            print_hash(&o.block);
+        }
+        print_str("\n");
+        if o.kind == OutputKind::Persist {
+            let durable = round_machine::persisted(&fx, o.index);
+            check_record(&mut g, &durable);
+        }
+        i += 1;
+    }
+    if fx.overflow {
+        print_str("A overflow\n");
+    }
+}
+
+// Print the outputs of one input and answer each signing request at once, as the Rust
+// recording signer does inside the call.
+fn drive(m: &mut Machine, fx: &mut Effects, now: u64, key: &[u8; 48], g: &mut Guard)
+    uses io
+{
+    let mut rounds: u32 = 0;
+    while rounds < 64
+        decreases 64 - rounds
+    {
+        print_effects(&fx, &mut g);
+        if !fx.has_sign {
+            return;
+        }
+        let r = fx.sign;
+        check_request(&g, &r);
+        let sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
+        print_str("G ");
+        if r.kind == SignKind::Proposal {
+            print_str("proposal ");
+        } else if r.kind == SignKind::Prepare {
+            print_str("prepare ");
+        } else if r.kind == SignKind::Commit {
+            print_str("commit ");
+        } else {
+            print_str("timeout ");
+        }
+        print_hex(&r.preimage, 0, r.len);
+        print_str(" ");
+        print_hex(&sig, 0, 96);
+        print_str("\n");
+        round_machine::on_signed(&mut m, now, &sig, &mut fx);
+        rounds += 1;
+    }
+    print_str("A overflow\n");
+}
+
+fn print_state(m: &Machine, deadline: u64)
+    uses io
+{
+    print_str("W ");
+    print_opt(deadline != 18446744073709551615u64, deadline);
+    print_str("\n");
+    let s = round_machine::summary(&m);
+    print_str("Z ");
+    print_uint(s.height);
+    print_str(" ");
+    print_uint(s.view);
+    print_str(" ");
+    if s.has_lock {
+        print_uint(s.lock_view);
+        print_str(":");
+        print_hash(&s.lock_block);
+        print_str(":");
+        print_hash(&s.lock_result);
+    } else {
+        print_str("-");
+    }
+    print_str(" ");
+    print_opt(s.has_high_tc, s.high_tc_view);
+    print_str(" ");
+    print_opt(s.has_timeout, s.timeout_view);
+    print_str(" ");
+    if s.awaiting {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+    if s.halted {
+        print_str(" halted");
+    }
+    if s.guard_refusals > 0 {
+        print_str(" refusals=");
+        print_uint(s.guard_refusals as u64);
+    }
+    print_str("\n");
+}
+
+fn local_params() -> LocalParams
+    uses io
+{
+    let t_base = word();
+    let t_max = word();
+    let start_cap = word();
+    let decay_after = word();
+    let rebroadcast_interval = word();
+    let status_keepalive = word();
+    let build_timeout = word();
+    let fetch_retry = word();
+    let sync_retry = word();
+    LocalParams {
+        t_base: t_base,
+        t_max: t_max,
+        start_cap: (start_cap & 4294967295) as u32,
+        decay_after: (decay_after & 4294967295) as u32,
+        rebroadcast_interval: rebroadcast_interval,
+        status_keepalive: status_keepalive,
+        build_timeout: build_timeout,
+        fetch_retry: fetch_retry,
+        sync_batch: 16,
+        sync_retry: sync_retry,
+        sync_max_bytes: 4194304,
+        max_observers: 0,
+    }
+}
+
+fn chain_params() -> ChainParams
+    uses io
+{
+    let block_time = word();
+    let payload_retry_interval = word();
+    let e_max = word();
+    let a_max = word();
+    let max_block_bytes = word();
+    let epoch_length = word();
+    ChainParams {
+        block_time: block_time,
+        payload_retry_interval: payload_retry_interval,
+        e_max: e_max,
+        a_max: a_max,
+        max_block_bytes: (max_block_bytes & 4294967295) as u32,
+        epoch_length: epoch_length,
+    }
+}
+
+// The block store's view of a committed header: the skipped leaders its proposal names.
+struct Learned {
+    ok: bool,
+    block: [u8; 32],
+    mask: u32,
+    listed: u32,
+}
+
+fn learn(committee: &Committee, data: &[u8], len: usize) -> Learned {
+    let mut out = Learned { ok: false, block: [0u8; 32], mask: 0, listed: 0 };
+    let pf = match qc_wire::decode_proposal(&data, len) {
+        Some(v) => v,
+        None => {
+            return out;
+        }
+    };
+    out.block = round_crypto::block_hash(Scheme::Simulated, &data, &pf);
+    out.listed = (pf.skipped_count & 4294967295) as u32;
+    let mut i: usize = 0;
+    while i < pf.skipped_count && i < 64
+        decreases 64 - i
+    {
+        let mut key = [0u8; 48];
+        let klen = qc_wire::proposal_skipped_key(&data, &pf, i, &mut key);
+        let mut s: usize = 0;
+        while s < committee.seats && s < 31
+            decreases 31 - s
+        {
+            let mut same = klen == 32;
+            let mut j: usize = 0;
+            while j < 32
+                decreases 32 - j
+            {
+                if committee.keys[s * 48 + j] != key[j] {
+                    same = false;
+                }
+                j += 1;
+            }
+            if same {
+                out.mask = out.mask | (1u32 << (s as u32));
+            }
+            s += 1;
+        }
+        i += 1;
+    }
+    out.ok = true;
+    out
+}
+
+fn no_tip() -> Tip {
+    Tip {
+        height: 0,
+        block: [0u8; 32],
+        outcome: [0u8; 32],
+        has_qc: false,
+        qc: qc_wire::empty_record().parent,
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut committee = Committee {
+        context: Context { instance: [0u8; 32], epoch: 0, epoch_context: [0u8; 32], height: 0 },
+        seats: 4,
+        keys: [0u8; 1488],
+        key_len: 32,
+        own: 0,
+        record_key: [0u8; 48],
+        leader_seed: [226u8; 32],
+    };
+    let mut settings = Settings {
+        scheme: Scheme::Simulated,
+        genesis: 0,
+        window: 128,
+        local: LocalParams {
+            t_base: 2000,
+            t_max: 30000,
+            start_cap: 4,
+            decay_after: 8,
+            rebroadcast_interval: 500,
+            status_keepalive: 5000,
+            build_timeout: 200,
+            fetch_retry: 250,
+            sync_batch: 16,
+            sync_retry: 1000,
+            sync_max_bytes: 4194304,
+            max_observers: 0,
+        },
+        chain: ChainParams {
+            block_time: 1000,
+            payload_retry_interval: 5000,
+            e_max: 4000,
+            a_max: 1000,
+            max_block_bytes: 16777216,
+            epoch_length: 3600,
+        },
+    };
+    let roster = qc_wire::empty_roster();
+    let mut fx = round_machine::new_effects();
+    let empty = qc_wire::empty_record();
+    let mut last_tip = no_tip();
+    let none = round_machine::no_headers();
+    let mut m = round_machine::start(
+        &committee,
+        &settings,
+        false,
+        &roster,
+        0,
+        &last_tip,
+        false,
+        &empty,
+        &none,
+        &mut fx,
+    );
+    // Headers learned from every proposal of the scenario, and the replica's applied blocks.
+    let mut known: usize = 0;
+    let mut known_block = [0u8; 16384];
+    let mut known_mask = [0u32; 512];
+    let mut known_listed = [0u32; 512];
+    let mut applied = round_machine::no_headers();
+    let mut present = false;
+    let mut deadline: u64 = 18446744073709551615u64;
+    let mut key = [0u8; 48];
+    let mut data = [0u8; 16384];
+    let mut guard = Guard { has: false, record: qc_wire::empty_record() };
+    let mut steps: u64 = 0;
+    while steps < 100000000
+        decreases 100000000 - steps
+    {
+        let op = match read_byte() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if op == 1 {
+            let n = word() as usize;
+            let own = word();
+            settings.genesis = word();
+            settings.window = word();
+            let epoch = word();
+            let instance = read32();
+            let epoch_context = read32();
+            committee.context = Context {
+                instance: instance,
+                epoch: epoch,
+                epoch_context: epoch_context,
+                height: 0,
+            };
+            committee.seats = n;
+            committee.own = (own & 255) as u32;
+            committee.keys = [0u8; 1488];
+            let mut s: usize = 0;
+            while s < n && s < 31
+                decreases 31 - s
+            {
+                let mut k = [0u8; 48];
+                fill(&mut k, 0, 32);
+                let mut j: usize = 0;
+                while j < 32
+                    decreases 32 - j
+                {
+                    committee.keys[s * 48 + j] = k[j];
+                    j += 1;
+                }
+                if s == committee.own as usize {
+                    key = k;
+                }
+                s += 1;
+            }
+            let mut wide = [0u8; 48];
+            fill(&mut wide, 0, 48);
+            committee.record_key = wide;
+            settings.chain = chain_params();
+            settings.local = local_params();
+            present = false;
+            last_tip = no_tip();
+            guard.has = false;
+            known = 0;
+            applied = round_machine::no_headers();
+        } else if op == 2 {
+            let now = word();
+            let height = word();
+            let block = read32();
+            let outcome = read32();
+            let len = word() as usize;
+            let ok = fill(&mut data, 0, len);
+            if !ok {
+                return 2;
+            }
+            let mut record = qc_wire::empty_record();
+            let mut has_record = false;
+            if len > 0 {
+                let r = qc_wire::read_safety_record_unsigned(&data, len, RecordHash::Sha256);
+                if r.check == RecordCheck::Valid {
+                    has_record = true;
+                    record = r.record;
+                } else {
+                    print_str("A badrecord\n");
+                }
+            }
+            let mut tip = Tip {
+                height: height,
+                block: block,
+                outcome: outcome,
+                has_qc: false,
+                qc: last_tip.qc,
+            };
+            tip.has_qc = last_tip.has_qc && last_tip.height == height && last_tip.block == block;
+            guard.has = has_record;
+            guard.record = record;
+            m = round_machine::start(
+                &committee,
+                &settings,
+                false,
+                &roster,
+                now,
+                &tip,
+                has_record,
+                &record,
+                &applied,
+                &mut fx,
+            );
+            present = true;
+            drive(&mut m, &mut fx, now, &key, &mut guard);
+            deadline = fx.deadline;
+            print_state(&m, deadline);
+        } else if op == 3 {
+            if present {
+                last_tip = round_machine::tip(&m);
+            }
+            present = false;
+            print_str("Z -\n");
+        } else if op == 4 {
+            let now = word();
+            if present {
+                round_machine::on_timer(&mut m, now, &mut fx);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 5 {
+            let now = word();
+            let seat = word();
+            let len = word() as usize;
+            let ok = fill(&mut data, 0, len);
+            if !ok {
+                return 5;
+            }
+            if present {
+                round_machine::on_message(
+                    &mut m,
+                    now,
+                    (seat & 4294967295) as u32,
+                    &data,
+                    len,
+                    &mut fx,
+                );
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 6 {
+            let now = word();
+            let block = read32();
+            let kind = word();
+            let outcome = read32();
+            if present {
+                round_machine::on_executed(
+                    &mut m,
+                    now,
+                    &block,
+                    kind == 0,
+                    kind == 1,
+                    &outcome,
+                    &mut fx,
+                );
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 7 {
+            let now = word();
+            let height = word();
+            let block = read32();
+            let mut found: usize = 512;
+            let mut i: usize = 0;
+            while i < known && i < 512
+                decreases 512 - i
+            {
+                let mut same = true;
+                let mut j: usize = 0;
+                while j < 32
+                    decreases 32 - j
+                {
+                    if known_block[i * 32 + j] != block[j] {
+                        same = false;
+                    }
+                    j += 1;
+                }
+                if same {
+                    found = i;
+                }
+                i += 1;
+            }
+            let mut skipped: u32 = 0;
+            let mut listed: u32 = 0;
+            if found < 512 {
+                skipped = known_mask[found];
+                listed = known_listed[found];
+            } else {
+                print_str("A noheader\n");
+            }
+            if present && applied.count < 64 {
+                let at = applied.count;
+                applied.height[at] = height;
+                applied.skipped[at] = skipped;
+                applied.listed[at] = listed;
+                applied.count = at + 1;
+            }
+            if present {
+                round_machine::on_applied(&mut m, now, height, &block, skipped, listed, &mut fx);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 8 {
+            let now = word();
+            let height = word();
+            let view = word();
+            let block = read32();
+            if present {
+                round_machine::on_authored(&mut m, now, height, view, &block, &mut fx);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 9 {
+            let now = word();
+            let height = word();
+            let view = word();
+            let payload = word() == 1;
+            if present {
+                round_machine::on_built(&mut m, now, height, view, payload, &mut fx);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 10 {
+            let now = word();
+            let height = word();
+            let block = read32();
+            if present {
+                round_machine::on_body(&mut m, now, height, &block, &mut fx);
+                drive(&mut m, &mut fx, now, &key, &mut guard);
+                deadline = fx.deadline;
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else if op == 11 {
+            let count = word();
+            if present {
+                let s = round_machine::summary(&m);
+                print_str("L ");
+                print_uint(s.height);
+                let mut v: u64 = 0;
+                while v < count && v < 64
+                    decreases 64 - v
+                {
+                    print_str(" ");
+                    print_uint(round_machine::leader(&m, v) as u64);
+                    v += 1;
+                }
+                print_str("\n");
+            }
+        } else if op == 13 {
+            let len = word() as usize;
+            let ok = fill(&mut data, 0, len);
+            if !ok {
+                return 13;
+            }
+            let l = learn(&committee, &data, len);
+            if l.ok && known < 512 {
+                let mut j: usize = 0;
+                while j < 32
+                    decreases 32 - j
+                {
+                    known_block[known * 32 + j] = l.block[j];
+                    j += 1;
+                }
+                known_mask[known] = l.mask;
+                known_listed[known] = l.listed;
+                known += 1;
+            }
+        } else if op == 12 {
+            let now = word();
+            if present {
+                print_state(&m, deadline);
+            } else {
+                print_str("Z -\n");
+            }
+        } else {
+            return 9;
+        }
+        print_str(".\n");
+        steps += 1;
+    }
+    0
+}

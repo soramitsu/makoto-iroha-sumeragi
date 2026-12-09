@@ -698,3 +698,86 @@ pub struct Status {
 
 pub fn decode_status(data: &[u8], used: usize) -> Option<Status>;
 pub fn encode_status(status: &Status, out: &mut [u8]) -> Option<usize>;
+
+/// Which hash closes a safety record envelope (its checksum and the suite and contract
+/// identities): the Iroha hash in production, SHA-256 in the stock Rust simulator
+/// (sim/crypto.rs FakeCrypto::hash). Everything else in the encoding is identical.
+pub enum RecordHash {
+    Iroha,
+    Sha256,
+}
+
+pub fn encode_safety_record_with(
+    record: &SafetyRecord,
+    hash: RecordHash,
+    out: &mut [u8],
+) -> Option<usize>;
+/// `read_safety_record` without the retained-signature check: the caller verifies the
+/// proposal and Prepare signatures under its own signature scheme (Rust read_record).
+pub fn read_safety_record_unsigned(data: &[u8], used: usize, hash: RecordHash) -> RecordRead;
+
+pub fn decode_timeout_vote_span(data: &[u8], start: usize, end: usize) -> Option<TimeoutVote>;
+pub fn decode_tc_span(data: &[u8], start: usize, end: usize) -> Option<TimeoutCertificate>;
+/// A Status inside a WireMessage. The echo's contents are not decoded (its key width
+/// depends on the signature scheme); `has_echo` reports its presence.
+pub fn decode_status_span(data: &[u8], start: usize, end: usize) -> Option<Status>;
+
+/// One `iroha_sumeragi::WireMessage` frame (message.rs): the variant tag (Proposal 0, Vote 1,
+/// Qc 2, Timeout 3, Tc 4, Status 5, ...) and the span of the variant's own fields. The boxed
+/// variants (Proposal, Timeout, Tc, Status) are unwrapped.
+#[derive(Copy)]
+pub struct WirePart {
+    pub tag: u32,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub fn wire_part(data: &[u8], used: usize) -> Option<WirePart>;
+/// The WireMessage frames of the four round messages a validator signs or forms.
+pub fn encode_wire_vote(vote: &SignedVote, out: &mut [u8]) -> Option<usize>;
+pub fn encode_wire_qc(cert: &Certificate, out: &mut [u8]) -> Option<usize>;
+pub fn encode_wire_timeout(vote: &TimeoutVote, out: &mut [u8]) -> Option<usize>;
+pub fn encode_wire_tc(tc: &TimeoutCertificate, out: &mut [u8]) -> Option<usize>;
+
+/// The signed fields of a `WireMessage::Proposal` (message.rs Proposal and BlockHeader).
+/// The availability frame is checked only as one field and skipped. `context` is the
+/// header's instance, epoch and height. The skipped-leader keys and the control witness stay
+/// in the frame: `skipped_at..skipped_end` holds `skipped_count` keys (read them with
+/// `proposal_skipped_key`), `control_at` starts `control_len` witness bytes.
+#[derive(Copy)]
+pub struct ProposalFrame {
+    pub instance: [u8; 32],
+    pub height: u64,
+    pub view: u64,
+    pub context: Context,
+    pub origin_view: u64,
+    pub parent_hash: [u8; 32],
+    pub parent_result: [u8; 32],
+    pub payload_hash: [u8; 32],
+    pub availability_digest: [u8; 32],
+    pub payload_len: u32,
+    pub proposer: u32,
+    pub skipped_count: usize,
+    pub skipped_at: usize,
+    pub skipped_end: usize,
+    pub control_at: usize,
+    pub control_len: usize,
+    pub has_justify: bool,
+    pub justify: TimeoutCertificate,
+    pub has_parent: bool,
+    pub parent: Certificate,
+    pub signature: [u8; 96],
+}
+
+pub fn decode_proposal(data: &[u8], used: usize) -> Option<ProposalFrame>;
+/// Copy the `index`-th skipped-leader key into `out`; its length (0 if absent).
+pub fn proposal_skipped_key(
+    data: &[u8],
+    proposal: &ProposalFrame,
+    index: usize,
+    out: &mut [u8; 48],
+) -> usize;
+
+/// A roster of no seats: nothing verifies under it. For holders that never use the BLS path
+/// (the simulator scheme of round_machine).
+pub fn empty_roster() -> AdmittedRoster;

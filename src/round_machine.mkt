@@ -1,0 +1,4630 @@
+// Rust reference: crates/iroha_sumeragi/src/machine/{mod,intake,proposal,votes,timeout,round,
+// timers,propose,restart}.rs. Each Rust handler that can sign is split at its signature: it
+// returns `true` when suspended, and every caller with work left after the call pushes a
+// continuation naming where it resumes (innermost first). `on_signed` completes the
+// signature and then resumes the continuations, so the effects come out in Rust's order
+// across signatures.
+
+fn max64() -> u64 {
+    18446744073709551615
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    if a > max64() - b { max64() } else { a + b }
+}
+
+fn sat_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+fn zero_ctx() -> Context {
+    Context { instance: [0u8; 32], epoch: 0, epoch_context: [0u8; 32], height: 0 }
+}
+
+fn blank_cert() -> Certificate {
+    qc_wire::empty_record().lock
+}
+
+fn blank_tc() -> TimeoutCertificate {
+    qc_wire::empty_record().high_tc
+}
+
+fn blank_vote() -> SignedVote {
+    SignedVote {
+        subject: sumeragi::Qc { kind: VoteKind::Prepare, context: zero_ctx(), view: 0 },
+        block_hash: [0u8; 32],
+        execution_result: [0u8; 32],
+        signer: 0,
+        signature: [0u8; 96],
+    }
+}
+
+fn blank_timeout() -> TimeoutVote {
+    TimeoutVote {
+        context: zero_ctx(),
+        view: 0,
+        has_high: false,
+        high: blank_cert(),
+        signer: 0,
+        signature: [0u8; 96],
+    }
+}
+
+fn no_attested() -> Attested {
+    Attested { count: 0, seats: 0 }
+}
+
+fn blank_request() -> SignRequest {
+    SignRequest {
+        kind: SignKind::Prepare,
+        height: 0,
+        view: 0,
+        block: [0u8; 32],
+        value: [0u8; 32],
+        has_hq: false,
+        hq: 0,
+        attested: no_attested(),
+        preimage: [0u8; 192],
+        len: 0,
+    }
+}
+
+fn blank_held() -> Held {
+    Held {
+        on: false,
+        view: 0,
+        block: [0u8; 32],
+        attach: [0u8; 32],
+        signature: [0u8; 96],
+        has_expected: false,
+        expected: [0u8; 32],
+    }
+}
+
+fn blank_slot() -> PoolSlot {
+    PoolSlot { on: false, vote: blank_vote() }
+}
+
+fn blank_pending() -> Pending {
+    Pending {
+        on: false,
+        request: blank_request(),
+        restore: false,
+        has_high: false,
+        high: blank_cert(),
+    }
+}
+
+fn blank_proposal() -> qc_wire::ProposalFrame {
+    qc_wire::ProposalFrame {
+        instance: [0u8; 32],
+        height: 0,
+        view: 0,
+        context: zero_ctx(),
+        origin_view: 0,
+        parent_hash: [0u8; 32],
+        parent_result: [0u8; 32],
+        payload_hash: [0u8; 32],
+        availability_digest: [0u8; 32],
+        payload_len: 0,
+        proposer: 0,
+        skipped_count: 0,
+        skipped_at: 0,
+        skipped_end: 0,
+        control_at: 0,
+        control_len: 0,
+        has_justify: false,
+        justify: blank_tc(),
+        has_parent: false,
+        parent: blank_cert(),
+        signature: [0u8; 96],
+    }
+}
+
+fn eq96(a: &[u8; 96], b: &[u8; 96]) -> bool {
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn read32(src: &[u8], at: usize) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[i] = src[at + i];
+        i += 1;
+    }
+    out
+}
+
+fn write32(dst: &mut [u8], at: usize, v: &[u8; 32]) {
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        dst[at + i] = v[i];
+        i += 1;
+    }
+}
+
+fn read96(src: &[u8], at: usize) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        out[i] = src[at + i];
+        i += 1;
+    }
+    out
+}
+
+fn write96(dst: &mut [u8], at: usize, v: &[u8; 96]) {
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        dst[at + i] = v[i];
+        i += 1;
+    }
+}
+
+// ---- committee, bitmaps and topology ----------------------------------------------------
+
+fn n_of(m: &Machine) -> usize {
+    if m.committee.seats > 31 { 31 } else { m.committee.seats }
+}
+
+fn q_of(m: &Machine) -> usize {
+    sumeragi::quorum(n_of(&m))
+}
+
+fn f_of(m: &Machine) -> usize {
+    sumeragi::fault_threshold(n_of(&m))
+}
+
+fn own(m: &Machine) -> u32 {
+    m.committee.own
+}
+
+fn ctx_at(m: &Machine, height: u64) -> Context {
+    let c = m.committee.context;
+    Context { instance: c.instance, epoch: c.epoch, epoch_context: c.epoch_context, height: height }
+}
+
+fn same_epoch(a: Context, b: Context) -> bool {
+    a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
+}
+
+fn signer(m: &Machine) -> bool {
+    m.signs && !m.awaiting && !m.halted
+}
+
+fn same_height(m: &Machine, h0: u64) -> bool {
+    m.height == h0 && !m.awaiting && !m.halted
+}
+
+fn bit(mask: u32, seat: u32) -> bool {
+    seat < 31 && ((mask >> seat) & 1) == 1
+}
+
+fn seat_bit(seat: u32) -> u32 {
+    if seat < 31 { 1u32 << seat } else { 0 }
+}
+
+fn all_seats(n: usize) -> u32 {
+    if n >= 31 { 2147483647u32 } else { (1u32 << (n as u32)) - 1 }
+}
+
+fn popcount(mask: u32) -> usize {
+    let mut count: usize = 0;
+    let mut i: u32 = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if ((mask >> i) & 1) == 1 {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn signer_mask(c: &Certificate) -> u32 {
+    let width = if c.bitmap_bytes > 4 { 4 } else { c.bitmap_bytes };
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < width
+        decreases width - i
+    {
+        mask |= (c.bitmap[i] as u32) << ((8 * i) as u32);
+        i += 1;
+    }
+    mask
+}
+
+// Rust Bitmap: exactly ceil(n / 8) bytes and no bit at or above n.
+fn bitmap_ok(c: &Certificate, n: usize) -> bool {
+    if n == 0 || n > 31 || c.bitmap_bytes != (n + 7) / 8 {
+        return false;
+    }
+    (signer_mask(&c) & !all_seats(n)) == 0
+}
+
+fn mask_bitmap(mask: u32, n: usize) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    let bytes = (n + 7) / 8;
+    let mut i: usize = 0;
+    while i < bytes && i < 4
+        decreases 4 - i
+    {
+        out[i] = ((mask >> ((8 * i) as u32)) & 255) as u8;
+        i += 1;
+    }
+    out
+}
+
+fn key_of(m: &Machine, seat: u32) -> [u8; 48] {
+    let mut k = [0u8; 48];
+    let s = seat as usize;
+    if s >= 31 {
+        return k;
+    }
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        k[i] = m.committee.keys[s * 48 + i];
+        i += 1;
+    }
+    k
+}
+
+fn seat_of_key(m: &Machine, key: &[u8; 48], len: usize) -> u32 {
+    if len != m.committee.key_len || len > 48 {
+        return 31;
+    }
+    let n = n_of(&m);
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        let mut same = true;
+        let mut i: usize = 0;
+        while i < len
+            decreases len - i
+        {
+            if m.committee.keys[s * 48 + i] != key[i] {
+                same = false;
+            }
+            i += 1;
+        }
+        if same {
+            return s as u32;
+        }
+        s += 1;
+    }
+    31
+}
+
+// D_h (topology.rs demoted_set_by): the latest evidence height of each seat inside
+// [max(g + 1, h - 1 - W), h - 2], ranked by height descending then seat, the first f kept.
+fn demotion_mask(m: &Machine, height: u64) -> u32 {
+    if height < 2 {
+        return 0;
+    }
+    let hi = height - 2;
+    let floor = sat_add(m.settings.genesis, 1);
+    let below = sat_sub(height - 1, m.settings.window);
+    let lo = if below > floor { below } else { floor };
+    if lo > hi {
+        return 0;
+    }
+    let n = n_of(&m);
+    let mut cand = [0u64; 31];
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let last = m.skip_last[i];
+        let prev = m.skip_prev[i];
+        if last >= lo && last <= hi {
+            cand[i] = last;
+        } else if prev >= lo && prev <= hi {
+            cand[i] = prev;
+        }
+        i += 1;
+    }
+    let mut mask = 0u32;
+    let f = f_of(&m);
+    let mut k: usize = 0;
+    while k < f
+        decreases f - k
+    {
+        let mut best: usize = 31;
+        let mut j: usize = 0;
+        while j < n
+            decreases n - j
+        {
+            if cand[j] != 0 && !bit(mask, j as u32) {
+                if best == 31 || cand[j] > cand[best] {
+                    best = j;
+                }
+            }
+            j += 1;
+        }
+        if best == 31 {
+            return mask;
+        }
+        mask |= seat_bit(best as u32);
+        k += 1;
+    }
+    mask
+}
+
+// Topology::from_parts: the non-demoted members in permutation order and k0(h).
+fn compute_topology(m: &mut Machine, height: u64) {
+    let n = n_of(&m);
+    let demoted = demotion_mask(&m, height);
+    let mut nd = [0u8; 31];
+    let mut active: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        let s = m.perm[i];
+        if !bit(demoted, s as u32) {
+            nd[active] = s;
+            active += 1;
+        }
+        i += 1;
+    }
+    let mut k0: usize = 0;
+    if n > 0 {
+        let anchor = (height % (n as u64)) as usize;
+        let mut first: u8 = 0;
+        let mut found = false;
+        let mut t: usize = 0;
+        while t < n
+            decreases n - t
+        {
+            let s = m.perm[(anchor + t) % n];
+            if !found && !bit(demoted, s as u32) {
+                first = s;
+                found = true;
+            }
+            t += 1;
+        }
+        let mut j: usize = 0;
+        while j < active
+            decreases active - j
+        {
+            if nd[j] == first {
+                k0 = j;
+            }
+            j += 1;
+        }
+    }
+    m.demoted = demoted;
+    m.nd = nd;
+    m.active = active;
+    m.k0 = k0;
+}
+
+fn leader_at(m: &Machine, view: u64) -> u32 {
+    if m.active == 0 {
+        return 0;
+    }
+    let a = m.active as u64;
+    let idx = (((m.k0 as u64) + view % a) % a) as usize;
+    m.nd[idx] as u32
+}
+
+// Topology::round: from the leader's permutation slot, the non-demoted members, then the
+// demoted ones.
+fn order_of(m: &Machine, view: u64) -> [u8; 31] {
+    let n = n_of(&m);
+    let mut out = [0u8; 31];
+    if n == 0 {
+        return out;
+    }
+    let lead = leader_at(&m, view) as u8;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if m.perm[i] == lead {
+            start = i;
+        }
+        i += 1;
+    }
+    let mut at: usize = 0;
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        let s = m.perm[(start + i) % n];
+        if !bit(m.demoted, s as u32) {
+            out[at] = s;
+            at += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        let s = m.perm[(start + i) % n];
+        if bit(m.demoted, s as u32) {
+            out[at] = s;
+            at += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn order_for(m: &Machine, view: u64) -> [u8; 31] {
+    if view == m.view { m.order } else { order_of(&m, view) }
+}
+
+fn set_a_in(m: &Machine, order: &[u8; 31]) -> u32 {
+    let q = q_of(&m);
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < q && i < 31
+        decreases 31 - i
+    {
+        mask |= seat_bit(order[i] as u32);
+        i += 1;
+    }
+    mask
+}
+
+fn set_a_of(m: &Machine, view: u64) -> u32 {
+    let order = order_for(&m, view);
+    set_a_in(&m, &order)
+}
+
+fn proxy_tail_of(m: &Machine, view: u64) -> u32 {
+    let q = q_of(&m);
+    if q == 0 || q > 31 {
+        return 0;
+    }
+    let order = order_for(&m, view);
+    order[q - 1] as u32
+}
+
+fn in_set_a(m: &Machine, view: u64, seat: u32) -> bool {
+    bit(set_a_of(&m, view), seat)
+}
+
+fn in_set_b(m: &Machine, view: u64, seat: u32) -> bool {
+    (seat as usize) < n_of(&m) && !in_set_a(&m, view, seat)
+}
+
+fn members_except_me(m: &Machine) -> Recipients {
+    let mut r = Recipients { to: [0u8; 31], count: 0 };
+    let n = n_of(&m);
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        if (s as u32) != own(&m) {
+            r.to[r.count] = s as u8;
+            r.count += 1;
+        }
+        s += 1;
+    }
+    r
+}
+
+fn recipients_of(m: &Machine, view: u64) -> Recipients {
+    let order = order_for(&m, view);
+    let mut r = Recipients { to: [0u8; 31], count: 0 };
+    let n = n_of(&m);
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        if (order[i] as u32) != own(&m) {
+            r.to[r.count] = order[i];
+            r.count += 1;
+        }
+        i += 1;
+    }
+    r
+}
+
+// The skipped leaders of a fresh proposal of `view` (topology.rs skipped_leaders:
+// L(h, x) for x < min(view, a_h)) and, with `check`, whether the header of `pf` lists exactly
+// their keys. The justifying TC is an input for a future rule; today only a TC of view
+// u64::MAX (which justifies nothing) is refused here.
+fn skipped_rule(
+    m: &Machine,
+    view: u64,
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+    data: &[u8],
+    pf: &qc_wire::ProposalFrame,
+    check: bool,
+) -> SkipRule {
+    let mut rule = SkipRule { seats: [0u8; 31], count: 0, matches: true };
+    if has_justify && justify.view == max64() {
+        rule.matches = false;
+    }
+    let active = m.active as u64;
+    let count = if view < active { view as usize } else { m.active };
+    let mut x: usize = 0;
+    while x < count && x < 31
+        decreases 31 - x
+    {
+        rule.seats[x] = leader_at(&m, x as u64) as u8;
+        x += 1;
+    }
+    rule.count = count;
+    if !check {
+        return rule;
+    }
+    if pf.skipped_count != count {
+        rule.matches = false;
+        return rule;
+    }
+    x = 0;
+    while x < count && x < 31
+        decreases 31 - x
+    {
+        let mut key = [0u8; 48];
+        let len = qc_wire::proposal_skipped_key(&data, &pf, x, &mut key);
+        let expected = key_of(&m, rule.seats[x] as u32);
+        if len != m.committee.key_len || len > 48 {
+            rule.matches = false;
+        } else {
+            let mut i: usize = 0;
+            while i < len
+                decreases len - i
+            {
+                if key[i] != expected[i] {
+                    rule.matches = false;
+                }
+                i += 1;
+            }
+        }
+        x += 1;
+    }
+    rule
+}
+
+fn fresh_rule(m: &Machine, view: u64, has_justify: bool, justify: &TimeoutCertificate) -> SkipRule {
+    let none = [0u8; 1];
+    let pf = blank_proposal();
+    skipped_rule(&m, view, has_justify, &justify, &none, &pf, false)
+}
+
+// ---- verification (scheme-dependent work is in round_crypto and qc_wire) ----------------
+
+fn sim_verify(m: &Machine, seat: u32, msg: &[u8; 192], len: usize, sig: &[u8; 96]) -> bool {
+    let key = key_of(&m, seat);
+    let expected = round_crypto::fake_sig(&key, m.committee.key_len, &msg, len);
+    eq96(&expected, &sig)
+}
+
+fn bls_keys(m: &Machine, out: &mut [u8; 1554]) -> usize {
+    let n = n_of(&m);
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = (n & 255) as u8;
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        let at = 4 + s * 50;
+        out[at] = 0;
+        out[at + 1] = 48;
+        let mut i: usize = 0;
+        while i < 48
+            decreases 48 - i
+        {
+            out[at + 2 + i] = m.committee.keys[s * 48 + i];
+            i += 1;
+        }
+        s += 1;
+    }
+    4 + n * 50
+}
+
+fn verify_vote(m: &Machine, x: &SignedVote) -> bool {
+    if !same_epoch(x.subject.context, m.committee.context) || (x.signer as usize) >= n_of(&m) {
+        return false;
+    }
+    if m.settings.scheme == Scheme::Bls {
+        return m.has_roster && qc_wire::verify_vote_admitted(&x, &m.roster);
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(
+        x.subject.kind,
+        x.subject.context,
+        x.subject.view,
+        &x.block_hash,
+        &x.execution_result,
+        &mut pre,
+    );
+    sim_verify(&m, x.signer, &pre, len, &x.signature)
+}
+
+// Verifier::verify_qc: instance and epoch, a well-formed bitmap of exactly q signers, and
+// the aggregate over the vote preimage.
+fn verify_qc(m: &Machine, c: &Certificate) -> bool {
+    if !same_epoch(c.subject.context, m.committee.context) || !bitmap_ok(&c, n_of(&m)) {
+        return false;
+    }
+    let mask = signer_mask(&c);
+    if popcount(mask) != q_of(&m) {
+        return false;
+    }
+    if m.settings.scheme == Scheme::Bls {
+        if !m.has_roster {
+            return false;
+        }
+        if c.subject.kind == VoteKind::Prepare {
+            return qc_wire::verify_prepare_admitted(
+                &c,
+                c.subject.context,
+                c.subject.view,
+                &m.roster,
+                &c.block_hash,
+                &c.execution_result,
+            );
+        }
+        return qc_wire::verify_commit_admitted(
+            &c,
+            c.subject.context,
+            &m.roster,
+            &c.block_hash,
+            &c.execution_result,
+        );
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(
+        c.subject.kind,
+        c.subject.context,
+        c.subject.view,
+        &c.block_hash,
+        &c.execution_result,
+        &mut pre,
+    );
+    let mut sum = [0u8; 96];
+    let n = n_of(&m);
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        if bit(mask, s as u32) {
+            let key = key_of(&m, s as u32);
+            let share = round_crypto::fake_sig(&key, m.committee.key_len, &pre, len);
+            sum = round_crypto::add_signature(&sum, &share);
+        }
+        s += 1;
+    }
+    eq96(&sum, &c.signature)
+}
+
+// Verifier::verify_tc_inner: exactly q ordered entries, hq ≤ view, the high PrepareQC that
+// of the maximal signed hq, and the aggregate over each entry's timeout preimage.
+fn verify_tc(m: &Machine, tc: &TimeoutCertificate) -> bool {
+    if !same_epoch(tc.context, m.committee.context) || tc.count != q_of(&m) || tc.count > 31 {
+        return false;
+    }
+    let n = n_of(&m);
+    let mut has_max = false;
+    let mut max: u64 = 0;
+    let mut i: usize = 0;
+    while i < tc.count
+        decreases tc.count - i
+    {
+        if (tc.seats[i] as usize) >= n || (i > 0 && tc.seats[i] <= tc.seats[i - 1]) {
+            return false;
+        }
+        if tc.has_hq[i] {
+            if tc.hq[i] > tc.view {
+                return false;
+            }
+            if !has_max || tc.hq[i] > max {
+                max = tc.hq[i];
+            }
+            has_max = true;
+        }
+        i += 1;
+    }
+    if has_max != tc.has_high {
+        return false;
+    }
+    if tc.has_high {
+        let q = tc.high;
+        if q.subject.kind != VoteKind::Prepare
+            || !same_epoch(q.subject.context, tc.context)
+            || q.subject.context.height != tc.context.height
+            || q.subject.view != max
+            || !verify_qc(&m, &q) {
+            return false;
+        }
+    }
+    if m.settings.scheme == Scheme::Bls {
+        let mut frame = [0u8; 2048];
+        let encoded = qc_wire::encode_timeout_certificate(&tc, &mut frame);
+        let used = match encoded {
+            Some(v) => v,
+            None => {
+                return false;
+            }
+        };
+        let mut keys = [0u8; 1554];
+        let key_bytes = bls_keys(&m, &mut keys);
+        let checked = qc_wire::verify_timeout_frame(
+            &frame,
+            used,
+            tc.context,
+            tc.view,
+            &keys,
+            key_bytes,
+        );
+        return match checked {
+            Some(_) => true,
+            None => false,
+        };
+    }
+    let mut sum = [0u8; 96];
+    i = 0;
+    while i < tc.count
+        decreases tc.count - i
+    {
+        let mut pre = [0u8; 192];
+        let len = round_crypto::timeout_preimage(
+            tc.context,
+            tc.view,
+            tc.has_hq[i],
+            tc.hq[i],
+            &mut pre,
+        );
+        let key = key_of(&m, tc.seats[i]);
+        let share = round_crypto::fake_sig(&key, m.committee.key_len, &pre, len);
+        sum = round_crypto::add_signature(&sum, &share);
+        i += 1;
+    }
+    eq96(&sum, &tc.signature)
+}
+
+// Verifier::verify_timeout_signature: the carried PrepareQC's kind, round and hq ≤ view, then
+// the signature (Rust verifies the carried QC separately unless it is the held lock; the
+// BLS path checks both at once through qc_wire).
+fn verify_timeout_signature(m: &Machine, t: &TimeoutVote) -> bool {
+    if !same_epoch(t.context, m.committee.context) || (t.signer as usize) >= n_of(&m) {
+        return false;
+    }
+    if t.has_high {
+        let q = t.high;
+        if q.subject.kind != VoteKind::Prepare
+            || !same_epoch(q.subject.context, t.context)
+            || q.subject.context.height != t.context.height
+            || q.subject.view > t.view {
+            return false;
+        }
+    }
+    if m.settings.scheme == Scheme::Bls {
+        return m.has_roster && qc_wire::verify_timeout_vote(&t, &m.roster) == TimeoutCheck::Valid;
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::timeout_preimage(
+        t.context,
+        t.view,
+        t.has_high,
+        t.high.subject.view,
+        &mut pre,
+    );
+    sim_verify(&m, t.signer, &pre, len, &t.signature)
+}
+
+fn verify_proposal(
+    m: &Machine,
+    seat: u32,
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    attach: &[u8; 32],
+    sig: &[u8; 96],
+) -> bool {
+    if (seat as usize) >= n_of(&m) {
+        return false;
+    }
+    if m.settings.scheme == Scheme::Bls {
+        let key = key_of(&m, seat);
+        return qc_wire::verify_origin_share(ctx, view, &block, &key, &sig, &attach);
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::proposal_preimage(ctx, view, &block, &attach, &mut pre);
+    sim_verify(&m, seat, &pre, len, &sig)
+}
+
+fn same_cert(a: &Certificate, b: &Certificate) -> bool {
+    a.subject.kind == b.subject.kind
+        && a.subject.view == b.subject.view
+        && a.subject.context.height == b.subject.context.height
+        && same_epoch(a.subject.context, b.subject.context)
+        && a.block_hash == b.block_hash
+        && a.execution_result == b.execution_result
+        && signer_mask(&a) == signer_mask(&b)
+        && a.bitmap_bytes == b.bitmap_bytes
+        && eq96(&a.signature, &b.signature)
+}
+
+// ---- effects ------------------------------------------------------------------------------
+
+fn kind_code(kind: OutputKind) -> u8 {
+    match kind {
+        OutputKind::Persist => 0,
+        OutputKind::Send => 1,
+        OutputKind::Broadcast => 2,
+        OutputKind::Execute => 3,
+        OutputKind::Build => 4,
+        OutputKind::Publish => 5,
+        OutputKind::Commit => 6,
+        OutputKind::Fetch => 7,
+        OutputKind::Defect => 8,
+        OutputKind::Rejected => 9,
+    }
+}
+
+fn code_kind(code: u8) -> OutputKind {
+    if code == 0 {
+        return OutputKind::Persist;
+    }
+    if code == 1 {
+        return OutputKind::Send;
+    }
+    if code == 2 {
+        return OutputKind::Broadcast;
+    }
+    if code == 3 {
+        return OutputKind::Execute;
+    }
+    if code == 4 {
+        return OutputKind::Build;
+    }
+    if code == 5 {
+        return OutputKind::Publish;
+    }
+    if code == 6 {
+        return OutputKind::Commit;
+    }
+    if code == 7 {
+        return OutputKind::Fetch;
+    }
+    if code == 8 {
+        return OutputKind::Defect;
+    }
+    OutputKind::Rejected
+}
+
+fn push_output(
+    fx: &mut Effects,
+    kind: OutputKind,
+    height: u64,
+    view: u64,
+    block: &[u8; 32],
+    value: &[u8; 32],
+    index: usize,
+    r: Recipients,
+) {
+    if fx.output_count >= 32 {
+        fx.overflow = true;
+        return;
+    }
+    let i = fx.output_count;
+    fx.out_kind[i] = kind_code(kind);
+    fx.out_height[i] = height;
+    fx.out_view[i] = view;
+    write32(&mut fx.out_block, i * 32, &block);
+    write32(&mut fx.out_value, i * 32, &value);
+    fx.out_index[i] = index;
+    let mut j: usize = 0;
+    while j < 31
+        decreases 31 - j
+    {
+        fx.out_to[i * 31 + j] = r.to[j];
+        j += 1;
+    }
+    fx.out_count[i] = r.count;
+    fx.output_count += 1;
+}
+
+fn nobody() -> Recipients {
+    Recipients { to: [0u8; 31], count: 0 }
+}
+
+fn note(
+    fx: &mut Effects,
+    kind: OutputKind,
+    height: u64,
+    view: u64,
+    block: &[u8; 32],
+    value: &[u8; 32],
+) {
+    push_output(&mut fx, kind, height, view, &block, &value, 0, nobody());
+}
+
+// The frame's index, or 12 when it does not fit.
+fn push_frame(fx: &mut Effects, buf: &[u8; 2048], len: usize) -> usize {
+    if fx.frame_count >= 12 || len == 0 || len > 2048 {
+        fx.overflow = true;
+        return 12;
+    }
+    let idx = fx.frame_count;
+    let mut i: usize = 0;
+    while i < len
+        decreases len - i
+    {
+        fx.frames[idx * 2048 + i] = buf[i];
+        i += 1;
+    }
+    fx.frame_len[idx] = len;
+    fx.frame_count += 1;
+    idx
+}
+
+fn persist(m: &mut Machine, fx: &mut Effects) {
+    if !m.has_safety {
+        return;
+    }
+    m.safety.has_lock = m.has_high_pqc;
+    m.safety.lock = m.high_pqc;
+    m.safety.has_high_tc = m.has_high_tc;
+    m.safety.high_tc = m.high_tc;
+    let idx = fx.record_count;
+    if idx == 0 {
+        fx.record0 = m.safety;
+    } else if idx == 1 {
+        fx.record1 = m.safety;
+    } else if idx == 2 {
+        fx.record2 = m.safety;
+    } else if idx == 3 {
+        fx.record3 = m.safety;
+    } else {
+        fx.overflow = true;
+        return;
+    }
+    fx.record_count += 1;
+    let zero = [0u8; 32];
+    push_output(&mut fx, OutputKind::Persist, m.height, m.view, &zero, &zero, idx, nobody());
+}
+
+fn send_frame(m: &Machine, fx: &mut Effects, seat: u32, buf: &[u8; 2048], len: usize) {
+    if seat == own(&m) || (seat as usize) >= n_of(&m) || len == 0 {
+        return;
+    }
+    let idx = push_frame(&mut fx, &buf, len);
+    if idx >= 12 {
+        return;
+    }
+    let mut r = nobody();
+    r.to[0] = (seat & 255) as u8;
+    r.count = 1;
+    let zero = [0u8; 32];
+    push_output(&mut fx, OutputKind::Send, m.height, m.view, &zero, &zero, idx, r);
+}
+
+fn broadcast_frame(m: &Machine, fx: &mut Effects, r: Recipients, buf: &[u8; 2048], len: usize) {
+    if r.count == 0 || len == 0 {
+        return;
+    }
+    let idx = push_frame(&mut fx, &buf, len);
+    if idx >= 12 {
+        return;
+    }
+    let zero = [0u8; 32];
+    push_output(&mut fx, OutputKind::Broadcast, m.height, m.view, &zero, &zero, idx, r);
+}
+
+fn vote_bytes(x: &SignedVote, buf: &mut [u8; 2048]) -> usize {
+    let r = qc_wire::encode_wire_vote(&x, &mut buf);
+    match r {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn qc_bytes(c: &Certificate, buf: &mut [u8; 2048]) -> usize {
+    let r = qc_wire::encode_wire_qc(&c, &mut buf);
+    match r {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn timeout_bytes(t: &TimeoutVote, buf: &mut [u8; 2048]) -> usize {
+    let r = qc_wire::encode_wire_timeout(&t, &mut buf);
+    match r {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn tc_bytes(tc: &TimeoutCertificate, buf: &mut [u8; 2048]) -> usize {
+    let r = qc_wire::encode_wire_tc(&tc, &mut buf);
+    match r {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn send_qc(m: &Machine, fx: &mut Effects, seat: u32, c: &Certificate) {
+    let mut buf = [0u8; 2048];
+    let len = qc_bytes(&c, &mut buf);
+    send_frame(&m, &mut fx, seat, &buf, len);
+}
+
+fn broadcast_qc(m: &Machine, fx: &mut Effects, r: Recipients, c: &Certificate) {
+    let mut buf = [0u8; 2048];
+    let len = qc_bytes(&c, &mut buf);
+    broadcast_frame(&m, &mut fx, r, &buf, len);
+}
+
+// ---- vote pools ---------------------------------------------------------------------------
+
+fn pool_index(kind: VoteKind, view: u64, seat: u32) -> usize {
+    let r = (view % 3) as usize;
+    let k: usize = if kind == VoteKind::Prepare { 0 } else { 1 };
+    (r * 2 + k) * 31 + ((seat as usize) % 31)
+}
+
+fn pool_has(m: &Machine, kind: VoteKind, view: u64, seat: u32) -> bool {
+    let i = pool_index(kind, view, seat);
+    m.pool_on[i] && m.pool_view[i] == view
+}
+
+fn pool_put(m: &mut Machine, x: &SignedVote) {
+    let i = pool_index(x.subject.kind, x.subject.view, x.signer);
+    m.pool_on[i] = true;
+    m.pool_view[i] = x.subject.view;
+    write32(&mut m.pool_block, i * 32, &x.block_hash);
+    write32(&mut m.pool_value, i * 32, &x.execution_result);
+    write96(&mut m.pool_sig, i * 96, &x.signature);
+}
+
+fn pool_retain(m: &mut Machine, lo: u64, hi: u64) {
+    let mut i: usize = 0;
+    while i < 186
+        decreases 186 - i
+    {
+        let v = m.pool_view[i];
+        if m.pool_on[i] && (v < lo || v > hi) {
+            m.pool_on[i] = false;
+        }
+        i += 1;
+    }
+}
+
+fn signers_in_view(m: &Machine, view: u64, except: u32) -> usize {
+    let n = n_of(&m);
+    let mut count: usize = 0;
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        let seat = s as u32;
+        if seat != except
+            && (pool_has(&m, VoteKind::Prepare, view, seat)
+                || pool_has(&m, VoteKind::Commit, view, seat)) {
+            count += 1;
+        }
+        s += 1;
+    }
+    count
+}
+
+fn answered_insert(m: &mut Machine, view: u64, seat: u32) -> bool {
+    let r = (view % 3) as usize;
+    if !m.answered_on[r] || m.answered_view[r] != view {
+        m.answered_on[r] = true;
+        m.answered_view[r] = view;
+        m.answered_mask[r] = 0;
+    }
+    if bit(m.answered_mask[r], seat) {
+        return false;
+    }
+    m.answered_mask[r] |= seat_bit(seat);
+    true
+}
+
+fn answered_retain(m: &mut Machine, lo: u64) {
+    let mut r: usize = 0;
+    while r < 3
+        decreases 3 - r
+    {
+        if m.answered_on[r] && m.answered_view[r] < lo {
+            m.answered_on[r] = false;
+        }
+        r += 1;
+    }
+}
+
+// ---- timeout votes --------------------------------------------------------------------------
+
+fn timeout_get(m: &Machine, s: usize) -> TimeoutVote {
+    let ctx = ctx_at(&m, m.height);
+    let mut high = blank_cert();
+    if m.to_has_high[s] {
+        high.subject = sumeragi::Qc {
+            kind: VoteKind::Prepare,
+            context: ctx,
+            view: m.to_high_view[s],
+        };
+        high.block_hash = read32(&m.to_high_block, s * 32);
+        high.execution_result = read32(&m.to_high_value, s * 32);
+        let mut b: usize = 0;
+        while b < 4
+            decreases 4 - b
+        {
+            high.bitmap[b] = m.to_high_bitmap[s * 4 + b];
+            b += 1;
+        }
+        high.bitmap_bytes = m.to_high_bits[s];
+        high.signature = read96(&m.to_high_sig, s * 96);
+    }
+    TimeoutVote {
+        context: ctx,
+        view: m.to_view[s],
+        has_high: m.to_has_high[s],
+        high: high,
+        signer: s as u32,
+        signature: read96(&m.to_sig, s * 96),
+    }
+}
+
+fn timeout_put(m: &mut Machine, t: &TimeoutVote) {
+    let s = (t.signer as usize) % 31;
+    m.to_on[s] = true;
+    m.to_view[s] = t.view;
+    write96(&mut m.to_sig, s * 96, &t.signature);
+    m.to_has_high[s] = t.has_high;
+    m.to_high_view[s] = t.high.subject.view;
+    write32(&mut m.to_high_block, s * 32, &t.high.block_hash);
+    write32(&mut m.to_high_value, s * 32, &t.high.execution_result);
+    let mut b: usize = 0;
+    while b < 4
+        decreases 4 - b
+    {
+        m.to_high_bitmap[s * 4 + b] = t.high.bitmap[b];
+        b += 1;
+    }
+    m.to_high_bits[s] = t.high.bitmap_bytes;
+    write96(&mut m.to_high_sig, s * 96, &t.high.signature);
+}
+
+// ---- executions and bodies ------------------------------------------------------------------
+
+fn exec_find(m: &Machine, block: &[u8; 32]) -> usize {
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        if m.ex_on[i] && read32(&m.ex_block, i * 32) == block {
+            return i;
+        }
+        i += 1;
+    }
+    4
+}
+
+fn exec_value(m: &Machine, i: usize) -> [u8; 32] {
+    read32(&m.ex_value, i * 32)
+}
+
+fn exec_start(m: &mut Machine, block: &[u8; 32], attempt: u32) {
+    let mut at = exec_find(&m, &block);
+    if at == 4 {
+        let mut i: usize = 0;
+        while i < 4
+            decreases 4 - i
+        {
+            if at == 4 && !m.ex_on[i] {
+                at = i;
+            }
+            i += 1;
+        }
+    }
+    if at == 4 {
+        at = 0;
+    }
+    let zero = [0u8; 32];
+    m.ex_on[at] = true;
+    write32(&mut m.ex_block, at * 32, &block);
+    m.ex_state[at] = 0;
+    m.ex_since[at] = m.now;
+    m.ex_at[at] = 0;
+    m.ex_attempt[at] = attempt;
+    write32(&mut m.ex_value, at * 32, &zero);
+}
+
+// discard_exec(keep): every dropped Pending execution counts for the start level first.
+fn discard_exec(m: &mut Machine, keep_a: bool, a: &[u8; 32], keep_b: bool, b: &[u8; 32]) {
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        let block = read32(&m.ex_block, i * 32);
+        if m.ex_on[i] && !(keep_a && block == a) && !(keep_b && block == b) {
+            if m.ex_state[i] == 0 {
+                let elapsed = sat_sub(m.now, m.ex_since[i]);
+                pacemaker::record_exec(&mut m.pm, elapsed);
+            }
+            m.ex_on[i] = false;
+        }
+        i += 1;
+    }
+}
+
+fn set_find(set: &[u8; 256], on: &[bool; 8], block: &[u8; 32]) -> usize {
+    let mut s: usize = 0;
+    while s < 8
+        decreases 8 - s
+    {
+        if on[s] && read32(&set, s * 32) == block {
+            return s;
+        }
+        s += 1;
+    }
+    8
+}
+
+fn set_add(set: &mut [u8; 256], on: &mut [bool; 8], block: &[u8; 32]) {
+    if set_find(&set, &on, &block) < 8 {
+        return;
+    }
+    let mut at: usize = 8;
+    let mut s: usize = 0;
+    while s < 8
+        decreases 8 - s
+    {
+        if at == 8 && !on[s] {
+            at = s;
+        }
+        s += 1;
+    }
+    if at == 8 {
+        at = 0;
+    }
+    write32(&mut set, at * 32, &block);
+    on[at] = true;
+}
+
+fn body_held(m: &Machine, block: &[u8; 32]) -> bool {
+    set_find(&m.bodies, &m.body_on, &block) < 8
+}
+
+fn put_body(m: &mut Machine, block: &[u8; 32]) {
+    let mut set = m.bodies;
+    let mut on = m.body_on;
+    set_add(&mut set, &mut on, &block);
+    m.bodies = set;
+    m.body_on = on;
+    let w = set_find(&m.wants, &m.want_on, &block);
+    if w < 8 {
+        m.want_on[w] = false;
+    }
+}
+
+fn wanted(m: &Machine, block: &[u8; 32]) -> bool {
+    set_find(&m.wants, &m.want_on, &block) < 8
+}
+
+fn want(m: &mut Machine, fx: &mut Effects, block: &[u8; 32]) {
+    if body_held(&m, &block) || wanted(&m, &block) {
+        return;
+    }
+    let mut set = m.wants;
+    let mut on = m.want_on;
+    set_add(&mut set, &mut on, &block);
+    m.wants = set;
+    m.want_on = on;
+    let zero = [0u8; 32];
+    note(&mut fx, OutputKind::Fetch, m.height, m.view, &block, &zero);
+}
+
+fn note_seen(m: &mut Machine, block: &[u8; 32], mask: u32, listed: u32) {
+    let mut at: usize = 8;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if m.seen_on[i] && read32(&m.seen_block, i * 32) == block {
+            return;
+        }
+        if at == 8 && !m.seen_on[i] {
+            at = i;
+        }
+        i += 1;
+    }
+    if at == 8 {
+        at = 0;
+    }
+    m.seen_on[at] = true;
+    write32(&mut m.seen_block, at * 32, &block);
+    m.seen_mask[at] = mask;
+    m.seen_listed[at] = listed;
+}
+
+// Keep the two latest heights at which each seat was a skipped leader of an evidence header:
+// the latest one inside the window [h − 1 − W, h − 2] of the next height is one of them.
+fn record_skips(m: &mut Machine, height: u64, mask: u32) {
+    let n = n_of(&m);
+    let mut seat: usize = 0;
+    while seat < n
+        decreases n - seat
+    {
+        if bit(mask, seat as u32) && m.skip_last[seat] != height && m.skip_prev[seat] != height {
+            if height > m.skip_last[seat] {
+                m.skip_prev[seat] = m.skip_last[seat];
+                m.skip_last[seat] = height;
+            } else if height > m.skip_prev[seat] {
+                m.skip_prev[seat] = height;
+            }
+        }
+        seat += 1;
+    }
+}
+
+// A header from the block store: demotion evidence iff it names at most f skipped leaders.
+fn remember_header(m: &mut Machine, height: u64, mask: u32, listed: u32) {
+    if height <= m.settings.genesis || listed > f_of(&m) as u32 {
+        return;
+    }
+    record_skips(&mut m, height, mask);
+}
+
+// A committed header is demotion evidence iff it names at most f skipped leaders.
+fn remember_commit(m: &mut Machine, height: u64, block: &[u8; 32]) {
+    let f = f_of(&m) as u32;
+    let mut i: usize = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        if m.seen_on[i] && read32(&m.seen_block, i * 32) == block && m.seen_listed[i] <= f {
+            let mask = m.seen_mask[i];
+            record_skips(&mut m, height, mask);
+            return;
+        }
+        i += 1;
+    }
+}
+
+// ---- tasks, continuations and the run loop -----------------------------------------------
+
+fn t_propose() -> u8 {
+    1
+}
+
+fn t_propose_block() -> u8 {
+    2
+}
+
+fn t_send_proposal() -> u8 {
+    3
+}
+
+fn t_finish_proposal() -> u8 {
+    4
+}
+
+fn t_accept_proposal() -> u8 {
+    5
+}
+
+fn t_maybe_execute() -> u8 {
+    6
+}
+
+fn t_on_outcome() -> u8 {
+    7
+}
+
+fn t_try_prepare() -> u8 {
+    8
+}
+
+fn t_cast_vote() -> u8 {
+    9
+}
+
+fn t_vote_signed() -> u8 {
+    10
+}
+
+fn t_pool_insert() -> u8 {
+    11
+}
+
+fn t_try_form_qc() -> u8 {
+    12
+}
+
+fn t_on_qc() -> u8 {
+    13
+}
+
+fn t_try_commit() -> u8 {
+    14
+}
+
+fn t_raise_stage() -> u8 {
+    15
+}
+
+fn t_sign_timeout() -> u8 {
+    16
+}
+
+fn t_timeout_signed() -> u8 {
+    17
+}
+
+fn t_timeout_insert() -> u8 {
+    18
+}
+
+fn t_join() -> u8 {
+    19
+}
+
+fn t_try_form_tc() -> u8 {
+    20
+}
+
+fn t_on_verified_tc() -> u8 {
+    21
+}
+
+fn t_commit_height() -> u8 {
+    22
+}
+
+fn t_enter_height() -> u8 {
+    23
+}
+
+fn s_pool_form() -> u8 {
+    1
+}
+
+fn s_commit() -> u8 {
+    2
+}
+
+fn s_join() -> u8 {
+    3
+}
+
+fn s_timeout_insert() -> u8 {
+    4
+}
+
+fn s_tick() -> u8 {
+    5
+}
+
+fn s_rebroadcast() -> u8 {
+    6
+}
+
+fn s_restore() -> u8 {
+    7
+}
+
+fn s_status() -> u8 {
+    8
+}
+
+fn s_body() -> u8 {
+    9
+}
+
+fn s_proposal() -> u8 {
+    10
+}
+
+fn task(code: u8) -> Task {
+    Task {
+        code: code,
+        a: 0,
+        b: 0,
+        flag: false,
+        kind: VoteKind::Prepare,
+        block: [0u8; 32],
+        value: [0u8; 32],
+        sig: [0u8; 96],
+        vote: blank_vote(),
+        cert: blank_cert(),
+        tc: blank_tc(),
+        timeout: blank_timeout(),
+    }
+}
+
+fn go(m: &mut Machine, t: Task) {
+    if m.has_next {
+        m.guard_refusals += 1;
+    }
+    m.next = t;
+    m.has_next = true;
+}
+
+fn go_code(m: &mut Machine, code: u8) {
+    go(&mut m, task(code));
+}
+
+fn go_view(m: &mut Machine, code: u8, a: u64) {
+    let mut t = task(code);
+    t.a = a;
+    go(&mut m, t);
+}
+
+fn go_block(m: &mut Machine, code: u8, block: &[u8; 32], flag: bool) {
+    let mut t = task(code);
+    t.block = block;
+    t.flag = flag;
+    go(&mut m, t);
+}
+
+fn go_cert(m: &mut Machine, code: u8, c: &Certificate, via: u64) {
+    let mut t = task(code);
+    t.cert = c;
+    t.b = via;
+    go(&mut m, t);
+}
+
+fn go_timeout(m: &mut Machine, code: u8, v: &TimeoutVote) {
+    let mut t = task(code);
+    t.timeout = v;
+    go(&mut m, t);
+}
+
+fn go_value(
+    m: &mut Machine,
+    code: u8,
+    kind: VoteKind,
+    view: u64,
+    block: &[u8; 32],
+    value: &[u8; 32],
+) {
+    let mut t = task(code);
+    t.kind = kind;
+    t.a = view;
+    t.block = block;
+    t.value = value;
+    go(&mut m, t);
+}
+
+fn cont(step: u8, h0: u64, phase: u32) -> Frame {
+    Frame {
+        step: step,
+        h0: h0,
+        phase: phase,
+        kind: VoteKind::Prepare,
+        view: 0,
+        block: [0u8; 32],
+        value: [0u8; 32],
+    }
+}
+
+fn frame_store(m: &mut Machine, i: usize, f: &Frame) {
+    m.fr_step[i] = f.step;
+    m.fr_h0[i] = f.h0;
+    m.fr_phase[i] = f.phase;
+    m.fr_kind[i] = if f.kind == VoteKind::Prepare { 0 } else { 1 };
+    m.fr_view[i] = f.view;
+    write32(&mut m.fr_block, i * 32, &f.block);
+    write32(&mut m.fr_value, i * 32, &f.value);
+}
+
+fn frame_load(m: &Machine, i: usize) -> Frame {
+    Frame {
+        step: m.fr_step[i],
+        h0: m.fr_h0[i],
+        phase: m.fr_phase[i],
+        kind: if m.fr_kind[i] == 0 { VoteKind::Prepare } else { VoteKind::Commit },
+        view: m.fr_view[i],
+        block: read32(&m.fr_block, i * 32),
+        value: read32(&m.fr_value, i * 32),
+    }
+}
+
+// Push the continuation of the current handler; it runs once the next task (and everything
+// that task starts) has finished.
+fn push(m: &mut Machine, f: Frame) {
+    let at = m.frame_len;
+    if at < 32 {
+        frame_store(&mut m, at, &f);
+        m.frame_len = at + 1;
+    } else {
+        m.guard_refusals += 1;
+    }
+}
+
+fn push_step(m: &mut Machine, step: u8, h0: u64, phase: u32) {
+    push(&mut m, cont(step, h0, phase));
+}
+
+fn request(
+    m: &mut Machine,
+    fx: &mut Effects,
+    kind: SignKind,
+    view: u64,
+    block: &[u8; 32],
+    value: &[u8; 32],
+    has_hq: bool,
+    hq: u64,
+    pre: &[u8; 192],
+    len: usize,
+) {
+    let r = SignRequest {
+        kind: kind,
+        height: m.height,
+        view: view,
+        block: block,
+        value: value,
+        has_hq: has_hq,
+        hq: hq,
+        attested: attested_set(&m),
+        preimage: pre,
+        len: len,
+    };
+    m.pending.on = true;
+    m.pending.request = r;
+    m.pending.restore = false;
+    fx.has_sign = true;
+    fx.sign = r;
+}
+
+// The verified round_core reducer must agree with every signing step (SR2–SR10, SR25).
+fn shadow(m: &Machine) -> round_core::Round {
+    let rec = m.safety;
+    let lock = round_core::Value {
+        view: m.high_pqc.subject.view,
+        block: m.high_pqc.block_hash,
+        outcome: m.high_pqc.execution_result,
+    };
+    let durable = round_core::Durable {
+        height: m.height,
+        has_prepare: rec.has_prepare,
+        prepare: round_core::Value {
+            view: rec.prepare_view,
+            block: rec.prepare_block,
+            outcome: rec.prepare_result,
+        },
+        has_lock: m.has_high_pqc,
+        lock: lock,
+        has_timeout: rec.has_timeout,
+        timeout_view: rec.timeout_view,
+        timeout_has_hq: rec.has_timeout_high,
+        timeout_hq: rec.timeout_high.subject.view,
+        has_tc: m.has_high_tc,
+        tc_view: m.high_tc.view,
+    };
+    round_core::Round {
+        height: m.height,
+        view: m.view,
+        signed_prepare: m.mine_prepare.on,
+        signed_commit: m.mine_commit.on,
+        has_lock: m.has_high_pqc,
+        lock: lock,
+        has_timeout: m.has_timeout_view,
+        timeout_view: m.timeout_view,
+        signed_timeout: m.has_mine_timeout && m.mine_timeout.view == m.timeout_view,
+        record: durable,
+    }
+}
+
+fn guard_prepare(m: &mut Machine, block: &[u8; 32], outcome: &[u8; 32]) -> bool {
+    let mut r = shadow(&m);
+    let p = round_core::Value { view: m.view, block: block, outcome: outcome };
+    let h = m.held;
+    let j = round_core::Justify {
+        has_tc: m.view > 0,
+        tc_height: m.height,
+        tc_view: sat_sub(m.view, 1),
+        verified: true,
+        has_high: h.has_expected,
+        high: round_core::Value { view: sat_sub(m.view, 1), block: h.block, outcome: h.expected },
+    };
+    let out = round_core::prepare(&mut r, &p, &j, true);
+    if out.sign == Sign::Prepare && out.vote.block == block && out.vote.outcome == outcome {
+        return true;
+    }
+    m.guard_refusals += 1;
+    false
+}
+
+fn guard_commit(m: &mut Machine) -> bool {
+    let mut r = shadow(&m);
+    let out = round_core::try_commit(&mut r, true);
+    if out.sign == Sign::Commit && out.vote.block == m.high_pqc.block_hash {
+        return true;
+    }
+    m.guard_refusals += 1;
+    false
+}
+
+fn guard_timeout(m: &mut Machine, w: u64, has_hq: bool, hq: u64) -> bool {
+    let mut r = shadow(&m);
+    let out = round_core::time_out(&mut r, w);
+    if out.sign == Sign::Timeout
+        && out.vote.view == w
+        && out.timeout_has_hq == has_hq
+        && (!has_hq || out.timeout_hq == hq) {
+        return true;
+    }
+    m.guard_refusals += 1;
+    false
+}
+
+// ---- view changes and proposing (timeout.rs advance_to, propose.rs) ---------------------
+
+fn has_pqc_of_view(m: &Machine) -> bool {
+    m.has_high_pqc && m.high_pqc.subject.view == m.view
+}
+
+fn reset_view(m: &mut Machine) {
+    m.t_enter = m.now;
+    m.has_t_prop = false;
+    m.has_t_body = false;
+    m.stage = m.hint;
+    m.has_t_ready = false;
+    m.has_t_pqc = false;
+    m.has_t_lastvote = false;
+    m.retx_on[0] = false;
+    m.retx_on[1] = false;
+    m.build = 0;
+    m.repropose = false;
+    m.has_resend = false;
+}
+
+// advance_to without its proposing tail: enter view `w` above the current one.
+fn enter_view(m: &mut Machine, w: u64) -> bool {
+    if w <= m.view || m.awaiting {
+        return false;
+    }
+    m.view = w;
+    reset_view(&mut m);
+    m.held.on = false;
+    m.late_entry = false;
+    m.mine_prepare.on = false;
+    m.mine_commit.on = false;
+    m.mine_proposal = false;
+    let lo = sat_sub(w, 1);
+    answered_retain(&mut m, lo);
+    pool_retain(&mut m, lo, sat_add(w, 1));
+    m.order = order_of(&m, w);
+    let a = m.high_pqc.block_hash;
+    let b = m.high_tc.high.block_hash;
+    let keep_b = m.has_high_tc && m.high_tc.has_high;
+    let keep_a = m.has_high_pqc;
+    discard_exec(&mut m, keep_a, &a, keep_b, &b);
+    true
+}
+
+fn leader_eligible(m: &Machine) -> bool {
+    if !signer(&m) || leader_at(&m, m.view) != own(&m) {
+        return false;
+    }
+    if m.has_timeout_view && m.timeout_view >= m.view {
+        return false;
+    }
+    !(m.safety.has_proposal && m.safety.proposal_view >= m.view)
+}
+
+fn tc_justifies_view(m: &Machine) -> bool {
+    m.has_high_tc && m.high_tc.view != max64() && m.high_tc.view + 1 == m.view
+}
+
+fn do_propose(m: &mut Machine, fx: &mut Effects) {
+    if !leader_eligible(&m) {
+        return;
+    }
+    if m.view == 0 {
+        m.build = 1;
+        m.build_at = pacemaker::propose_time(&m.pm, m.t_enter, m.settings.chain.block_time);
+        return;
+    }
+    if !tc_justifies_view(&m) {
+        return;
+    }
+    if m.high_tc.has_high {
+        let block = m.high_tc.high.block_hash;
+        if body_held(&m, &block) {
+            go_block(&mut m, t_propose_block(), &block, true);
+            return;
+        }
+        m.repropose = true;
+        want(&mut m, &mut fx, &block);
+        return;
+    }
+    request_build(&mut m, &mut fx);
+}
+
+fn request_build(m: &mut Machine, fx: &mut Effects) {
+    if !leader_eligible(&m) {
+        m.build = 0;
+        return;
+    }
+    let tc = m.high_tc;
+    let rule = fresh_rule(&m, m.view, m.view > 0, &tc);
+    let zero = [0u8; 32];
+    let r = Recipients { to: rule.seats, count: rule.count };
+    push_output(&mut fx, OutputKind::Build, m.height, m.view, &zero, &zero, 0, r);
+    m.build = 2;
+    m.build_at = sat_add(m.now, m.settings.local.build_timeout);
+}
+
+fn build_tick(m: &mut Machine, fx: &mut Effects) {
+    if m.build == 1 && m.now >= m.build_at {
+        request_build(&mut m, &mut fx);
+    } else if m.build == 2 && m.now >= m.build_at {
+        m.build = 3;
+        m.build_at = sat_add(m.now, m.settings.chain.payload_retry_interval);
+    } else if m.build == 3 && m.now >= m.build_at {
+        request_build(&mut m, &mut fx);
+    }
+}
+
+fn same_justify(m: &Machine, has: bool, tc: &TimeoutCertificate) -> bool {
+    let r = m.safety;
+    if r.has_justify != has {
+        return false;
+    }
+    if !has {
+        return true;
+    }
+    round_crypto::tc_digest(m.settings.scheme, &r.justify)
+        == round_crypto::tc_digest(m.settings.scheme, &tc)
+}
+
+fn do_propose_block(m: &mut Machine, fx: &mut Effects, block: &[u8; 32], justified: bool) {
+    if !leader_eligible(&m) {
+        return;
+    }
+    m.build = 0;
+    m.repropose = false;
+    put_body(&mut m, &block);
+    let has_justify = justified && m.has_high_tc;
+    let justify = m.high_tc;
+    if m.has_safety {
+        let r = m.safety;
+        let same = r.has_proposal
+            && r.proposal_view == m.view
+            && r.proposal_block == block
+            && same_justify(&m, has_justify, &justify);
+        if !same {
+            m.safety.has_proposal_signature = false;
+        }
+        m.safety.has_proposal = true;
+        m.safety.proposal_view = m.view;
+        m.safety.proposal_block = block;
+        m.safety.has_justify = has_justify;
+        m.safety.justify = if has_justify { justify } else { blank_tc() };
+    }
+    persist(&mut m, &mut fx);
+    go_code(&mut m, t_send_proposal());
+}
+
+fn proposal_attach(m: &Machine) -> [u8; 32] {
+    let r = m.safety;
+    round_crypto::attachment_digest(
+        m.settings.scheme,
+        r.has_justify,
+        &r.justify,
+        r.has_parent,
+        &r.parent,
+    )
+}
+
+// send_proposal: the retained signature of the recorded proposal, or a fresh one.
+fn do_send_proposal(m: &mut Machine, fx: &mut Effects) {
+    if !m.has_safety || !m.safety.has_proposal || m.safety.proposal_view != m.view {
+        return;
+    }
+    let block = m.safety.proposal_block;
+    let attach = proposal_attach(&m);
+    if m.safety.has_proposal_signature {
+        let mut t = task(t_finish_proposal());
+        t.sig = m.safety.proposal_signature;
+        t.flag = false;
+        go(&mut m, t);
+        return;
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::proposal_preimage(
+        ctx_at(&m, m.height),
+        m.view,
+        &block,
+        &attach,
+        &mut pre,
+    );
+    let view = m.view;
+    request(&mut m, &mut fx, SignKind::Proposal, view, &block, &attach, false, 0, &pre, len);
+}
+
+fn do_finish_proposal(m: &mut Machine, fx: &mut Effects, sig: &[u8; 96], fresh: bool) {
+    if fresh {
+        m.safety.has_proposal_signature = true;
+        m.safety.proposal_signature = sig;
+        persist(&mut m, &mut fx);
+    }
+    m.has_resend = false;
+    let r = m.safety;
+    let attach = proposal_attach(&m);
+    fx.publish_signature = sig;
+    fx.publish_has_justify = r.has_justify;
+    fx.publish_justify = r.justify;
+    fx.publish_has_parent = r.has_parent;
+    fx.publish_parent = r.parent;
+    note(&mut fx, OutputKind::Publish, m.height, m.view, &r.proposal_block, &attach);
+    m.mine_proposal = true;
+    if !m.held.on {
+        let mut t = task(t_accept_proposal());
+        t.a = m.view;
+        t.block = r.proposal_block;
+        t.value = attach;
+        t.sig = sig;
+        t.flag = r.has_justify;
+        t.tc = r.justify;
+        go(&mut m, t);
+    }
+}
+
+// ---- proposals, execution and the Prepare vote (proposal.rs) ----------------------------
+
+fn do_accept_proposal(m: &mut Machine, fx: &mut Effects, t: &Task) {
+    let view = t.a;
+    let block = t.block;
+    let expected = view > 0 && t.flag && t.tc.has_high;
+    m.held = Held {
+        on: true,
+        view: view,
+        block: block,
+        attach: t.value,
+        signature: t.sig,
+        has_expected: expected,
+        expected: if expected { t.tc.high.execution_result } else { [0u8; 32] },
+    };
+    m.has_t_prop = true;
+    m.t_prop = m.now;
+    m.accepted_at = m.now;
+    if !body_held(&m, &block) {
+        want(&mut m, &mut fx, &block);
+    }
+    go_code(&mut m, t_maybe_execute());
+}
+
+fn do_maybe_execute(m: &mut Machine, fx: &mut Effects) {
+    if !m.held.on {
+        return;
+    }
+    let block = m.held.block;
+    if !body_held(&m, &block) {
+        return;
+    }
+    if !m.has_t_body {
+        m.has_t_body = true;
+        m.t_body = m.now;
+    }
+    let parent_ready = sat_add(m.applied, 1) >= m.height || m.tip_exec_ok;
+    if !parent_ready {
+        return;
+    }
+    let i = exec_find(&m, &block);
+    if i == 4 {
+        request_exec(&mut m, &mut fx, &block, 0);
+        return;
+    }
+    if m.ex_state[i] == 2 || m.ex_state[i] == 3 {
+        go_block(&mut m, t_on_outcome(), &block, false);
+    }
+}
+
+fn request_exec(m: &mut Machine, fx: &mut Effects, block: &[u8; 32], attempt: u32) {
+    if !body_held(&m, &block) {
+        let i = exec_find(&m, &block);
+        if i < 4 {
+            m.ex_on[i] = false;
+        }
+        return;
+    }
+    exec_start(&mut m, &block, attempt);
+    let zero = [0u8; 32];
+    note(&mut fx, OutputKind::Execute, m.height, m.view, &block, &zero);
+}
+
+// A held PrepareQC certifying another result for `block`: a re-proposal's Q or the lock.
+fn certified_conflict(m: &Machine, block: &[u8; 32], outcome: &[u8; 32]) -> bool {
+    if m.held.on && m.held.block == block && m.held.has_expected && m.held.expected != outcome {
+        return true;
+    }
+    m.has_high_pqc && m.high_pqc.block_hash == block && m.high_pqc.execution_result != outcome
+}
+
+fn certified_any(m: &Machine, block: &[u8; 32]) -> bool {
+    (m.held.on && m.held.block == block && m.held.has_expected)
+        || (m.has_high_pqc && m.high_pqc.block_hash == block)
+}
+
+fn do_on_outcome(m: &mut Machine, fx: &mut Effects, block: &[u8; 32]) {
+    if !m.held.on || m.held.block != block || m.held.view != m.view {
+        return;
+    }
+    let i = exec_find(&m, &block);
+    if i == 4 {
+        return;
+    }
+    if m.ex_state[i] == 3 {
+        if !certified_any(&m, &block) {
+            let zero = [0u8; 32];
+            note(&mut fx, OutputKind::Rejected, m.height, m.view, &block, &zero);
+            let view = m.view;
+            go_view(&mut m, t_sign_timeout(), view);
+        }
+        return;
+    }
+    if m.ex_state[i] == 2 {
+        let value = exec_value(&m, i);
+        if !certified_conflict(&m, &block, &value) {
+            go_code(&mut m, t_try_prepare());
+        }
+    }
+}
+
+fn do_try_prepare(m: &mut Machine, fx: &mut Effects) {
+    if !signer(&m) {
+        return;
+    }
+    let view = m.view;
+    if m.has_timeout_view && m.timeout_view >= view {
+        return;
+    }
+    if !m.has_safety || m.mine_prepare.on {
+        return;
+    }
+    if !m.held.on || m.held.view != view {
+        return;
+    }
+    let block = m.held.block;
+    if !body_held(&m, &block) {
+        return;
+    }
+    let i = exec_find(&m, &block);
+    if i == 4 || m.ex_state[i] != 2 {
+        return;
+    }
+    let outcome = exec_value(&m, i);
+    let r = m.safety;
+    if r.has_prepare
+        && (r.prepare_view > view
+            || (r.prepare_view == view
+                && (r.prepare_block != block || r.prepare_result != outcome))) {
+        return;
+    }
+    if certified_conflict(&m, &block, &outcome) {
+        return;
+    }
+    if !m.has_t_ready {
+        m.has_t_ready = true;
+        m.t_ready = m.now;
+    }
+    if !in_set_a(&m, view, own(&m)) && m.stage < 1 {
+        return;
+    }
+    let ok = guard_prepare(&mut m, &block, &outcome);
+    if !ok {
+        return;
+    }
+    if !r.has_prepare || r.prepare_view != view {
+        m.safety.has_prepare_signature = false;
+    }
+    m.safety.has_prepare = true;
+    m.safety.prepare_view = view;
+    m.safety.prepare_block = block;
+    m.safety.prepare_result = outcome;
+    persist(&mut m, &mut fx);
+    go_value(&mut m, t_cast_vote(), VoteKind::Prepare, view, &block, &outcome);
+}
+
+fn do_cast_vote(
+    m: &mut Machine,
+    fx: &mut Effects,
+    kind: VoteKind,
+    block: &[u8; 32],
+    outcome: &[u8; 32],
+) {
+    let view = m.view;
+    if kind == VoteKind::Prepare {
+        let r = m.safety;
+        if r.has_prepare_signature
+            && r.has_prepare
+            && r.prepare_view == view
+            && r.prepare_block == block
+            && r.prepare_result == outcome {
+            let mut t = task(t_vote_signed());
+            t.kind = kind;
+            t.block = block;
+            t.value = outcome;
+            t.sig = r.prepare_signature;
+            t.flag = false;
+            go(&mut m, t);
+            return;
+        }
+    }
+    let mut pre = [0u8; 192];
+    let len = round_crypto::vote_preimage(
+        kind,
+        ctx_at(&m, m.height),
+        view,
+        &block,
+        &outcome,
+        &mut pre,
+    );
+    let sk = if kind == VoteKind::Prepare { SignKind::Prepare } else { SignKind::Commit };
+    request(&mut m, &mut fx, sk, view, &block, &outcome, false, 0, &pre, len);
+}
+
+fn make_vote(
+    m: &Machine,
+    kind: VoteKind,
+    block: &[u8; 32],
+    outcome: &[u8; 32],
+    sig: &[u8; 96],
+) -> SignedVote {
+    SignedVote {
+        subject: sumeragi::Qc { kind: kind, context: ctx_at(&m, m.height), view: m.view },
+        block_hash: block,
+        execution_result: outcome,
+        signer: own(&m),
+        signature: sig,
+    }
+}
+
+fn record_own_vote(m: &mut Machine, x: &SignedVote) {
+    let slot: usize = if x.subject.kind == VoteKind::Prepare { 0 } else { 1 };
+    if slot == 0 {
+        m.mine_prepare = PoolSlot { on: true, vote: x };
+    } else {
+        m.mine_commit = PoolSlot { on: true, vote: x };
+    }
+    m.has_t_lastvote = true;
+    m.t_lastvote = m.now;
+    let t_retx = pacemaker::t_retx(&m.pm, m.view);
+    let spacing = pacemaker::retransmit_spacing(1, t_retx, m.settings.local.rebroadcast_interval);
+    m.retx_on[slot] = true;
+    m.retx_next[slot] = sat_add(m.now, spacing);
+    m.retx_k[slot] = 1;
+    m.retx_sent[slot] = m.now;
+}
+
+fn do_vote_signed(m: &mut Machine, fx: &mut Effects, t: &Task) {
+    if t.kind == VoteKind::Prepare && t.flag {
+        m.safety.has_prepare_signature = true;
+        m.safety.prepare_signature = t.sig;
+        persist(&mut m, &mut fx);
+    }
+    let x = make_vote(&m, t.kind, &t.block, &t.value, &t.sig);
+    record_own_vote(&mut m, &x);
+    route(&m, &mut fx, &x);
+    let mut next = task(t_pool_insert());
+    next.vote = x;
+    go(&mut m, next);
+}
+
+fn route(m: &Machine, fx: &mut Effects, x: &SignedVote) {
+    let mut buf = [0u8; 2048];
+    let len = vote_bytes(&x, &mut buf);
+    if m.stage >= 2 {
+        let r = members_except_me(&m);
+        broadcast_frame(&m, &mut fx, r, &buf, len);
+        return;
+    }
+    let tail = proxy_tail_of(&m, m.view);
+    if tail != own(&m) {
+        send_frame(&m, &mut fx, tail, &buf, len);
+    }
+}
+
+fn do_pool_insert(m: &mut Machine, x: &SignedVote) {
+    if pool_has(&m, x.subject.kind, x.subject.view, x.signer) {
+        return;
+    }
+    pool_put(&mut m, &x);
+    let h0 = m.height;
+    if x.subject.view == m.view
+        && m.stage < 2
+        && own(&m) != proxy_tail_of(&m, m.view)
+        && signers_in_view(&m, m.view, own(&m)) > f_of(&m) {
+        let mut f = cont(s_pool_form(), h0, 0);
+        f.kind = x.subject.kind;
+        f.view = x.subject.view;
+        f.block = x.block_hash;
+        f.value = x.execution_result;
+        push(&mut m, f);
+        go_view(&mut m, t_raise_stage(), 2);
+        return;
+    }
+    go_value(
+        &mut m,
+        t_try_form_qc(),
+        x.subject.kind,
+        x.subject.view,
+        &x.block_hash,
+        &x.execution_result,
+    );
+}
+
+fn do_try_form_qc(
+    m: &mut Machine,
+    kind: VoteKind,
+    view: u64,
+    block: &[u8; 32],
+    outcome: &[u8; 32],
+) {
+    if kind == VoteKind::Prepare && m.has_high_pqc && m.high_pqc.subject.view >= view {
+        return;
+    }
+    let n = n_of(&m);
+    let q = q_of(&m);
+    let mut shares = [0u8; 2976];
+    let mut count: usize = 0;
+    let mut mask = 0u32;
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        if count < q && pool_has(&m, kind, view, s as u32) {
+            let i = pool_index(kind, view, s as u32);
+            if read32(&m.pool_block, i * 32) == block && read32(&m.pool_value, i * 32) == outcome {
+                let mut j: usize = 0;
+                while j < 96
+                    decreases 96 - j
+                {
+                    shares[count * 96 + j] = m.pool_sig[i * 96 + j];
+                    j += 1;
+                }
+                count += 1;
+                mask |= seat_bit(s as u32);
+            }
+        }
+        s += 1;
+    }
+    if count < q {
+        return;
+    }
+    let agg = match round_crypto::aggregate(m.settings.scheme, &shares, count) {
+        Some(v) => v,
+        None => {
+            return;
+        }
+    };
+    let mut c = blank_cert();
+    c.subject = sumeragi::Qc { kind: kind, context: ctx_at(&m, m.height), view: view };
+    c.block_hash = block;
+    c.execution_result = outcome;
+    c.bitmap = mask_bitmap(mask, n);
+    c.bitmap_bytes = (n + 7) / 8;
+    c.signature = agg;
+    if kind == VoteKind::Prepare {
+        go_cert(&mut m, t_on_qc(), &c, 1);
+        return;
+    }
+    go_cert(&mut m, t_commit_height(), &c, 0);
+}
+
+// The lock part of on_qc, all a TC's high PrepareQC does (via Tc): raise high_pqc and want
+// its block.
+fn raise_lock(m: &mut Machine, fx: &mut Effects, c: &Certificate) {
+    if m.awaiting || c.subject.context.height != m.height {
+        return;
+    }
+    if !m.has_high_pqc || c.subject.view > m.high_pqc.subject.view {
+        m.has_high_pqc = true;
+        m.high_pqc = c;
+    }
+    let block = c.block_hash;
+    if same_cert(&m.high_pqc, &c) && !body_held(&m, &block) {
+        want(&mut m, &mut fx, &block);
+    }
+}
+
+// on_qc (§6.5). `via`: 0 the wire or a Status, 1 formed, 2 a timeout's.
+fn do_on_qc(m: &mut Machine, fx: &mut Effects, c: &Certificate, via: u64) {
+    if c.subject.kind == VoteKind::Commit {
+        let from: u64 = if via == 1 { 0 } else { 1 };
+        go_cert(&mut m, t_commit_height(), &c, from);
+        return;
+    }
+    if m.awaiting || c.subject.context.height != m.height {
+        return;
+    }
+    if via == 0 {
+        if m.has_high_pqc && m.high_pqc.subject.view >= c.subject.view {
+            return;
+        }
+        if !verify_qc(&m, &c) {
+            return;
+        }
+    }
+    let view = c.subject.view;
+    let block = c.block_hash;
+    let mut set_b_signed = false;
+    if view >= m.view {
+        let a = set_a_of(&m, view);
+        set_b_signed = (signer_mask(&c) & all_seats(n_of(&m)) & !a) != 0;
+    }
+    let announce = via == 1 && own(&m) == proxy_tail_of(&m, view);
+    if !m.has_high_pqc || view > m.high_pqc.subject.view {
+        m.has_high_pqc = true;
+        m.high_pqc = c;
+    }
+    if view > m.view {
+        enter_view(&mut m, view);
+    }
+    if same_cert(&m.high_pqc, &c) && !body_held(&m, &block) {
+        want(&mut m, &mut fx, &block);
+    }
+    if announce {
+        let r = recipients_of(&m, view);
+        broadcast_qc(&m, &mut fx, r, &c);
+    }
+    if view == m.view {
+        if !m.has_t_pqc {
+            m.has_t_pqc = true;
+            m.t_pqc = m.now;
+        }
+        if m.retx_on[0] {
+            let sample = sat_sub(m.now, m.retx_sent[0]);
+            pacemaker::record_qc_latency(&mut m.pm, sample);
+            m.retx_on[0] = false;
+        }
+        if set_b_signed {
+            let h0 = m.height;
+            push_step(&mut m, s_commit(), h0, 0);
+            go_view(&mut m, t_raise_stage(), 1);
+            return;
+        }
+        go_code(&mut m, t_try_commit());
+    }
+}
+
+fn do_try_commit(m: &mut Machine, fx: &mut Effects) {
+    if !signer(&m) {
+        return;
+    }
+    let view = m.view;
+    if m.has_timeout_view && m.timeout_view >= view {
+        return;
+    }
+    if m.mine_commit.on || !m.has_safety {
+        return;
+    }
+    if !has_pqc_of_view(&m) {
+        return;
+    }
+    if !in_set_a(&m, view, own(&m)) && m.stage < 1 {
+        return;
+    }
+    let ok = guard_commit(&mut m);
+    if !ok {
+        return;
+    }
+    let block = m.high_pqc.block_hash;
+    let outcome = m.high_pqc.execution_result;
+    persist(&mut m, &mut fx);
+    go_value(&mut m, t_cast_vote(), VoteKind::Commit, view, &block, &outcome);
+}
+
+fn retx_reset(m: &mut Machine, slot: usize, spacing: u64) {
+    if m.retx_on[slot] {
+        m.retx_next[slot] = sat_add(m.now, spacing);
+        m.retx_k[slot] = 1;
+    }
+}
+
+// raise_stage (§5.2): re-send unanswered own votes with the new routing, then retry.
+fn do_raise_stage(m: &mut Machine, fx: &mut Effects, stage: u64) {
+    let target = (stage & 255) as u8;
+    if target <= m.stage || m.awaiting {
+        return;
+    }
+    m.stage = target;
+    let t_retx = pacemaker::t_retx(&m.pm, m.view);
+    let spacing = pacemaker::retransmit_spacing(1, t_retx, m.settings.local.rebroadcast_interval);
+    if m.mine_prepare.on && !has_pqc_of_view(&m) {
+        let x = m.mine_prepare.vote;
+        route(&m, &mut fx, &x);
+        retx_reset(&mut m, 0, spacing);
+    }
+    if m.mine_commit.on {
+        let x = m.mine_commit.vote;
+        route(&m, &mut fx, &x);
+        retx_reset(&mut m, 1, spacing);
+    }
+    let h0 = m.height;
+    push_step(&mut m, s_commit(), h0, 0);
+    go_code(&mut m, t_try_prepare());
+}
+
+// ---- timeouts and certificates (timeout.rs) ------------------------------------------------
+
+fn do_sign_timeout(m: &mut Machine, fx: &mut Effects, w: u64) {
+    if !signer(&m) {
+        return;
+    }
+    let r = m.safety;
+    let reserved = m.has_safety && r.has_timeout && r.timeout_view == w;
+    let retry = reserved && !(m.has_mine_timeout && m.mine_timeout.view == w);
+    if w < m.view
+        || (m.has_timeout_view && (m.timeout_view > w || (m.timeout_view == w && !retry))) {
+        return;
+    }
+    if w > m.view {
+        enter_view(&mut m, w);
+    }
+    let has_high = if reserved { r.has_timeout_high } else { m.has_high_pqc };
+    let high = if reserved { r.timeout_high } else { m.high_pqc };
+    let ok = guard_timeout(&mut m, w, has_high, high.subject.view);
+    if !ok {
+        return;
+    }
+    m.has_timeout_view = true;
+    m.timeout_view = w;
+    if m.has_safety {
+        m.safety.has_timeout = true;
+        m.safety.timeout_view = w;
+        m.safety.has_timeout_high = has_high;
+        m.safety.timeout_high = if has_high { high } else { blank_cert() };
+    }
+    persist(&mut m, &mut fx);
+    let mut pre = [0u8; 192];
+    let len = round_crypto::timeout_preimage(
+        ctx_at(&m, m.height),
+        w,
+        has_high,
+        high.subject.view,
+        &mut pre,
+    );
+    let zero = [0u8; 32];
+    request(
+        &mut m,
+        &mut fx,
+        SignKind::Timeout,
+        w,
+        &zero,
+        &zero,
+        has_high,
+        high.subject.view,
+        &pre,
+        len,
+    );
+    m.pending.has_high = has_high;
+    m.pending.high = high;
+}
+
+fn own_timeout(
+    m: &Machine,
+    w: u64,
+    has_high: bool,
+    high: &Certificate,
+    sig: &[u8; 96],
+) -> TimeoutVote {
+    TimeoutVote {
+        context: ctx_at(&m, m.height),
+        view: w,
+        has_high: has_high,
+        high: if has_high { high } else { blank_cert() },
+        signer: own(&m),
+        signature: sig,
+    }
+}
+
+fn do_timeout_signed(m: &mut Machine, fx: &mut Effects, t: &TimeoutVote) {
+    m.has_mine_timeout = true;
+    m.mine_timeout = t;
+    let mut buf = [0u8; 2048];
+    let len = timeout_bytes(&t, &mut buf);
+    let r = members_except_me(&m);
+    broadcast_frame(&m, &mut fx, r, &buf, len);
+    go_timeout(&mut m, t_timeout_insert(), &t);
+}
+
+fn do_timeout_insert(m: &mut Machine, t: &TimeoutVote) {
+    let s = t.signer as usize;
+    if s >= n_of(&m) {
+        return;
+    }
+    if m.to_on[s] && m.to_view[s] > t.view {
+        return;
+    }
+    timeout_put(&mut m, &t);
+    let h0 = m.height;
+    push_step(&mut m, s_join(), h0, 0);
+    go_view(&mut m, t_try_form_tc(), t.view);
+}
+
+// Join the (f + 1)-th highest timeout view (§6.7).
+fn do_join(m: &mut Machine) {
+    let n = n_of(&m);
+    let f = f_of(&m);
+    let mut taken = 0u32;
+    let mut w_star: u64 = 0;
+    let mut k: usize = 0;
+    while k <= f && k < 31
+        decreases 31 - k
+    {
+        let mut best: usize = 31;
+        let mut s: usize = 0;
+        while s < n
+            decreases n - s
+        {
+            if m.to_on[s] && !bit(taken, s as u32) {
+                if best == 31 || m.to_view[s] > m.to_view[best] {
+                    best = s;
+                }
+            }
+            s += 1;
+        }
+        if best == 31 {
+            return;
+        }
+        taken |= seat_bit(best as u32);
+        w_star = m.to_view[best];
+        k += 1;
+    }
+    if w_star >= m.view && !(m.has_timeout_view && m.timeout_view >= w_star) {
+        go_view(&mut m, t_sign_timeout(), w_star);
+    }
+}
+
+fn do_try_form_tc(m: &mut Machine, view: u64) {
+    if m.has_high_tc && m.high_tc.view >= view {
+        return;
+    }
+    let n = n_of(&m);
+    let mut present = [false; 31];
+    let mut has_hq = [false; 31];
+    let mut hq = [0u64; 31];
+    let mut count: usize = 0;
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        if m.to_on[s] && m.to_view[s] == view {
+            present[s] = true;
+            has_hq[s] = m.to_has_high[s];
+            hq[s] = m.to_high_view[s];
+            count += 1;
+        }
+        s += 1;
+    }
+    if count < q_of(&m) {
+        return;
+    }
+    let choice = view_change::choose(n, &present, &has_hq, &hq);
+    if !choice.formed {
+        return;
+    }
+    let mut shares = [0u8; 2976];
+    let mut i: usize = 0;
+    while i < choice.count && i < 31
+        decreases 31 - i
+    {
+        let seat = (choice.seats[i] as usize) % 31;
+        let mut j: usize = 0;
+        while j < 96
+            decreases 96 - j
+        {
+            shares[i * 96 + j] = m.to_sig[seat * 96 + j];
+            j += 1;
+        }
+        i += 1;
+    }
+    let agg = match round_crypto::aggregate(m.settings.scheme, &shares, choice.count) {
+        Some(v) => v,
+        None => {
+            return;
+        }
+    };
+    let mut tc = blank_tc();
+    tc.context = ctx_at(&m, m.height);
+    tc.view = view;
+    tc.count = choice.count;
+    tc.seats = choice.seats;
+    tc.has_hq = choice.has_hq;
+    tc.hq = choice.hq;
+    tc.signature = agg;
+    tc.has_high = choice.has_high;
+    if choice.has_high {
+        let seat = (choice.seats[choice.high_index] as usize) % 31;
+        tc.high = timeout_get(&m, seat).high;
+    }
+    let mut t = task(t_on_verified_tc());
+    t.tc = tc;
+    t.flag = false;
+    go(&mut m, t);
+}
+
+fn do_on_verified_tc(m: &mut Machine, fx: &mut Effects, tc: &TimeoutCertificate, justify: bool) {
+    if tc.view == max64() {
+        return;
+    }
+    let next = tc.view + 1;
+    if !m.has_high_tc || tc.view > m.high_tc.view {
+        m.has_high_tc = true;
+        m.high_tc = tc;
+    }
+    if tc.has_high {
+        let q = tc.high;
+        raise_lock(&mut m, &mut fx, &q);
+    }
+    if tc.view >= m.view && !m.awaiting {
+        let lead = leader_at(&m, next);
+        if lead != own(&m) && !justify {
+            let mut buf = [0u8; 2048];
+            let len = tc_bytes(&tc, &mut buf);
+            send_frame(&m, &mut fx, lead, &buf, len);
+        }
+        let advanced = enter_view(&mut m, next);
+        if advanced {
+            go_code(&mut m, t_propose());
+        }
+    }
+}
+
+fn verify_tc_current(m: &Machine, tc: &TimeoutCertificate) -> bool {
+    !m.awaiting && tc.context.height == m.height && verify_tc(&m, &tc)
+}
+
+fn on_tc(m: &mut Machine, tc: &TimeoutCertificate) {
+    if m.awaiting || tc.context.height != m.height {
+        return;
+    }
+    if m.has_high_tc && m.high_tc.view >= tc.view {
+        return;
+    }
+    if tc.context.instance != m.committee.context.instance || !verify_tc_current(&m, &tc) {
+        return;
+    }
+    let mut t = task(t_on_verified_tc());
+    t.tc = tc;
+    t.flag = false;
+    go(&mut m, t);
+}
+
+fn on_timeout(m: &mut Machine, fx: &mut Effects, t: &TimeoutVote) {
+    if t.context.height != m.height {
+        return;
+    }
+    let s = t.signer as usize;
+    if s >= n_of(&m) {
+        return;
+    }
+    let had = m.to_on[s];
+    let prior_view = m.to_view[s];
+    let same_hq = m.to_has_high[s] == t.has_high
+        && (!t.has_high || m.to_high_view[s] == t.high.subject.view);
+    if had && (prior_view > t.view || (prior_view == t.view && same_hq)) {
+        return;
+    }
+    if !verify_timeout_signature(&m, &t) {
+        return;
+    }
+    if t.has_high
+        && !(m.has_high_pqc && same_cert(&m.high_pqc, &t.high))
+        && !verify_qc(&m, &t.high) {
+        return;
+    }
+    if had && prior_view == t.view {
+        let zero = [0u8; 32];
+        note(&mut fx, OutputKind::Defect, m.height, t.view, &zero, &zero);
+        return;
+    }
+    if t.has_high {
+        let q = t.high;
+        m.deferred_timeout = t;
+        let h0 = m.height;
+        push_step(&mut m, s_timeout_insert(), h0, 0);
+        go_cert(&mut m, t_on_qc(), &q, 2);
+        return;
+    }
+    go_timeout(&mut m, t_timeout_insert(), &t);
+}
+
+fn on_vote(m: &mut Machine, fx: &mut Effects, x: &SignedVote) {
+    let view = m.view;
+    let xv = x.subject.view;
+    let in_window = xv <= sat_add(view, 1) && sat_add(xv, 1) >= view;
+    if x.subject.context.height != m.height || !in_window || (x.signer as usize) >= n_of(&m) {
+        return;
+    }
+    if x.subject.kind == VoteKind::Prepare
+        && own(&m) == proxy_tail_of(&m, xv)
+        && x.signer != own(&m)
+        && m.has_high_pqc
+        && m.high_pqc.subject.view == xv {
+        let fresh = answered_insert(&mut m, xv, x.signer);
+        if fresh {
+            let q = m.high_pqc;
+            send_qc(&m, &mut fx, x.signer, &q);
+        }
+    }
+    let held = pool_has(&m, x.subject.kind, xv, x.signer);
+    if held {
+        let i = pool_index(x.subject.kind, xv, x.signer);
+        if read32(&m.pool_block, i * 32) == x.block_hash
+            && read32(&m.pool_value, i * 32) == x.execution_result {
+            return;
+        }
+    }
+    if !verify_vote(&m, &x) {
+        return;
+    }
+    if held {
+        let zero = [0u8; 32];
+        note(&mut fx, OutputKind::Defect, m.height, xv, &zero, &zero);
+        return;
+    }
+    let mut t = task(t_pool_insert());
+    t.vote = x;
+    go(&mut m, t);
+}
+
+// ---- commit and height entry (round.rs) -------------------------------------------------
+
+// `via`: 0 formed, 1 a Qc message, 2 a proposal's parent_qc, 3 a Status.
+fn do_commit_height(m: &mut Machine, fx: &mut Effects, c: &Certificate, via: u64) {
+    if m.awaiting || c.subject.kind != VoteKind::Commit || c.subject.context.height != m.height {
+        return;
+    }
+    if via != 0 && !verify_qc(&m, &c) {
+        return;
+    }
+    let view = c.subject.view;
+    if via == 0 && own(&m) == proxy_tail_of(&m, view) {
+        let r = recipients_of(&m, view);
+        broadcast_qc(&m, &mut fx, r, &c);
+    }
+    let measured = m.has_t_body && view == m.view && m.held.on && m.held.block == c.block_hash;
+    let view_ms: Option<u64> = if measured { Some(sat_sub(m.now, m.t_body)) } else { None };
+    if view == m.view {
+        if m.retx_on[1] {
+            let sample = sat_sub(m.now, m.retx_sent[1]);
+            pacemaker::record_qc_latency(&mut m.pm, sample);
+        }
+        if m.has_t_prop {
+            let sample = sat_sub(m.now, m.t_prop);
+            pacemaker::record_commit_latency(&mut m.pm, sample);
+        }
+    }
+    install_commit(&mut m, &mut fx, &c);
+    let block = m.tip.block;
+    let i = exec_find(&m, &block);
+    if i < 4 && m.ex_state[i] == 0 {
+        let elapsed = sat_sub(m.now, m.ex_since[i]);
+        pacemaker::record_exec(&mut m.pm, elapsed);
+    }
+    discard_exec(&mut m, true, &block, false, &block);
+    pacemaker::on_commit(&mut m.pm, view, view_ms);
+    m.retx_on[0] = false;
+    m.retx_on[1] = false;
+    m.build = 0;
+    let mut t = task(t_enter_height());
+    t.a = sat_add(m.height, 1);
+    t.flag = via == 3;
+    go(&mut m, t);
+}
+
+fn install_commit(m: &mut Machine, fx: &mut Effects, c: &Certificate) {
+    let block = c.block_hash;
+    let i = exec_find(&m, &block);
+    let mut exec_ok = false;
+    let mut pending = false;
+    if i < 4 {
+        if m.ex_state[i] == 2 {
+            exec_ok = exec_value(&m, i) == c.execution_result;
+        } else if m.ex_state[i] == 0 {
+            pending = true;
+        }
+    }
+    m.tip = Tip {
+        height: c.subject.context.height,
+        block: block,
+        outcome: c.execution_result,
+        has_qc: true,
+        qc: c,
+    };
+    m.tip_exec_ok = exec_ok;
+    m.tip_exec_pending = pending;
+    remember_commit(&mut m, c.subject.context.height, &block);
+    let mut buf = [0u8; 2048];
+    let encoded = qc_wire::encode_frame(&c, &mut buf);
+    let len = match encoded {
+        Some(v) => v,
+        None => 0,
+    };
+    let idx = push_frame(&mut fx, &buf, len);
+    push_output(
+        &mut fx,
+        OutputKind::Commit,
+        c.subject.context.height,
+        c.subject.view,
+        &block,
+        &c.execution_result,
+        idx,
+        nobody(),
+    );
+}
+
+// The stage-1 hint (§5.2): 1 if the parent CommitQC has a signer outside its round's set A.
+fn initial_stage(m: &Machine) -> u8 {
+    if !m.tip.has_qc {
+        return 0;
+    }
+    let qc = m.tip.qc;
+    let order = order_of(&m, qc.subject.view);
+    let a = set_a_in(&m, &order);
+    if (signer_mask(&qc) & !a) != 0 { 1 } else { 0 }
+}
+
+fn fresh_record(m: &Machine) -> SafetyRecord {
+    let mut r = qc_wire::empty_record();
+    r.context = ctx_at(&m, m.height);
+    r.key = m.committee.record_key;
+    if m.tip.height > m.settings.genesis && m.tip.has_qc {
+        r.has_parent = true;
+        r.parent = m.tip.qc;
+    }
+    r
+}
+
+fn do_enter_height(m: &mut Machine, fx: &mut Effects, h: u64, late: bool) {
+    // The hint needs the topology of h − 1, the one still installed.
+    m.hint = initial_stage(&m);
+    m.awaiting = false;
+    m.height = h;
+    m.view = 0;
+    reset_view(&mut m);
+    m.late_entry = late;
+    m.has_timeout_view = false;
+    m.held.on = false;
+    m.mine_prepare.on = false;
+    m.mine_commit.on = false;
+    m.has_mine_timeout = false;
+    m.mine_proposal = false;
+    m.answered_on = [false; 3];
+    m.pool_on = [false; 186];
+    m.to_on = [false; 31];
+    m.has_high_pqc = false;
+    m.has_high_tc = false;
+    m.ex_on = [false; 4];
+    m.body_on = [false; 8];
+    m.want_on = [false; 8];
+    compute_topology(&mut m, h);
+    m.order = order_of(&m, 0);
+    if m.signs {
+        m.has_safety = true;
+        m.safety = fresh_record(&m);
+    } else {
+        m.has_safety = false;
+    }
+    if m.has_restore {
+        m.has_restore = false;
+        restore_round(&mut m, &mut fx, 0, h);
+        return;
+    }
+    go_code(&mut m, t_propose());
+}
+
+fn shadow_record(m: &Machine, rec: &SafetyRecord) -> round_core::Durable {
+    round_core::Durable {
+        height: m.height,
+        has_prepare: rec.has_prepare,
+        prepare: round_core::Value {
+            view: rec.prepare_view,
+            block: rec.prepare_block,
+            outcome: rec.prepare_result,
+        },
+        has_lock: rec.has_lock,
+        lock: round_core::Value {
+            view: rec.lock.subject.view,
+            block: rec.lock.block_hash,
+            outcome: rec.lock.execution_result,
+        },
+        has_timeout: rec.has_timeout,
+        timeout_view: rec.timeout_view,
+        timeout_has_hq: rec.has_timeout_high,
+        timeout_hq: rec.timeout_high.subject.view,
+        has_tc: rec.has_high_tc,
+        tc_view: rec.high_tc.view,
+    }
+}
+
+// restore_round (§7.4 step 4, R4): no write until the next signing step.
+fn restore_round(m: &mut Machine, fx: &mut Effects, phase: u32, h0: u64) {
+    let rec = m.restore_record;
+    if phase == 0 {
+        if !signer(&m) {
+            return;
+        }
+        let view = qc_wire::record_resume_view(&rec);
+        m.has_high_pqc = rec.has_lock;
+        m.high_pqc = rec.lock;
+        m.has_high_tc = rec.has_high_tc;
+        m.high_tc = rec.high_tc;
+        m.has_timeout_view = rec.has_timeout;
+        m.timeout_view = rec.timeout_view;
+        if view > m.view {
+            m.view = view;
+            m.order = order_of(&m, view);
+        }
+        m.stage = m.hint;
+        if rec.has_lock && rec.lock.subject.view == view {
+            m.has_t_pqc = true;
+            m.t_pqc = m.now;
+            let a = set_a_of(&m, view);
+            if (signer_mask(&rec.lock) & all_seats(n_of(&m)) & !a) != 0 && m.stage < 1 {
+                m.stage = 1;
+            }
+        }
+        m.safety = rec;
+        m.has_safety = true;
+        if rec.has_timeout {
+            let durable = shadow_record(&m, &rec);
+            let mut r = round_core::restore(&durable, m.view);
+            let out = round_core::restore_timeout(&mut r);
+            let hq = rec.timeout_high.subject.view;
+            if out.sign == Sign::Timeout
+                && out.timeout_has_hq == rec.has_timeout_high
+                && (!rec.has_timeout_high || out.timeout_hq == hq) {
+                let mut pre = [0u8; 192];
+                let len = round_crypto::timeout_preimage(
+                    ctx_at(&m, m.height),
+                    rec.timeout_view,
+                    rec.has_timeout_high,
+                    hq,
+                    &mut pre,
+                );
+                let zero = [0u8; 32];
+                push_step(&mut m, s_restore(), h0, 1);
+                request(
+                    &mut m,
+                    &mut fx,
+                    SignKind::Timeout,
+                    rec.timeout_view,
+                    &zero,
+                    &zero,
+                    rec.has_timeout_high,
+                    hq,
+                    &pre,
+                    len,
+                );
+                m.pending.restore = true;
+                m.pending.has_high = rec.has_timeout_high;
+                m.pending.high = rec.timeout_high;
+                return;
+            }
+            m.guard_refusals += 1;
+        }
+    }
+    if phase <= 1 {
+        let view = m.view;
+        let prepare = rec.has_prepare && rec.prepare_view == view;
+        let proposal = rec.has_proposal && rec.proposal_view == view;
+        if prepare {
+            if rec.has_prepare_signature {
+                let x = make_vote(
+                    &m,
+                    VoteKind::Prepare,
+                    &rec.prepare_block,
+                    &rec.prepare_result,
+                    &rec.prepare_signature,
+                );
+                record_own_vote(&mut m, &x);
+            } else {
+                want(&mut m, &mut fx, &rec.prepare_block);
+            }
+        }
+        if m.has_high_pqc {
+            let lock = m.high_pqc.block_hash;
+            want(&mut m, &mut fx, &lock);
+        }
+        if proposal {
+            m.has_resend = true;
+            m.resend_block = rec.proposal_block;
+            want(&mut m, &mut fx, &rec.proposal_block);
+        } else {
+            push_step(&mut m, s_restore(), h0, 2);
+            go_code(&mut m, t_propose());
+            return;
+        }
+    }
+    if !same_height(&m, h0) {
+        return;
+    }
+    if phase <= 2 && m.mine_prepare.on {
+        push_step(&mut m, s_restore(), h0, 3);
+        let mut t = task(t_pool_insert());
+        t.vote = m.mine_prepare.vote;
+        go(&mut m, t);
+        return;
+    }
+    if phase <= 3 && m.has_mine_timeout {
+        push_step(&mut m, s_restore(), h0, 4);
+        let t = m.mine_timeout;
+        go_timeout(&mut m, t_timeout_insert(), &t);
+        return;
+    }
+    go_code(&mut m, t_try_commit());
+}
+
+// ---- proposals from the wire (proposal.rs on_proposal) ----------------------------------
+
+fn seen_mask(m: &Machine, data: &[u8], pf: &qc_wire::ProposalFrame) -> u32 {
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < pf.skipped_count && i < 31
+        decreases 31 - i
+    {
+        let mut key = [0u8; 48];
+        let len = qc_wire::proposal_skipped_key(&data, &pf, i, &mut key);
+        mask |= seat_bit(seat_of_key(&m, &key, len));
+        i += 1;
+    }
+    mask
+}
+
+fn signed_defect(m: &mut Machine, fx: &mut Effects, w: u64, block: &[u8; 32]) {
+    let zero = [0u8; 32];
+    note(&mut fx, OutputKind::Defect, m.height, w, &block, &zero);
+    if w == m.view {
+        go_view(&mut m, t_sign_timeout(), w);
+    }
+}
+
+// check_held: false when no proposal of `w` is held. A held identical one is a duplicate; a
+// different one is equivocation and, in the current view, an early timeout.
+fn check_held(
+    m: &mut Machine,
+    fx: &mut Effects,
+    w: u64,
+    block: &[u8; 32],
+    attach: &[u8; 32],
+) -> bool {
+    if !m.held.on || m.held.view != w {
+        return false;
+    }
+    if m.held.block == block && m.held.attach == attach {
+        return true;
+    }
+    let zero = [0u8; 32];
+    note(&mut fx, OutputKind::Defect, m.height, w, &block, &zero);
+    if w == m.view {
+        go_view(&mut m, t_sign_timeout(), w);
+    }
+    true
+}
+
+fn parent_defect(m: &Machine, pf: &qc_wire::ProposalFrame) -> bool {
+    if m.height == sat_add(m.settings.genesis, 1) {
+        return pf.has_parent;
+    }
+    if !pf.has_parent {
+        return true;
+    }
+    let q = pf.parent;
+    if q.subject.kind != VoteKind::Commit
+        || q.subject.context.height != sat_sub(m.height, 1)
+        || q.block_hash != m.tip.block
+        || q.execution_result != m.tip.outcome {
+        return true;
+    }
+    if m.tip.has_qc && same_cert(&m.tip.qc, &q) {
+        return false;
+    }
+    !verify_qc(&m, &q)
+}
+
+fn header_defect(m: &Machine, data: &[u8], pf: &qc_wire::ProposalFrame, block: &[u8; 32]) -> bool {
+    let c = pf.context;
+    if c.instance != m.committee.context.instance
+        || c.height != m.height
+        || c.epoch != m.committee.context.epoch
+        || c.epoch_context != m.committee.context.epoch_context
+        || pf.parent_hash != m.tip.block
+        || pf.parent_result != m.tip.outcome
+        || pf.payload_len > m.settings.chain.max_block_bytes
+        || pf.payload_len == 0 {
+        return true;
+    }
+    let w = pf.view;
+    if w > 0 && pf.has_justify && pf.justify.has_high {
+        return pf.justify.high.block_hash != block;
+    }
+    if pf.origin_view != w || pf.proposer != leader_at(&m, w) {
+        return true;
+    }
+    let rule = skipped_rule(&m, w, pf.has_justify, &pf.justify, &data, &pf, true);
+    !rule.matches
+}
+
+fn on_proposal(m: &mut Machine, fx: &mut Effects, data: &[u8], pf: &qc_wire::ProposalFrame) {
+    let w = pf.view;
+    let scheme = m.settings.scheme;
+    let block = round_crypto::block_hash(scheme, &data, &pf);
+    let attach = round_crypto::attachment_digest(
+        scheme,
+        pf.has_justify,
+        &pf.justify,
+        pf.has_parent,
+        &pf.parent,
+    );
+    let exact = m.held.on
+        && m.held.view == w
+        && m.held.block == block
+        && m.held.attach == attach
+        && eq96(&m.held.signature, &pf.signature);
+    if !exact {
+        let ctx = Context {
+            instance: pf.instance,
+            epoch: pf.context.epoch,
+            epoch_context: pf.context.epoch_context,
+            height: pf.height,
+        };
+        if pf.instance != m.committee.context.instance
+            || !verify_proposal(&m, leader_at(&m, w), ctx, w, &block, &attach, &pf.signature) {
+            return;
+        }
+    }
+    let mask = seen_mask(&m, &data, &pf);
+    note_seen(&mut m, &block, mask, (pf.skipped_count & 255) as u32);
+    let held = check_held(&mut m, &mut fx, w, &block, &attach);
+    if held {
+        return;
+    }
+    let mut defect = false;
+    if w == 0 {
+        defect = pf.has_justify;
+    } else if !pf.has_justify {
+        defect = true;
+    } else {
+        let tc = pf.justify;
+        defect = tc.context.height != m.height
+            || tc.view == max64()
+            || tc.view + 1 != w
+            || tc.context.instance != m.committee.context.instance
+            || !verify_tc_current(&m, &tc);
+    }
+    if defect {
+        signed_defect(&mut m, &mut fx, w, &block);
+        return;
+    }
+    // The checks after the justifying TC's entry are pure functions of state that entry
+    // cannot change at this height; they are taken now and the rest resumes after it.
+    m.dp_view = w;
+    m.dp_block = block;
+    m.dp_attach = attach;
+    m.dp_sig = pf.signature;
+    m.dp_has_justify = pf.has_justify;
+    m.dp_justify = pf.justify;
+    m.dp_defect = parent_defect(&m, &pf) || header_defect(&m, &data, &pf, &block);
+    let h0 = m.height;
+    if w > 0 {
+        push_step(&mut m, s_proposal(), h0, 0);
+        let mut t = task(t_on_verified_tc());
+        t.tc = pf.justify;
+        t.flag = true;
+        go(&mut m, t);
+        return;
+    }
+    proposal_tail(&mut m, &mut fx, h0);
+}
+
+fn proposal_tail(m: &mut Machine, fx: &mut Effects, h0: u64) {
+    if !same_height(&m, h0) {
+        return;
+    }
+    let w = m.dp_view;
+    let block = m.dp_block;
+    let attach = m.dp_attach;
+    let held = check_held(&mut m, &mut fx, w, &block, &attach);
+    if held || w != m.view {
+        return;
+    }
+    if m.dp_defect {
+        signed_defect(&mut m, &mut fx, w, &block);
+        return;
+    }
+    let mut t = task(t_accept_proposal());
+    t.a = w;
+    t.block = block;
+    t.value = attach;
+    t.sig = m.dp_sig;
+    t.flag = m.dp_has_justify;
+    t.tc = m.dp_justify;
+    go(&mut m, t);
+}
+
+// ---- Status (intake.rs on_status): only its certificates ---------------------------------
+
+fn on_status(m: &mut Machine, seat: u32, s: &qc_wire::Status) {
+    let p = (seat as usize) % 31;
+    let interval = m.settings.local.rebroadcast_interval / 2;
+    let limited = m.peer_known[p]
+        && m.peer_has_status[p]
+        && m.now < sat_add(m.peer_status_at[p], interval);
+    let commit = s.has_committed && s.committed.subject.kind == VoteKind::Commit;
+    let committed_height = s.committed.subject.context.height;
+    let fresh_commit = commit
+        && committed_height >= m.height
+        && (!m.peer_known[p] || committed_height > m.peer_committed[p]);
+    if limited && !fresh_commit {
+        return;
+    }
+    m.peer_known[p] = true;
+    if s.has_committed && committed_height > m.peer_committed[p] {
+        m.peer_committed[p] = committed_height;
+    }
+    let commits = commit && committed_height == m.height && !m.awaiting;
+    if limited {
+        if commits {
+            let c = s.committed;
+            go_cert(&mut m, t_commit_height(), &c, 3);
+        }
+        return;
+    }
+    m.peer_has_status[p] = true;
+    m.peer_status_at[p] = m.now;
+    m.deferred_status = s;
+    if commits {
+        let h = m.height;
+        push_step(&mut m, s_status(), h, 0);
+        let c = s.committed;
+        go_cert(&mut m, t_commit_height(), &c, 3);
+        return;
+    }
+    let h = m.height;
+    status_tail(&mut m, 0, h);
+}
+
+fn status_tail(m: &mut Machine, phase: u32, h0: u64) {
+    let s = m.deferred_status;
+    if m.awaiting || s.height != m.height {
+        return;
+    }
+    if phase == 0 && s.has_high_tc {
+        let tc = s.high_tc;
+        let h = m.height;
+        push_step(&mut m, s_status(), h, 1);
+        on_tc(&mut m, &tc);
+        return;
+    }
+    if s.has_high_pqc && s.high_pqc.subject.context.height == m.height {
+        let q = s.high_pqc;
+        go_cert(&mut m, t_on_qc(), &q, 0);
+    }
+}
+
+// ---- bodies, ticks and rebroadcasts (sync.rs after_body, timers.rs) ----------------------
+
+fn after_body(m: &mut Machine, block: &[u8; 32], phase: u32, h0: u64) {
+    if !same_height(&m, h0) {
+        return;
+    }
+    if phase == 0 && m.held.on && m.held.block == block {
+        let mut f = cont(s_body(), h0, 1);
+        f.block = block;
+        push(&mut m, f);
+        go_code(&mut m, t_maybe_execute());
+        return;
+    }
+    if phase <= 1 && m.has_resend && m.resend_block == block {
+        let mut f = cont(s_body(), h0, 2);
+        f.block = block;
+        push(&mut m, f);
+        resend_recorded(&mut m);
+        return;
+    }
+    if m.repropose && m.has_high_tc && m.high_tc.has_high && m.high_tc.high.block_hash == block {
+        if body_held(&m, &block) && tc_justifies_view(&m) {
+            go_block(&mut m, t_propose_block(), &block, true);
+        }
+    }
+}
+
+fn resend_recorded(m: &mut Machine) {
+    if !m.has_resend || !signer(&m) {
+        return;
+    }
+    let block = m.resend_block;
+    let r = m.safety;
+    if !m.has_safety || !r.has_proposal || r.proposal_view != m.view || r.proposal_block != block {
+        return;
+    }
+    if !body_held(&m, &block) {
+        return;
+    }
+    go_code(&mut m, t_send_proposal());
+}
+
+fn anchor(m: &Machine) -> u64 {
+    let t_prop: Option<u64> = if m.has_t_prop { Some(m.t_prop) } else { None };
+    pacemaker::anchor(m.t_enter, m.view, t_prop, &m.settings.chain, m.settings.local.build_timeout)
+}
+
+fn stage1_deadline(m: &Machine) -> Option<u64> {
+    if m.awaiting || m.stage >= 1 {
+        return None;
+    }
+    let ready: Option<u64> = if m.has_t_ready && !has_pqc_of_view(&m) {
+        Some(m.t_ready)
+    } else {
+        None
+    };
+    let t_pqc: Option<u64> = if m.has_t_pqc { Some(m.t_pqc) } else { None };
+    pacemaker::stage1_deadline(&m.pm, ready, t_pqc, m.view)
+}
+
+fn stage2_deadline(m: &Machine) -> Option<u64> {
+    if m.awaiting || m.stage >= 2 {
+        return None;
+    }
+    let mut last: Option<u64> = None;
+    if m.mine_commit.on {
+        if m.has_t_lastvote {
+            last = Some(m.t_lastvote);
+        }
+    } else if m.mine_prepare.on {
+        if m.has_t_lastvote && !has_pqc_of_view(&m) {
+            last = Some(m.t_lastvote);
+        }
+    } else if in_set_b(&m, m.view, own(&m)) && m.has_t_ready && !has_pqc_of_view(&m) {
+        last = Some(sat_add(m.t_ready, pacemaker::t_retx(&m.pm, m.view)));
+    }
+    Some(pacemaker::stage2_deadline(&m.pm, last, anchor(&m), m.view))
+}
+
+fn view_deadline(m: &Machine) -> Option<u64> {
+    if !signer(&m) || (m.has_timeout_view && m.timeout_view >= m.view) {
+        return None;
+    }
+    Some(pacemaker::view_deadline(&m.pm, anchor(&m), m.view))
+}
+
+fn earlier(t: u64, d: Option<u64>) -> u64 {
+    match d {
+        Some(v) => { if v < t { v } else { t } }
+        None => t,
+    }
+}
+
+fn due(now: u64, d: Option<u64>) -> bool {
+    match d {
+        Some(v) => now >= v,
+        None => false,
+    }
+}
+
+fn next_wakeup(m: &Machine) -> u64 {
+    if m.halted {
+        return max64();
+    }
+    let mut t = sat_add(m.last_rebroadcast, m.settings.local.rebroadcast_interval);
+    if m.build != 0 && m.build_at < t {
+        t = m.build_at;
+    }
+    t = earlier(t, stage1_deadline(&m));
+    t = earlier(t, stage2_deadline(&m));
+    let mut s: usize = 0;
+    while s < 2
+        decreases 2 - s
+    {
+        if m.retx_on[s] && m.retx_next[s] < t {
+            t = m.retx_next[s];
+        }
+        s += 1;
+    }
+    t = earlier(t, view_deadline(&m));
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        if m.ex_on[i] && m.ex_state[i] == 1 && m.ex_at[i] < t {
+            t = m.ex_at[i];
+        }
+        i += 1;
+    }
+    t
+}
+
+fn retransmit_tick(m: &mut Machine, fx: &mut Effects) {
+    let t_retx = pacemaker::t_retx(&m.pm, m.view);
+    let cap = m.settings.local.rebroadcast_interval;
+    let mut slot: usize = 0;
+    while slot < 2
+        decreases 2 - slot
+    {
+        if m.retx_on[slot] && m.now >= m.retx_next[slot] {
+            let has = if slot == 0 {
+                m.mine_prepare.on && !has_pqc_of_view(&m)
+            } else {
+                m.mine_commit.on
+            };
+            if !has {
+                m.retx_on[slot] = false;
+            } else {
+                let x = if slot == 0 { m.mine_prepare.vote } else { m.mine_commit.vote };
+                route(&m, &mut fx, &x);
+                let k = m.retx_k[slot] + 1;
+                m.retx_k[slot] = k;
+                m.retx_next[slot] = sat_add(m.now, pacemaker::retransmit_spacing(k, t_retx, cap));
+            }
+        }
+        slot += 1;
+    }
+}
+
+// on_tick (timers.rs): build, stage ladder, retransmits, the view timer, the rebroadcast
+// cadence, then execution retries. A phase resumes after the handler it started.
+fn tick(m: &mut Machine, fx: &mut Effects, phase: u32, h0: u64) {
+    if phase == 0 {
+        build_tick(&mut m, &mut fx);
+    }
+    if phase <= 1 && due(m.now, stage1_deadline(&m)) {
+        push_step(&mut m, s_tick(), h0, 2);
+        go_view(&mut m, t_raise_stage(), 1);
+        return;
+    }
+    if phase <= 2 && same_height(&m, h0) && due(m.now, stage2_deadline(&m)) {
+        push_step(&mut m, s_tick(), h0, 3);
+        go_view(&mut m, t_raise_stage(), 2);
+        return;
+    }
+    if phase <= 3 && same_height(&m, h0) {
+        retransmit_tick(&mut m, &mut fx);
+    }
+    if phase <= 4 && due(m.now, view_deadline(&m)) {
+        push_step(&mut m, s_tick(), h0, 5);
+        let view = m.view;
+        go_view(&mut m, t_sign_timeout(), view);
+        return;
+    }
+    if phase <= 5 && m.now >= sat_add(m.last_rebroadcast, m.settings.local.rebroadcast_interval) {
+        m.last_rebroadcast = m.now;
+        if !m.awaiting {
+            push_step(&mut m, s_tick(), h0, 6);
+            let h = m.height;
+            rebroadcast(&mut m, &mut fx, 0, h);
+            return;
+        }
+    }
+    let mut i: usize = 0;
+    while i < 4
+        decreases 4 - i
+    {
+        if m.ex_on[i] && m.ex_state[i] == 1 && m.ex_at[i] <= m.now {
+            let block = read32(&m.ex_block, i * 32);
+            let attempt = m.ex_attempt[i];
+            request_exec(&mut m, &mut fx, &block, attempt);
+        }
+        i += 1;
+    }
+}
+
+// Retry a retained quorum whose certificate was not formed (a local aggregation refusal):
+// the first such PrepareQC, else the first such TC. True when one was started.
+fn retry_certificate(m: &mut Machine) -> bool {
+    let n = n_of(&m);
+    let q = q_of(&m);
+    let mut idx: usize = 0;
+    while idx < 186
+        decreases 186 - idx
+    {
+        if m.pool_on[idx] && ((idx / 31) % 2) == 0 {
+            let view = m.pool_view[idx];
+            let block = read32(&m.pool_block, idx * 32);
+            let value = read32(&m.pool_value, idx * 32);
+            let mut count: usize = 0;
+            let mut s: usize = 0;
+            while s < n
+                decreases n - s
+            {
+                if pool_has(&m, VoteKind::Prepare, view, s as u32) {
+                    let i = pool_index(VoteKind::Prepare, view, s as u32);
+                    if read32(&m.pool_block, i * 32) == block
+                        && read32(&m.pool_value, i * 32) == value {
+                        count += 1;
+                    }
+                }
+                s += 1;
+            }
+            let stale = m.has_high_pqc && m.high_pqc.subject.view >= view;
+            if count >= q && !stale {
+                go_value(&mut m, t_try_form_qc(), VoteKind::Prepare, view, &block, &value);
+                return true;
+            }
+        }
+        idx += 1;
+    }
+    let mut s: usize = 0;
+    while s < n
+        decreases n - s
+    {
+        if m.to_on[s] {
+            let view = m.to_view[s];
+            let mut count: usize = 0;
+            let mut j: usize = 0;
+            while j < n
+                decreases n - j
+            {
+                if m.to_on[j] && m.to_view[j] == view {
+                    count += 1;
+                }
+                j += 1;
+            }
+            if count >= q && !(m.has_high_tc && m.high_tc.view >= view) {
+                go_view(&mut m, t_try_form_tc(), view);
+                return true;
+            }
+        }
+        s += 1;
+    }
+    false
+}
+
+fn rebroadcast(m: &mut Machine, fx: &mut Effects, phase: u32, h0: u64) {
+    if !same_height(&m, h0) {
+        return;
+    }
+    if phase == 0 {
+        push_step(&mut m, s_rebroadcast(), h0, 1);
+        retry_certificate(&mut m);
+        return;
+    }
+    if phase <= 1 && !m.mine_proposal {
+        push_step(&mut m, s_rebroadcast(), h0, 2);
+        resend_recorded(&mut m);
+        return;
+    }
+    if phase <= 2 {
+        push_step(&mut m, s_rebroadcast(), h0, 3);
+        go_code(&mut m, t_try_prepare());
+        return;
+    }
+    if phase <= 3 {
+        push_step(&mut m, s_rebroadcast(), h0, 4);
+        go_code(&mut m, t_try_commit());
+        return;
+    }
+    let mine_of_view = m.has_mine_timeout && m.mine_timeout.view == m.view;
+    if phase <= 4 && m.has_timeout_view && m.timeout_view == m.view && !mine_of_view {
+        push_step(&mut m, s_rebroadcast(), h0, 5);
+        let view = m.view;
+        go_view(&mut m, t_sign_timeout(), view);
+        return;
+    }
+    if m.has_timeout_view
+        && m.timeout_view == m.view
+        && m.has_mine_timeout
+        && m.mine_timeout.view == m.view {
+        let t = m.mine_timeout;
+        let mut buf = [0u8; 2048];
+        let len = timeout_bytes(&t, &mut buf);
+        let r = members_except_me(&m);
+        broadcast_frame(&m, &mut fx, r, &buf, len);
+    }
+}
+
+// ---- the run loop --------------------------------------------------------------------------
+
+fn dispatch(m: &mut Machine, fx: &mut Effects, t: &Task) {
+    let c = t.code;
+    if c == t_propose() {
+        do_propose(&mut m, &mut fx);
+    } else if c == t_propose_block() {
+        do_propose_block(&mut m, &mut fx, &t.block, t.flag);
+    } else if c == t_send_proposal() {
+        do_send_proposal(&mut m, &mut fx);
+    } else if c == t_finish_proposal() {
+        do_finish_proposal(&mut m, &mut fx, &t.sig, t.flag);
+    } else if c == t_accept_proposal() {
+        do_accept_proposal(&mut m, &mut fx, &t);
+    } else if c == t_maybe_execute() {
+        do_maybe_execute(&mut m, &mut fx);
+    } else if c == t_on_outcome() {
+        do_on_outcome(&mut m, &mut fx, &t.block);
+    } else if c == t_try_prepare() {
+        do_try_prepare(&mut m, &mut fx);
+    } else if c == t_cast_vote() {
+        do_cast_vote(&mut m, &mut fx, t.kind, &t.block, &t.value);
+    } else if c == t_vote_signed() {
+        do_vote_signed(&mut m, &mut fx, &t);
+    } else if c == t_pool_insert() {
+        do_pool_insert(&mut m, &t.vote);
+    } else if c == t_try_form_qc() {
+        do_try_form_qc(&mut m, t.kind, t.a, &t.block, &t.value);
+    } else if c == t_on_qc() {
+        do_on_qc(&mut m, &mut fx, &t.cert, t.b);
+    } else if c == t_try_commit() {
+        do_try_commit(&mut m, &mut fx);
+    } else if c == t_raise_stage() {
+        do_raise_stage(&mut m, &mut fx, t.a);
+    } else if c == t_sign_timeout() {
+        do_sign_timeout(&mut m, &mut fx, t.a);
+    } else if c == t_timeout_signed() {
+        do_timeout_signed(&mut m, &mut fx, &t.timeout);
+    } else if c == t_timeout_insert() {
+        do_timeout_insert(&mut m, &t.timeout);
+    } else if c == t_join() {
+        do_join(&mut m);
+    } else if c == t_try_form_tc() {
+        do_try_form_tc(&mut m, t.a);
+    } else if c == t_on_verified_tc() {
+        do_on_verified_tc(&mut m, &mut fx, &t.tc, t.flag);
+    } else if c == t_commit_height() {
+        do_commit_height(&mut m, &mut fx, &t.cert, t.b);
+    } else if c == t_enter_height() {
+        do_enter_height(&mut m, &mut fx, t.a, t.flag);
+    }
+}
+
+fn resume(m: &mut Machine, fx: &mut Effects, f: &Frame) {
+    let step = f.step;
+    if step == s_tick() {
+        tick(&mut m, &mut fx, f.phase, f.h0);
+        return;
+    }
+    if step == s_rebroadcast() {
+        rebroadcast(&mut m, &mut fx, f.phase, f.h0);
+        return;
+    }
+    if step == s_restore() {
+        restore_round(&mut m, &mut fx, f.phase, f.h0);
+        return;
+    }
+    if step == s_body() {
+        after_body(&mut m, &f.block, f.phase, f.h0);
+        return;
+    }
+    if step == s_status() {
+        status_tail(&mut m, f.phase, f.h0);
+        return;
+    }
+    if step == s_proposal() {
+        proposal_tail(&mut m, &mut fx, f.h0);
+        return;
+    }
+    if !same_height(&m, f.h0) {
+        return;
+    }
+    if step == s_pool_form() {
+        go_value(&mut m, t_try_form_qc(), f.kind, f.view, &f.block, &f.value);
+    } else if step == s_commit() {
+        go_code(&mut m, t_try_commit());
+    } else if step == s_join() {
+        go_code(&mut m, t_join());
+    } else if step == s_timeout_insert() {
+        let t = m.deferred_timeout;
+        go_timeout(&mut m, t_timeout_insert(), &t);
+    }
+}
+
+// Run tasks and continuations until none is left or a signature is requested.
+fn run(m: &mut Machine, fx: &mut Effects) {
+    let mut guard: u32 = 0;
+    while guard < 4096
+        decreases 4096 - guard
+    {
+        if m.pending.on || m.halted {
+            return;
+        }
+        if m.has_next {
+            let t = m.next;
+            m.has_next = false;
+            dispatch(&mut m, &mut fx, &t);
+        } else if m.frame_len > 0 {
+            let top = m.frame_len - 1;
+            let f = frame_load(&m, top);
+            m.frame_len = top;
+            resume(&mut m, &mut fx, &f);
+        } else {
+            return;
+        }
+        guard += 1;
+    }
+    fx.overflow = true;
+}
+
+fn complete(m: &mut Machine, sig: &[u8; 96]) {
+    let p = m.pending;
+    m.pending.on = false;
+    let r = p.request;
+    if r.kind == SignKind::Prepare || r.kind == SignKind::Commit {
+        let mut t = task(t_vote_signed());
+        t.kind = if r.kind == SignKind::Prepare { VoteKind::Prepare } else { VoteKind::Commit };
+        t.block = r.block;
+        t.value = r.value;
+        t.sig = sig;
+        t.flag = r.kind == SignKind::Prepare;
+        go(&mut m, t);
+        return;
+    }
+    if r.kind == SignKind::Timeout {
+        let t = own_timeout(&m, r.view, p.has_high, &p.high, &sig);
+        if p.restore {
+            m.has_mine_timeout = true;
+            m.mine_timeout = t;
+            return;
+        }
+        go_timeout(&mut m, t_timeout_signed(), &t);
+        return;
+    }
+    let mut t = task(t_finish_proposal());
+    t.sig = sig;
+    t.flag = true;
+    go(&mut m, t);
+}
+
+fn clear(fx: &mut Effects) {
+    fx.output_count = 0;
+    fx.record_count = 0;
+    fx.frame_count = 0;
+    fx.has_sign = false;
+    fx.publish_has_justify = false;
+    fx.publish_has_parent = false;
+    fx.overflow = false;
+    fx.deadline = max64();
+}
+
+// Clears `fx`, advances the clock and says whether the input may run.
+fn begin(m: &mut Machine, now: u64, fx: &mut Effects) -> bool {
+    clear(&mut fx);
+    if now > m.now {
+        m.now = now;
+    }
+    !m.halted && !m.pending.on
+}
+
+fn end(m: &mut Machine, fx: &mut Effects) {
+    run(&mut m, &mut fx);
+    fx.deadline = next_wakeup(&m);
+}
+
+// ---- public interface --------------------------------------------------------------------
+
+pub fn new_effects() -> Effects {
+    Effects {
+        output_count: 0,
+        out_kind: [0u8; 32],
+        out_height: [0u64; 32],
+        out_view: [0u64; 32],
+        out_block: [0u8; 1024],
+        out_value: [0u8; 1024],
+        out_index: [0usize; 32],
+        out_to: [0u8; 992],
+        out_count: [0usize; 32],
+        record_count: 0,
+        record0: qc_wire::empty_record(),
+        record1: qc_wire::empty_record(),
+        record2: qc_wire::empty_record(),
+        record3: qc_wire::empty_record(),
+        frames: [0u8; 24576],
+        frame_len: [0usize; 12],
+        frame_count: 0,
+        has_sign: false,
+        sign: blank_request(),
+        publish_signature: [0u8; 96],
+        publish_has_justify: false,
+        publish_justify: blank_tc(),
+        publish_has_parent: false,
+        publish_parent: blank_cert(),
+        deadline: max64(),
+        overflow: false,
+    }
+}
+
+pub fn output(fx: &Effects, i: usize) -> Output {
+    let k = i % 32;
+    let mut to = [0u8; 31];
+    let mut j: usize = 0;
+    while j < 31
+        decreases 31 - j
+    {
+        to[j] = fx.out_to[k * 31 + j];
+        j += 1;
+    }
+    Output {
+        kind: code_kind(fx.out_kind[k]),
+        height: fx.out_height[k],
+        view: fx.out_view[k],
+        block: read32(&fx.out_block, k * 32),
+        outcome: read32(&fx.out_value, k * 32),
+        index: fx.out_index[k],
+        to: to,
+        count: fx.out_count[k],
+    }
+}
+
+pub fn no_headers() -> Headers {
+    Headers { count: 0, height: [0u64; 64], skipped: [0u32; 64], listed: [0u32; 64] }
+}
+
+pub fn persisted(fx: &Effects, i: usize) -> SafetyRecord {
+    if i == 0 {
+        return fx.record0;
+    }
+    if i == 1 {
+        return fx.record1;
+    }
+    if i == 2 {
+        return fx.record2;
+    }
+    fx.record3
+}
+
+fn retained_signatures_verify(m: &Machine, rec: &SafetyRecord) -> bool {
+    let me = own(&m);
+    if rec.has_prepare_signature && m.settings.scheme == Scheme::Simulated {
+        let mut pre = [0u8; 192];
+        let len = round_crypto::vote_preimage(
+            VoteKind::Prepare,
+            rec.context,
+            rec.prepare_view,
+            &rec.prepare_block,
+            &rec.prepare_result,
+            &mut pre,
+        );
+        if !sim_verify(&m, me, &pre, len, &rec.prepare_signature) {
+            return false;
+        }
+    }
+    if rec.has_proposal_signature {
+        let attach = round_crypto::attachment_digest(
+            m.settings.scheme,
+            rec.has_justify,
+            &rec.justify,
+            rec.has_parent,
+            &rec.parent,
+        );
+        if !verify_proposal(
+            &m,
+            me,
+            rec.context,
+            rec.proposal_view,
+            &rec.proposal_block,
+            &attach,
+            &rec.proposal_signature,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+// R4 / E2: the record agrees with the block store and its retained signatures verify.
+fn record_matches_tip(m: &Machine, rec: &SafetyRecord) -> bool {
+    if rec.context.height != sat_add(m.tip.height, 1)
+        || !same_epoch(rec.context, m.committee.context) {
+        return false;
+    }
+    if rec.has_parent {
+        let q = rec.parent;
+        if m.tip.height == m.settings.genesis
+            || q.subject.kind != VoteKind::Commit
+            || q.subject.context.height != m.tip.height
+            || q.block_hash != m.tip.block
+            || q.execution_result != m.tip.outcome
+            || !verify_qc(&m, &q) {
+            return false;
+        }
+    } else if m.tip.height != m.settings.genesis {
+        return false;
+    }
+    retained_signatures_verify(&m, &rec)
+}
+
+pub fn start(
+    committee: &Committee,
+    settings: &Settings,
+    has_roster: bool,
+    roster: &AdmittedRoster,
+    now: u64,
+    tip: &Tip,
+    has_record: bool,
+    record: &SafetyRecord,
+    headers: &Headers,
+    fx: &mut Effects,
+) -> Machine {
+    clear(&mut fx);
+    let n = if committee.seats > 31 { 31 } else { committee.seats };
+    let t_max_eff = pacemaker::effective_t_max(&settings.local, &settings.chain, n);
+    let mut m = Machine {
+        committee: committee,
+        settings: settings,
+        has_roster: has_roster,
+        roster: roster,
+        perm: round_crypto::permutation(
+            settings.scheme,
+            committee.context,
+            &committee.leader_seed,
+            &committee.keys,
+            committee.key_len,
+            n,
+        ),
+        now: now,
+        halted: false,
+        tip: tip,
+        tip_exec_ok: false,
+        tip_exec_pending: false,
+        applied: tip.height,
+        skip_last: [0u64; 31],
+        skip_prev: [0u64; 31],
+        seen_on: [false; 8],
+        seen_block: [0u8; 256],
+        seen_mask: [0u32; 8],
+        seen_listed: [0u32; 8],
+        height: tip.height,
+        view: 0,
+        awaiting: true,
+        demoted: 0,
+        nd: [0u8; 31],
+        active: 0,
+        k0: 0,
+        order: [0u8; 31],
+        t_enter: now,
+        has_t_prop: false,
+        t_prop: 0,
+        has_t_body: false,
+        t_body: 0,
+        late_entry: false,
+        stage: 0,
+        hint: 0,
+        has_t_ready: false,
+        t_ready: 0,
+        has_t_pqc: false,
+        t_pqc: 0,
+        has_t_lastvote: false,
+        t_lastvote: 0,
+        retx_on: [false; 2],
+        retx_next: [0u64; 2],
+        retx_k: [0u32; 2],
+        retx_sent: [0u64; 2],
+        build: 0,
+        build_at: 0,
+        repropose: false,
+        has_resend: false,
+        resend_block: [0u8; 32],
+        signs: false,
+        has_safety: false,
+        safety: qc_wire::empty_record(),
+        has_timeout_view: false,
+        timeout_view: 0,
+        held: blank_held(),
+        mine_prepare: blank_slot(),
+        mine_commit: blank_slot(),
+        has_mine_timeout: false,
+        mine_timeout: blank_timeout(),
+        mine_proposal: false,
+        pool_on: [false; 186],
+        pool_view: [0u64; 186],
+        pool_block: [0u8; 5952],
+        pool_value: [0u8; 5952],
+        pool_sig: [0u8; 17856],
+        answered_view: [0u64; 3],
+        answered_mask: [0u32; 3],
+        answered_on: [false; 3],
+        to_on: [false; 31],
+        to_view: [0u64; 31],
+        to_sig: [0u8; 2976],
+        to_has_high: [false; 31],
+        to_high_view: [0u64; 31],
+        to_high_block: [0u8; 992],
+        to_high_value: [0u8; 992],
+        to_high_bitmap: [0u8; 124],
+        to_high_bits: [0usize; 31],
+        to_high_sig: [0u8; 2976],
+        has_high_pqc: false,
+        high_pqc: blank_cert(),
+        has_high_tc: false,
+        high_tc: blank_tc(),
+        ex_on: [false; 4],
+        ex_block: [0u8; 128],
+        ex_state: [0u8; 4],
+        ex_since: [0u64; 4],
+        ex_at: [0u64; 4],
+        ex_attempt: [0u32; 4],
+        ex_value: [0u8; 128],
+        bodies: [0u8; 256],
+        body_on: [false; 8],
+        wants: [0u8; 256],
+        want_on: [false; 8],
+        pm: pacemaker::new_pacemaker(&settings.local, t_max_eff),
+        last_rebroadcast: now,
+        peer_known: [false; 31],
+        peer_has_status: [false; 31],
+        peer_status_at: [0u64; 31],
+        peer_committed: [0u64; 31],
+        work_held: false,
+        work_at: 0,
+        accepted_at: 0,
+        pending: blank_pending(),
+        fr_step: [0u8; 32],
+        fr_h0: [0u64; 32],
+        fr_phase: [0u32; 32],
+        fr_kind: [0u8; 32],
+        fr_view: [0u64; 32],
+        fr_block: [0u8; 1024],
+        fr_value: [0u8; 1024],
+        frame_len: 0,
+        has_next: false,
+        next: task(0),
+        deferred_timeout: blank_timeout(),
+        deferred_status: blank_status(),
+        dp_view: 0,
+        dp_block: [0u8; 32],
+        dp_attach: [0u8; 32],
+        dp_sig: [0u8; 96],
+        dp_has_justify: false,
+        dp_justify: blank_tc(),
+        dp_defect: false,
+        has_restore: false,
+        restore_record: qc_wire::empty_record(),
+        guard_refusals: 0,
+    };
+    let plan = view_change::classify(has_record, record.context.height, tip.height);
+    if plan == RestartPlan::Resume {
+        if !m.tip.has_qc && record.has_parent {
+            m.tip.has_qc = true;
+            m.tip.qc = record.parent;
+        }
+        if !record_matches_tip(&m, &record) {
+            m.halted = true;
+            fx.deadline = max64();
+            return m;
+        }
+        m.signs = true;
+        m.has_restore = true;
+        m.restore_record = record;
+    } else if plan == RestartPlan::Past {
+        m.signs = true;
+    }
+    if (committee.own as usize) >= n {
+        m.signs = false;
+    }
+    let mut i: usize = 0;
+    while i < headers.count && i < 64
+        decreases 64 - i
+    {
+        if headers.height[i] <= tip.height {
+            remember_header(&mut m, headers.height[i], headers.skipped[i], headers.listed[i]);
+        }
+        i += 1;
+    }
+    compute_topology(&mut m, tip.height);
+    let mut t = task(t_enter_height());
+    t.a = sat_add(tip.height, 1);
+    t.flag = true;
+    go(&mut m, t);
+    end(&mut m, &mut fx);
+    m
+}
+
+fn blank_status() -> qc_wire::Status {
+    qc_wire::Status {
+        instance: [0u8; 32],
+        height: 0,
+        view: 0,
+        has_committed: false,
+        committed: blank_cert(),
+        has_high_pqc: false,
+        high_pqc: blank_cert(),
+        has_high_tc: false,
+        high_tc: blank_tc(),
+        has_proposal_hash: false,
+        proposal_hash: [0u8; 32],
+        want_proposal: false,
+        has_probe: false,
+        probe: 0,
+        has_echo: false,
+        echo_epoch: 0,
+        echo_epoch_context: [0u8; 32],
+        echo_nonce: 0,
+        echo_key: [0u8; 48],
+        echo_signature: [0u8; 96],
+    }
+}
+
+fn round_message(m: &mut Machine, fx: &mut Effects, seat: u32, data: &[u8], used: usize) {
+    let part = match qc_wire::wire_part(&data, used) {
+        Some(v) => v,
+        None => {
+            return;
+        }
+    };
+    let instance = m.committee.context.instance;
+    if part.tag == 5 {
+        let s = match qc_wire::decode_status_span(&data, part.start, part.end) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if s.instance == instance {
+            on_status(&mut m, seat, &s);
+        }
+        return;
+    }
+    if m.awaiting {
+        return;
+    }
+    if part.tag == 0 {
+        let pf = match qc_wire::decode_proposal(&data, used) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if pf.instance != instance || pf.height <= m.tip.height {
+            return;
+        }
+        if pf.height == m.height {
+            on_proposal(&mut m, &mut fx, &data, &pf);
+            return;
+        }
+        if pf.height == sat_add(m.height, 1) {
+            if !pf.has_parent
+                || pf.parent.subject.kind != VoteKind::Commit
+                || pf.parent.subject.context.height != m.height {
+                return;
+            }
+            // Entering the next height signs nothing (it only schedules a build), so the
+            // proposal is taken up right after the commit.
+            let c = pf.parent;
+            go_cert(&mut m, t_commit_height(), &c, 2);
+            run(&mut m, &mut fx);
+            if !m.awaiting && !m.pending.on && m.height == pf.height && !m.halted {
+                on_proposal(&mut m, &mut fx, &data, &pf);
+            }
+        }
+        return;
+    }
+    if part.tag == 1 {
+        let x = match qc_wire::decode_vote(&data, part.start, part.end) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if x.subject.context.instance == instance && x.subject.context.height == m.height {
+            on_vote(&mut m, &mut fx, &x);
+        }
+        return;
+    }
+    if part.tag == 2 {
+        let c = match qc_wire::decode(&data, part.start, part.end) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if c.subject.context.instance == instance && c.subject.context.height == m.height {
+            go_cert(&mut m, t_on_qc(), &c, 0);
+        }
+        return;
+    }
+    if part.tag == 3 {
+        let t = match qc_wire::decode_timeout_vote_span(&data, part.start, part.end) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if t.context.instance == instance && t.context.height == m.height {
+            on_timeout(&mut m, &mut fx, &t);
+        }
+        return;
+    }
+    if part.tag == 4 {
+        let tc = match qc_wire::decode_tc_span(&data, part.start, part.end) {
+            Some(v) => v,
+            None => {
+                return;
+            }
+        };
+        if tc.context.instance == instance && tc.context.height == m.height {
+            on_tc(&mut m, &tc);
+        }
+    }
+}
+
+pub fn on_message(
+    m: &mut Machine,
+    now: u64,
+    seat: u32,
+    frame: &[u8],
+    used: usize,
+    fx: &mut Effects,
+) {
+    let ok = begin(&mut m, now, &mut fx);
+    if ok && used <= frame.len() && (seat as usize) < n_of(&m) {
+        round_message(&mut m, &mut fx, seat, &frame, used);
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_timer(m: &mut Machine, now: u64, fx: &mut Effects) {
+    let ok = begin(&mut m, now, &mut fx);
+    if ok {
+        let h0 = m.height;
+        tick(&mut m, &mut fx, 0, h0);
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_executed(
+    m: &mut Machine,
+    now: u64,
+    block: &[u8; 32],
+    valid: bool,
+    invalid: bool,
+    outcome: &[u8; 32],
+    fx: &mut Effects,
+) {
+    let ok = begin(&mut m, now, &mut fx);
+    if !ok {
+        end(&mut m, &mut fx);
+        return;
+    }
+    if m.tip.block == block && m.tip_exec_pending {
+        m.tip_exec_pending = false;
+        if valid && m.tip.outcome == outcome {
+            m.tip_exec_ok = true;
+            if !m.awaiting {
+                go_code(&mut m, t_maybe_execute());
+            }
+        }
+        end(&mut m, &mut fx);
+        return;
+    }
+    let i = exec_find(&m, &block);
+    if i == 4 || m.ex_state[i] != 0 {
+        end(&mut m, &mut fx);
+        return;
+    }
+    let since = m.ex_since[i];
+    let attempt = m.ex_attempt[i];
+    let elapsed = sat_sub(m.now, since);
+    pacemaker::record_exec(&mut m.pm, elapsed);
+    if valid {
+        m.ex_state[i] = 2;
+        write32(&mut m.ex_value, i * 32, &outcome);
+        go_block(&mut m, t_on_outcome(), &block, false);
+    } else if invalid {
+        m.ex_state[i] = 3;
+        go_block(&mut m, t_on_outcome(), &block, false);
+    } else {
+        m.ex_state[i] = 1;
+        m.ex_at[i] = sat_add(
+            m.now,
+            pacemaker::exec_retry_delay(attempt, m.settings.local.rebroadcast_interval),
+        );
+        m.ex_attempt[i] = attempt + 1;
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_authored(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    view: u64,
+    block: &[u8; 32],
+    fx: &mut Effects,
+) {
+    let ok = begin(&mut m, now, &mut fx);
+    let justified = view > 0;
+    let usable = ok
+        && !m.awaiting
+        && m.build == 2
+        && height == m.height
+        && view == m.view
+        && leader_eligible(&m)
+        && (!justified || tc_justifies_view(&m));
+    if usable {
+        let tc = m.high_tc;
+        let rule = fresh_rule(&m, view, justified, &tc);
+        let mut mask = 0u32;
+        let mut i: usize = 0;
+        while i < rule.count && i < 31
+            decreases 31 - i
+        {
+            mask |= seat_bit(rule.seats[i] as u32);
+            i += 1;
+        }
+        note_seen(&mut m, &block, mask, (rule.count & 255) as u32);
+        go_block(&mut m, t_propose_block(), &block, justified);
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_built(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    view: u64,
+    payload: bool,
+    fx: &mut Effects,
+) {
+    let ok = begin(&mut m, now, &mut fx);
+    if ok && !m.awaiting && m.build == 2 && height == m.height && view == m.view {
+        if payload {
+            m.build_at = max64();
+        } else {
+            m.build = 3;
+            m.build_at = sat_add(m.now, m.settings.chain.payload_retry_interval);
+        }
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_body(m: &mut Machine, now: u64, height: u64, block: &[u8; 32], fx: &mut Effects) {
+    let ok = begin(&mut m, now, &mut fx);
+    if ok && height == m.height && !m.awaiting && wanted(&m, &block) {
+        put_body(&mut m, &block);
+        let h0 = m.height;
+        after_body(&mut m, &block, 0, h0);
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_applied(
+    m: &mut Machine,
+    now: u64,
+    height: u64,
+    block: &[u8; 32],
+    skipped: u32,
+    listed: u32,
+    fx: &mut Effects,
+) {
+    let ok = begin(&mut m, now, &mut fx);
+    let committed = (height == m.tip.height && m.tip.block == block) || height < m.tip.height;
+    if ok && height == sat_add(m.applied, 1) && committed {
+        m.applied = height;
+        remember_header(&mut m, height, skipped, listed);
+        if !m.awaiting && sat_add(height, 1) == m.height {
+            go_code(&mut m, t_maybe_execute());
+        }
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_signed(m: &mut Machine, now: u64, signature: &[u8; 96], fx: &mut Effects) {
+    clear(&mut fx);
+    if now > m.now {
+        m.now = now;
+    }
+    if m.pending.on && !m.halted {
+        complete(&mut m, &signature);
+    }
+    end(&mut m, &mut fx);
+}
+
+pub fn on_sign_failed(m: &mut Machine, now: u64, fx: &mut Effects) {
+    clear(&mut fx);
+    if now > m.now {
+        m.now = now;
+    }
+    m.pending.on = false;
+    m.has_next = false;
+    m.frame_len = 0;
+    end(&mut m, &mut fx);
+}
+
+pub fn on_work(m: &mut Machine, now: u64, held: bool) {
+    if now > m.now {
+        m.now = now;
+    }
+    m.work_held = held;
+    m.work_at = m.now;
+}
+
+pub fn attested_set(m: &Machine) -> Attested {
+    no_attested()
+}
+
+pub fn skipped_leaders(
+    m: &Machine,
+    view: u64,
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+) -> Attested {
+    let rule = fresh_rule(&m, view, has_justify, &justify);
+    let mut mask = 0u32;
+    let mut i: usize = 0;
+    while i < rule.count && i < 31
+        decreases 31 - i
+    {
+        mask |= seat_bit(rule.seats[i] as u32);
+        i += 1;
+    }
+    Attested { count: (rule.count & 255) as u32, seats: mask }
+}
+
+pub fn summary(m: &Machine) -> Summary {
+    Summary {
+        height: m.height,
+        view: m.view,
+        has_lock: m.has_high_pqc,
+        lock_view: m.high_pqc.subject.view,
+        lock_block: m.high_pqc.block_hash,
+        lock_result: m.high_pqc.execution_result,
+        has_high_tc: m.has_high_tc,
+        high_tc_view: m.high_tc.view,
+        has_timeout: m.has_timeout_view,
+        timeout_view: m.timeout_view,
+        awaiting: m.awaiting,
+        halted: m.halted,
+        guard_refusals: m.guard_refusals,
+    }
+}
+
+pub fn leader(m: &Machine, view: u64) -> u32 {
+    leader_at(&m, view)
+}
+
+pub fn tip(m: &Machine) -> Tip {
+    m.tip
+}
+
+#[test]
+fn a_view_timeout_is_persisted_before_it_is_signed_and_noise_is_ignored() {
+    let ctx = Context { instance: [7u8; 32], epoch: 0, epoch_context: [224u8; 32], height: 0 };
+    let mut keys = [0u8; 1488];
+    let mut s: usize = 0;
+    while s < 4
+        decreases 4 - s
+    {
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            keys[s * 48 + j] = (s + 1) as u8;
+            j += 1;
+        }
+        s += 1;
+    }
+    let committee = Committee {
+        context: ctx,
+        seats: 4,
+        keys: keys,
+        key_len: 32,
+        own: 1,
+        record_key: [2u8; 48],
+        leader_seed: [226u8; 32],
+    };
+    let settings = Settings {
+        scheme: Scheme::Simulated,
+        genesis: 0,
+        window: 128,
+        local: LocalParams {
+            t_base: 2000,
+            t_max: 30000,
+            start_cap: 4,
+            decay_after: 8,
+            rebroadcast_interval: 500,
+            status_keepalive: 5000,
+            build_timeout: 200,
+            fetch_retry: 250,
+            sync_batch: 16,
+            sync_retry: 1000,
+            sync_max_bytes: 4194304,
+            max_observers: 0,
+        },
+        chain: ChainParams {
+            block_time: 1000,
+            payload_retry_interval: 5000,
+            e_max: 4000,
+            a_max: 1000,
+            max_block_bytes: 16777216,
+            epoch_length: 3600,
+        },
+    };
+    let mut record = qc_wire::empty_record();
+    record.context = Context {
+        instance: [7u8; 32],
+        epoch: 0,
+        epoch_context: [224u8; 32],
+        height: 1,
+    };
+    record.key = [2u8; 48];
+    let tip = Tip {
+        height: 0,
+        block: [3u8; 32],
+        outcome: [4u8; 32],
+        has_qc: false,
+        qc: blank_cert(),
+    };
+    let roster = qc_wire::empty_roster();
+    let headers = no_headers();
+    let mut fx = new_effects();
+    let mut m = start(
+        &committee,
+        &settings,
+        false,
+        &roster,
+        1000000,
+        &tip,
+        true,
+        &record,
+        &headers,
+        &mut fx,
+    );
+    assert !fx.has_sign;
+    assert fx.output_count == 0;
+    assert fx.deadline != 18446744073709551615u64;
+    let noise = [1u8, 2, 3, 4];
+    on_message(&mut m, 1000001, 2, &noise, 4, &mut fx);
+    assert fx.output_count == 0;
+    assert !fx.has_sign;
+    on_timer(&mut m, 1100000, &mut fx);
+    assert fx.has_sign;
+    assert fx.sign.kind == SignKind::Timeout;
+    assert fx.sign.view == 0;
+    // A view-0 leader also asks for its build first; the record is the last output.
+    let first = output(&fx, fx.output_count - 1);
+    assert fx.record_count == 1;
+    assert first.index == 0;
+    assert first.kind == OutputKind::Persist;
+    assert fx.record0.has_timeout;
+    assert fx.record0.timeout_view == 0;
+    let mut key = [0u8; 48];
+    let mut j: usize = 0;
+    while j < 32
+        decreases 32 - j
+    {
+        key[j] = 2;
+        j += 1;
+    }
+    let r = fx.sign;
+    let sig = round_crypto::fake_sig(&key, 32, &r.preimage, r.len);
+    on_signed(&mut m, 1100000, &sig, &mut fx);
+    // The timeout goes out, then the same tick's rebroadcast cadence (also due) re-sends it.
+    let sent = output(&fx, 0);
+    let again = output(&fx, 1);
+    assert fx.output_count == 2;
+    assert sent.kind == OutputKind::Broadcast;
+    assert sent.count == 3;
+    assert sent.index == 0;
+    assert again.kind == OutputKind::Broadcast;
+    assert fx.frame_len[1] == fx.frame_len[0];
+    let part = qc_wire::wire_part(&fx.frames, fx.frame_len[0]);
+    let tag = match part {
+        Some(p) => p.tag,
+        None => 99,
+    };
+    assert tag == 3;
+    let st = summary(&m);
+    assert st.has_timeout;
+    assert st.timeout_view == 0;
+    assert st.guard_refusals == 0;
+}

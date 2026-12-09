@@ -232,8 +232,9 @@ pub fn restore_timeout(r: &mut Round) -> Out
 /// A verified TC of this height for `tc_view` with its optional high_pqc: the lock rises
 /// to the high_pqc (no Commit, no round sync from it), then the round enters tc_view + 1.
 /// Nothing is written: the record takes the lock and high_tc at its next write. A TC of
-/// view u64::MAX is refused whole: no view follows it, and Rust (which skips only the
-/// advance) would hold a lock above its view. It needs q honest timeouts of that view.
+/// view u64::MAX is refused whole, as in Rust since 9bf7f33ccd: no view follows it, and
+/// taking only its high_pqc would hold a lock above the view. Forming it needs q timeouts
+/// of view u64::MAX, which no honest execution reaches (2^64 − 1 view changes of one height).
 pub fn enter_tc(r: &mut Round, tc_view: u64, has_high: bool, high: &Value) -> Out
     requires has_high ==> high.view <= tc_view
     ensures result.sign == Sign::Nothing && !result.persist
