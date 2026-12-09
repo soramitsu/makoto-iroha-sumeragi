@@ -1,29 +1,29 @@
--- @goal round_core::restore_timeout#s22.postcondition.1 sha256:4405c85a8826d4c6b9a08fe7c101e069ae6b8938772b78ee5f7f3ac3bad44dfc
+-- @goal round_core::restore_timeout#s22.postcondition.1 sha256:8a4927d95944d9f76951bbbbfd57ca41eca67b09c1df74d469b78886b9ccfa92
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 subst_vars <;> simp
 
--- @goal round_core::restore_timeout#s22.postcondition.2 sha256:f4a448975a2c864a79245039ca141396752a4259a02626e8b809c6cf66747237
+-- @goal round_core::restore_timeout#s22.postcondition.2 sha256:6add3a18b150165a32c396c80756bbadf72ea7d8032528606ac4e3fb150ee534
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 subst_vars <;> simp
 
--- @goal round_core::restore_timeout#s22.postcondition.3 sha256:54298de1606e780500ca098a31a085f0e619afb5737119c96d881d751e78fd27
+-- @goal round_core::restore_timeout#s22.postcondition.3 sha256:6c4c85d84557dbf2cd4eeb143435a9118605d1aaf0e79ec69a13217648972631
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 cases t3_0 <;> cases t6_0 <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> simp_all
 
--- @goal round_core::restore_timeout#s22.postcondition.4 sha256:f9b32f448f9adf29ef2b0432336040a8d5cff072a700c72ffe651eb6663c8dde
+-- @goal round_core::restore_timeout#s22.postcondition.4 sha256:2168da9a9b1f5a46e6d2ef3e679be64eb05566e7f2f5600c244d69629e92dc12
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 cases t3_0 <;> cases t6_0 <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> simp_all
 
--- @goal round_core::restore_timeout#s22.postcondition.5 sha256:76a8608a205dcba1649d7e8cc0199f9b366da499f08e4bfb91588b693c17627e
+-- @goal round_core::restore_timeout#s22.postcondition.5 sha256:0a159f57e015b2bfe2ea4911a4189e4f5fc87918505cfde70261f171ec7a78a9
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 cases t3_0 <;> cases t6_0 <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> simp_all
 
--- @goal round_core::restore_timeout#s22.postcondition.6 sha256:903b3af246ee40a83489b083ef5c49f176c602b74bd6addfb2c1b0edbc6da092
+-- @goal round_core::restore_timeout#s22.postcondition.6 sha256:57a7cb1c6fa0f39b532b8a83be4b1780a09e479a9ec6cd3ff55a5522582c94e0
 intro x0_r cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 x1_r x2_r x3_r cr13 t7_0 x0_vote t8_0 x1_vote t9_0 t10_0 t11_0 t12_0 t13_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40
 clear h40 h34 h32 h28 h25 h20 h7 h2 h1
 intro hc

@@ -1,4 +1,4 @@
--- @goal pacemaker::sat_mul#s8.overflow.1 sha256:6b317f012a4d877fcb3e91945771cce60ddee013922a0633b91bcac9e7968502
+-- @goal pacemaker::sat_mul#s8.overflow.1 sha256:a242d623da771d579e3a5becd26ee6b3283ff1d286a43a42dab4f782c14e1d94
 intro a b
 intros
 have nonneg : 0 ≤ a * b := Int.mul_nonneg (by omega) (by omega)
@@ -18,7 +18,7 @@ by_cases ha : a = 0
     exact hb
   simp_all <;> omega
 
--- @goal pacemaker::sat_mul#s9.postcondition.1 sha256:d8de1fcd92ac13e117332f4a8e63f4033c63005b768210c66003d4c79a3aa8eb
+-- @goal pacemaker::sat_mul#s9.postcondition.1 sha256:6e5b95c7731b07d11dd3006e906598f61057bf9b9356ae5c6357aa8fce9bf559
 intro a b
 intros
 have nonneg : 0 ≤ a * b := Int.mul_nonneg (by omega) (by omega)
