@@ -15,12 +15,29 @@ use round_crypto::Scheme;
 /// (the timeout its high QC view) and a retained signature is never dropped or changed.
 /// A record that reserves a new timeout view carries a high QC of at least the lock written
 /// with it (SR8, SR25), so the lock behind a Commit is never hidden from a later TC; the
-/// recorded timeout is re-signed unchanged after the lock rises. The guard does not verify
-/// certificates and does not apply the voter TC rule (SR10); the round machine does.
+/// recorded timeout is re-signed unchanged after the lock rises.
 /// A request is signed only when the durable record reserves exactly its value at its view
 /// and its preimage is the canonical one of that value. A Prepare or Commit is refused at or
 /// below a recorded timeout (SR4, SR6). Every rule accepts each transition and signature of
 /// stock Rust in the round-machine traces (conformance/round_machine).
+///
+/// What the guard defends against, given only the two records and the request: a faulty or
+/// compromised machine that would sign two different values for one height, view and
+/// phase; sign anything its durable record does not reserve; rewrite, lower or drop a
+/// reservation, a lock or a retained signature; reserve a timeout whose high QC hides the
+/// lock written with it; or move the record to another key, epoch or lower height. These
+/// hold whatever certificates the machine accepted.
+///
+/// What it does not defend against. It reads certificates only as values: it never checks
+/// an aggregate signature, a bitmap's quorum or a signer's admission, so a machine that
+/// accepts a forged PrepareQC, TimeoutCert or parent CommitQC can record a lock, high TC or
+/// parent the committee never formed, and the guard will then cover a Commit, a justified
+/// Prepare or a timeout built on it. It does not apply SR10 (a TC-justified proposal must be
+/// the block of the TC's high PrepareQC, with that QC's execution result), so it covers a
+/// Prepare of another block in such a view, which a correct voter would refuse. It does not choose views, leaders or proposals and does not check
+/// that a proposal's block executes to the value it reserves. It has no clock, so it cannot
+/// see a vote that is late or early. Its safety is per key and per record: two custodies of
+/// one key, or a record restored from an older copy, defeat it.
 pub enum Verdict {
     Allowed,
     /// Another instance, epoch, epoch context or key.
