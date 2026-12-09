@@ -1,0 +1,301 @@
+// Replays reducer calls derived from stock Rust Core traces (compare.py) through round_core.
+// Input: little-endian u64 words, one command at a time (see compare.py `Calls`); a hash is
+// a small id carried in the first eight bytes of its 32-byte array. Each command prints one
+// line: the step's output, the record it returned and the round state after it.
+use round_core::Durable;
+use round_core::Justify;
+use round_core::Out;
+use round_core::Round;
+use round_core::Sign;
+use round_core::Value;
+
+fn read_word() -> Option<u64>
+    uses io
+{
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        let byte = match read_byte() {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        value = value | ((byte as u64) << (8 * i));
+        i += 1;
+    }
+    Some(value)
+}
+
+fn word() -> u64
+    uses io
+{
+    match read_word() {
+        Some(v) => v,
+        None => 18446744073709551615u64,
+    }
+}
+
+fn hash_of(id: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        out[i as usize] = ((id >> (8 * i)) & 255) as u8;
+        i += 1;
+    }
+    out
+}
+
+fn id_of(hash: &[u8; 32]) -> u64 {
+    let mut value = 0u64;
+    let mut i: u32 = 0;
+    while i < 8
+        decreases 8 - i
+    {
+        value = value | ((hash[i as usize] as u64) << (8 * i));
+        i += 1;
+    }
+    value
+}
+
+fn read_value() -> Value
+    uses io
+{
+    let view = word();
+    let block = word();
+    let outcome = word();
+    Value { view: view, block: hash_of(block), outcome: hash_of(outcome) }
+}
+
+fn print_value(v: &Value)
+    uses io
+{
+    print_uint(v.view);
+    print_str(":");
+    print_uint(id_of(&v.block));
+    print_str(":");
+    print_uint(id_of(&v.outcome));
+}
+
+fn print_flag(b: bool)
+    uses io
+{
+    if b {
+        print_str("1");
+    } else {
+        print_str("0");
+    }
+}
+
+fn print_record(d: &Durable)
+    uses io
+{
+    print_uint(d.height);
+    print_str(" ");
+    if d.has_prepare {
+        print_value(&d.prepare);
+    } else {
+        print_str("-");
+    }
+    print_str(" ");
+    if d.has_lock {
+        print_value(&d.lock);
+    } else {
+        print_str("-");
+    }
+    print_str(" ");
+    if d.has_timeout {
+        print_uint(d.timeout_view);
+        print_str("/");
+        if d.timeout_has_hq {
+            print_uint(d.timeout_hq);
+        } else {
+            print_str("-");
+        }
+    } else {
+        print_str("-");
+    }
+    print_str(" ");
+    if d.has_tc {
+        print_uint(d.tc_view);
+    } else {
+        print_str("-");
+    }
+}
+
+fn print_out(o: &Out, r: &Round)
+    uses io
+{
+    match o.sign {
+        Sign::Nothing => print_str("N"),
+        Sign::Prepare => print_str("P"),
+        Sign::Commit => print_str("C"),
+        Sign::Timeout => print_str("T"),
+    }
+    print_str(" ");
+    print_flag(o.persist);
+    print_str(" ");
+    print_flag(o.entered);
+    print_str(" ");
+    print_value(&o.vote);
+    print_str(" ");
+    if o.timeout_has_hq {
+        print_uint(o.timeout_hq);
+    } else {
+        print_str("-");
+    }
+    print_str(" | ");
+    print_record(&o.record);
+    print_str(" | ");
+    print_uint(r.height);
+    print_str(" ");
+    print_uint(r.view);
+    print_str(" ");
+    if r.has_lock {
+        print_value(&r.lock);
+    } else {
+        print_str("-");
+    }
+    print_str(" ");
+    print_flag(r.signed_prepare);
+    print_flag(r.signed_commit);
+    print_flag(r.signed_timeout);
+    print_str(" ");
+    if r.has_timeout {
+        print_uint(r.timeout_view);
+    } else {
+        print_str("-");
+    }
+    print_str(" | ");
+    print_record(&r.record);
+    print_str("\n");
+}
+
+fn quiet(r: &Round) -> Out {
+    Out {
+        persist: false,
+        record: r.record,
+        sign: Sign::Nothing,
+        vote: Value { view: 0, block: [0u8; 32], outcome: [0u8; 32] },
+        timeout_has_hq: false,
+        timeout_hq: 0,
+        entered: false,
+    }
+}
+
+fn main() -> u8
+    uses io
+{
+    let mut r = round_core::start(0);
+    let mut steps: u64 = 0;
+    while steps < 100000000
+        decreases 100000000 - steps
+    {
+        let command = match read_word() {
+            Some(v) => v,
+            None => {
+                return 0;
+            }
+        };
+        if command == 1 {
+            r = round_core::start(word());
+            let o = quiet(&r);
+            print_out(&o, &r);
+        } else if command == 2 {
+            let height = word();
+            let has_prepare = word() == 1;
+            let prepare = read_value();
+            let has_lock = word() == 1;
+            let lock = read_value();
+            let has_timeout = word() == 1;
+            let timeout_view = word();
+            let timeout_has_hq = word() == 1;
+            let timeout_hq = word();
+            let has_tc = word() == 1;
+            let tc_view = word();
+            let view = word();
+            let record = Durable {
+                height: height,
+                has_prepare: has_prepare,
+                prepare: prepare,
+                has_lock: has_lock,
+                lock: lock,
+                has_timeout: has_timeout,
+                timeout_view: timeout_view,
+                timeout_has_hq: timeout_has_hq,
+                timeout_hq: timeout_hq,
+                has_tc: has_tc,
+                tc_view: tc_view,
+            };
+            r = round_core::restore(&record, view);
+            let o = quiet(&r);
+            print_out(&o, &r);
+        } else if command == 3 {
+            let probe = word() == 1;
+            let p = read_value();
+            let has_tc = word() == 1;
+            let tc_height = word();
+            let tc_view = word();
+            let verified = word() == 1;
+            let has_high = word() == 1;
+            let high = read_value();
+            let eligible = word() == 1;
+            let justify = Justify {
+                has_tc: has_tc,
+                tc_height: tc_height,
+                tc_view: tc_view,
+                verified: verified,
+                has_high: has_high,
+                high: high,
+            };
+            if probe {
+                let mut copy = r;
+                let o = round_core::prepare(&mut copy, &p, &justify, eligible);
+                print_out(&o, &copy);
+            } else {
+                let o = round_core::prepare(&mut r, &p, &justify, eligible);
+                print_out(&o, &r);
+            }
+        } else if command == 4 {
+            let qc = read_value();
+            let eligible = word() == 1;
+            let o = round_core::prepare_qc(&mut r, &qc, eligible);
+            print_out(&o, &r);
+        } else if command == 5 {
+            let probe = word() == 1;
+            let eligible = word() == 1;
+            if probe {
+                let mut copy = r;
+                let o = round_core::try_commit(&mut copy, eligible);
+                print_out(&o, &copy);
+            } else {
+                let o = round_core::try_commit(&mut r, eligible);
+                print_out(&o, &r);
+            }
+        } else if command == 6 {
+            let w = word();
+            let o = round_core::time_out(&mut r, w);
+            print_out(&o, &r);
+        } else if command == 7 {
+            let tc_view = word();
+            let has_high = word() == 1;
+            let high = read_value();
+            if has_high && high.view > tc_view {
+                return 2;
+            }
+            let o = round_core::enter_tc(&mut r, tc_view, has_high, &high);
+            print_out(&o, &r);
+        } else if command == 8 {
+            let o = round_core::restore_timeout(&mut r);
+            print_out(&o, &r);
+        } else {
+            return 1;
+        }
+        steps += 1;
+    }
+    0
+}

@@ -8,42 +8,45 @@
 /// A signed vote value.
 #[derive(Copy)]
 pub struct Value {
-    view: u64,
-    block: [u8; 32],
-    outcome: [u8; 32],
+    pub view: u64,
+    pub block: [u8; 32],
+    pub outcome: [u8; 32],
 }
 
 /// The durable safety fields (Rust SafetyRecord) that cover the node's signatures.
 #[derive(Copy)]
 pub struct Durable {
-    height: u64,
-    has_prepare: bool,
-    prepare: Value,
-    has_lock: bool,
-    lock: Value,
-    has_timeout: bool,
-    timeout_view: u64,
-    timeout_has_hq: bool,
-    timeout_hq: u64,
-    has_tc: bool,
-    tc_view: u64,
+    pub height: u64,
+    pub has_prepare: bool,
+    pub prepare: Value,
+    pub has_lock: bool,
+    pub lock: Value,
+    pub has_timeout: bool,
+    pub timeout_view: u64,
+    pub timeout_has_hq: bool,
+    pub timeout_hq: u64,
+    pub has_tc: bool,
+    pub tc_view: u64,
 }
 
 /// The per-height state.
 #[derive(Copy)]
 pub struct Round {
-    height: u64,
-    view: u64,
+    pub height: u64,
+    pub view: u64,
     /// Rust `mine.prepare` and `mine.commit` for `view`.
-    signed_prepare: bool,
-    signed_commit: bool,
+    pub signed_prepare: bool,
+    pub signed_commit: bool,
     /// Rust `high_pqc`, the lock.
-    has_lock: bool,
-    lock: Value,
+    pub has_lock: bool,
+    pub lock: Value,
     /// Rust `timeout_view`, the timeout fence.
-    has_timeout: bool,
-    timeout_view: u64,
-    record: Durable,
+    pub has_timeout: bool,
+    pub timeout_view: u64,
+    /// Rust `mine.timeout` is the timeout of `timeout_view` (kept across views; a restart
+    /// clears it, so the recorded timeout may be signed again with its recorded hq).
+    pub signed_timeout: bool,
+    pub record: Durable,
 }
 
 pub enum Sign {
@@ -57,24 +60,24 @@ pub enum Sign {
 /// (`vote.view`, `timeout_has_hq`, `timeout_hq`). `entered` reports a view change.
 #[derive(Copy)]
 pub struct Out {
-    persist: bool,
-    record: Durable,
-    sign: Sign,
-    vote: Value,
-    timeout_has_hq: bool,
-    timeout_hq: u64,
-    entered: bool,
+    pub persist: bool,
+    pub record: Durable,
+    pub sign: Sign,
+    pub vote: Value,
+    pub timeout_has_hq: bool,
+    pub timeout_hq: u64,
+    pub entered: bool,
 }
 
 /// A proposal's TC justification after verification (Proposal::justify plus its high_pqc).
 #[derive(Copy)]
 pub struct Justify {
-    has_tc: bool,
-    tc_height: u64,
-    tc_view: u64,
-    verified: bool,
-    has_high: bool,
-    high: Value,
+    pub has_tc: bool,
+    pub tc_height: u64,
+    pub tc_view: u64,
+    pub verified: bool,
+    pub has_high: bool,
+    pub high: Value,
 }
 
 /// A fresh height at view 0 with an empty record.
@@ -90,7 +93,7 @@ pub fn restore(record: &Durable, view: u64) -> Round
     ensures result.height == record.height && result.view == view
     ensures result.has_lock == record.has_lock && result.lock == record.lock
     ensures result.has_timeout == record.has_timeout && result.timeout_view == record.timeout_view
-    ensures !result.signed_prepare && !result.signed_commit;
+    ensures !result.signed_prepare && !result.signed_commit && !result.signed_timeout;
 
 /// The well-formedness every step keeps: the lock is never above the view, the durable
 /// lock and fence are the in-memory ones, and the Prepare sign-once flag is backed by the record.
@@ -118,7 +121,8 @@ pub fn prepare(r: &mut Round, p: &Value, justify: &Justify, eligible: bool) -> O
             && result.vote == p
             && !(old(r.record.has_prepare) && old(r.record.prepare.view) > p.view)
             && (old(r.record.has_prepare) && old(r.record.prepare.view) == p.view
-                ==> old(r.record.prepare) == p)
+                ==> old(r.record.prepare.block) == p.block
+                    && old(r.record.prepare.outcome) == p.outcome)
     // SR3 and SR4: only the current view, never at or below a signed timeout.
     ensures result.sign == Sign::Prepare
         ==> p.view == old(r.view) && !(old(r.has_timeout) && old(r.timeout_view) >= p.view)
@@ -139,8 +143,30 @@ pub fn prepare(r: &mut Round, p: &Value, justify: &Justify, eligible: bool) -> O
     ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
     ensures consistent(old(r)) ==> consistent(r);
 
-/// A verified PrepareQC `qc` of this height (`on_pqc` via the wire): lock first (SR7),
-/// round synchronisation, then `try_commit` (SR5, SR25: the persisted lock is the Commit).
+/// `try_commit`: Commit on the PrepareQC of the current view only, once per view, outside the
+/// timeout fence (SR5, SR6, SR25: the persisted lock is the Commit's record). Called after a
+/// PrepareQC, a stage raise or a signing retry; `eligible` is set A membership or stage ≥ 1.
+pub fn try_commit(r: &mut Round, eligible: bool) -> Out
+    ensures result.sign == Sign::Commit || result.sign == Sign::Nothing
+    ensures result.sign == Sign::Commit
+        ==> result.persist
+            && result.record == r.record
+            && r.record.has_lock
+            && r.record.lock == r.lock
+            && result.vote == r.lock
+            && r.lock.view == r.view
+            && !(r.has_timeout && r.timeout_view >= r.view)
+            && !old(r.signed_commit)
+            && r.signed_commit
+    ensures result.sign == Sign::Nothing ==> !result.persist && r == old(r)
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.record == old(r.record)
+    ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
+    ensures consistent(old(r)) ==> consistent(r);
+
+/// A verified PrepareQC `qc` of this height (`on_pqc` via the wire, cheap-rejected unless it
+/// raises the lock): lock first (SR7), round synchronisation, then `try_commit`.
 pub fn prepare_qc(r: &mut Round, qc: &Value, eligible: bool) -> Out
     ensures result.sign == Sign::Commit || result.sign == Sign::Nothing
     ensures old(r.has_lock) ==> r.has_lock && old(r.lock.view) <= r.lock.view
@@ -161,28 +187,56 @@ pub fn prepare_qc(r: &mut Round, qc: &Value, eligible: bool) -> Out
     ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
     ensures consistent(old(r)) ==> consistent(r);
 
-/// `sign_timeout` for the current view (SR8, SR9): at most one per view, carrying the lock.
-pub fn time_out(r: &mut Round) -> Out
+/// `sign_timeout(w)` for the current or a later view `w` (SR8, SR9): at most one timeout per
+/// view; a fresh one carries the lock, and the recorded one is signed again only after a
+/// restart, with its recorded hq.
+pub fn time_out(r: &mut Round, w: u64) -> Out
     ensures result.sign == Sign::Timeout || result.sign == Sign::Nothing
     ensures result.sign == Sign::Timeout
         ==> result.persist
             && result.record == r.record
             && r.record.has_timeout
-            && r.record.timeout_view == old(r.view)
-            && result.vote.view == old(r.view)
-            && !(old(r.has_timeout) && old(r.timeout_view) >= old(r.view))
-            && result.timeout_has_hq == old(r.has_lock)
+            && r.record.timeout_view == w
+            && result.vote.view == w
+            && w >= old(r.view)
+            && r.view == w
+            && r.signed_timeout
+            && !(old(r.has_timeout) && old(r.timeout_view) > w)
+    ensures result.sign == Sign::Timeout && old(r.has_timeout) && old(r.timeout_view) == w
+        ==> !old(r.signed_timeout)
+            && result.timeout_has_hq == old(r.record.timeout_has_hq)
+            && result.timeout_hq == old(r.record.timeout_hq)
+    ensures result.sign == Sign::Timeout && !(old(r.has_timeout) && old(r.timeout_view) == w)
+        ==> result.timeout_has_hq == old(r.has_lock)
             && (old(r.has_lock) ==> result.timeout_hq == old(r.lock.view))
-    ensures r.view == old(r.view) && r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures result.sign == Sign::Nothing ==> !result.persist && r == old(r)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
     ensures r.record.has_prepare == old(r.record.has_prepare)
         && r.record.prepare == old(r.record.prepare)
     ensures consistent(old(r)) ==> consistent(r);
 
+/// R4: after a restart, sign the recorded timeout again with its recorded view and hq
+/// (byte-identical; nothing new is recorded).
+pub fn restore_timeout(r: &mut Round) -> Out
+    ensures result.sign == Sign::Timeout || result.sign == Sign::Nothing
+    ensures !result.persist
+    ensures result.sign == Sign::Timeout
+        ==> old(r.record.has_timeout)
+            && result.vote.view == old(r.record.timeout_view)
+            && result.timeout_has_hq == old(r.record.timeout_has_hq)
+            && result.timeout_hq == old(r.record.timeout_hq)
+    ensures r.view == old(r.view) && r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.record == old(r.record)
+    ensures consistent(old(r)) ==> consistent(r);
+
 /// A verified TC of this height for `tc_view` with its optional high_pqc: the lock rises
 /// to the high_pqc (no Commit, no round sync from it), then the round enters tc_view + 1.
+/// Nothing is written: the record takes the lock and high_tc at its next write. A TC of
+/// view u64::MAX is refused whole: no view follows it, and Rust (which skips only the
+/// advance) would hold a lock above its view. It needs q honest timeouts of that view.
 pub fn enter_tc(r: &mut Round, tc_view: u64, has_high: bool, high: &Value) -> Out
     requires has_high ==> high.view <= tc_view
-    ensures result.sign == Sign::Nothing
+    ensures result.sign == Sign::Nothing && !result.persist
     ensures old(r.has_lock) ==> r.has_lock && old(r.lock.view) <= r.lock.view
     ensures r.view >= old(r.view)
     ensures result.entered ==> r.view == tc_view + 1 && r.view > old(r.view)

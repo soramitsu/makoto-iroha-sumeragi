@@ -1,60 +1,112 @@
--- @goal view_change::choose#s17.spec_wf.11 sha256:2e969b14d859541feb8054b5a53aa4a5f9fb28e601dc721162a42bdc774ebcb6
+-- @goal view_change::choose#s17.spec_wf.13 sha256:ec53a6ee36e4b51dc935586f4a600213212e886a68a4da3b871ebc0a798e6dd5
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
-cases x0_better <;> cases t9_0 <;> cases t11_0 <;> cases x1_found <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const, iff_false, true_and, and_true, not_true_eq_false, not_false_eq_true, false_or, or_false, false_and, and_false] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s17.spec_wf.12 sha256:1fc56fb71de8b2a9b9f0a821aa2f240c4ece5e9fc9f3edf6bfdf2a4d3b0a0753
+-- @goal view_change::choose#s17.spec_wf.14 sha256:3182161f86640540e1bbc8b6a29a48374e407c46eefcb235838d40d1efc2d485
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
-cases x0_better <;> cases t9_0 <;> cases t11_0 <;> cases x1_found <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const, iff_false, true_and, and_true, not_true_eq_false, not_false_eq_true, false_or, or_false, false_and, and_false] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s17.invariant_preserved.2 sha256:dd0b06af4a0002398d92ec55d81cfb72aa7de4ea5835f7822200792fb996b4fe
+-- @goal view_change::choose#s17.spec_wf.15 sha256:cb22576da3043db40692c20af658c5a34f3b745baf68e4f4aeb88e0e8306aabb
+intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
+subst_vars <;> grind
+
+-- @goal view_change::choose#s17.invariant_preserved.2 sha256:4fe6d69cfc8c78a3fdcbd1a3607e722bb351fbc22feec231e317bba804555b81
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77
-cases x0_better <;> cases t9_0 <;> cases t11_0 <;> cases x1_found <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const, iff_false, true_and, and_true, not_true_eq_false, not_false_eq_true, false_or, or_false, false_and, and_false] at * <;> subst_vars <;> intro hf <;> first | (obtain ⟨⟨k1, k2⟩, k3⟩ := h34 (by simpa using hf); exact ⟨⟨by omega, k2⟩, k3⟩) | (refine ⟨⟨by omega, ?_⟩, ?_⟩ <;> first | rfl | (simp_all) | omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.2 sha256:6784898a7b3794d14b589f68f757655991f2fd1f571ab459b40c6758d1619f5d
+-- @goal view_change::choose#s17.invariant_preserved.3 sha256:bd79b8b4fef785b5c2eb477a471f462f764d0b037a32c54a00af6305fa58709d
+intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78
+subst_vars <;> grind
+
+-- @goal view_change::choose#s37.invariant_preserved.2 sha256:f48565f7dfe5641538771377a33f888e726b13cb60b414c92e7e5564ece76dab
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.35 sha256:c168858c2152e8f26fe9deb3d0dc806ea4418afd9042e932d3a8d8fca46a5406
+-- @goal view_change::choose#s37.invariant_preserved.6 sha256:97ecb42b8ff4fc747b359b8ea6ef0d1f0f0b6837b51340272d6c8b8153c61277
+intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108
+intro hg
+obtain ⟨hf, hlt⟩ := hg
+obtain ⟨⟨⟨_, hpres⟩, hhas⟩, hhq⟩ := h45 hf
+by_cases hprev : x1_top < x1_i
+· obtain ⟨hh, hv⟩ := h47 ⟨hf, hprev⟩
+  rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
+  · rcases Bool.eq_false_or_eq_true x3_take with hx | hx
+    · rw [h96 ht, h94 ht hx, h92 ht hx, h91 ht hx]
+      obtain ⟨hc, hcv⟩ := h90 ht hx hh
+      exact ⟨hc, by omega⟩
+    · rw [h96 ht, h95 ht hx]
+      exact ⟨hh, hv⟩
+  · rw [h97 ht]
+    exact ⟨hh, hv⟩
+· have hti : x1_top = x1_i := by omega
+  have ht : t21_0 = true := by rw [h57, h54, ← hti]; exact hpres
+  have h23 : t23_0 = true := by simp [h66 ht hf, hti]
+  have hx1 : x1_take = true := h68 ht hf h23
+  have hx : x3_take = true := by rw [h71 ht hf, h69 ht hf h23, hx1]
+  have h25 : t25_0 = true := by rw [h77 ht hx, h74 ht hx, ← hti]; exact hhas
+  have h27 : t27_0 = x1_best := by rw [h81 ht hx, h78 ht hx, ← hti]; exact hhq
+  rw [h96 ht, h94 ht hx, h92 ht hx, h91 ht hx]
+  obtain ⟨hc, hcv⟩ := h89 ht hx h25
+  exact ⟨hc, by omega⟩
+
+-- @goal view_change::choose#s37.spec_wf.38 sha256:2f706f6613598afdb234f8c0f0ec64cf3ad48ae06171df98b5364dc1eb4bcba1
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b5_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.36 sha256:9c170865753498884c2d20b694a7d9795af8b77278bc1dd47265584fce67d7a2
+-- @goal view_change::choose#s37.spec_wf.39 sha256:60ebfd2252676babea3336223f156559e0710f375f819cd812556c2c0c688332
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b5_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.7 sha256:76266b230881b2c5ea8e1a35d2690bb15af92897c812cf667e7cfa8dc83eb6d4
+-- @goal view_change::choose#s37.invariant_preserved.7 sha256:17edef5c9569c687be51fdebe9daa3fff045ff2e4c04570850c2f25c3e4d53fc
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
+· rcases Bool.eq_false_or_eq_true x3_take with hx | hx
+  · rw [h96 ht, h94 ht hx, h92 ht hx, h91 ht hx]
+    first | exact h86 ht hx | exact h88 ht hx
+  · rw [h96 ht, h95 ht hx]
+    first | exact h48 | exact h51
+· rw [h97 ht]
+  first | exact h48 | exact h51
 
--- @goal view_change::choose#s37.spec_wf.37 sha256:45da6256bfca2feb767ee364633e099354297ed2c126848651940cbaf8a7f1ab
+-- @goal view_change::choose#s37.spec_wf.40 sha256:03437f8d38269ddf6ab5ae04840839de183931fd771001ff318b3b3720c9e8cc
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.8 sha256:e1c2a1a5fa2e3fb3f505f98ff6c03b1bf3bcb2d4f3deb136569ec40b1e68e459
+-- @goal view_change::choose#s37.spec_wf.41 sha256:7fba8ed1d805af04dad12ccde93ca642f742f7b65932ac73b8397e4906a19a35
+intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
+subst_vars <;> grind
+
+-- @goal view_change::choose#s37.invariant_preserved.8 sha256:42bbd2350e1e935136e910897482ea4e8fd7c0261ea66e28b07553e445898c58
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.39 sha256:373179b2f073fa651da9bf7724629301a26a5991494b4e0d7a714320e549d82e
+-- @goal view_change::choose#s37.spec_wf.42 sha256:43273fa147f3fb9225db7741edc64b5f768885e4f5656083e33d4042e66f6cc8
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.40 sha256:3500dcb60cc4052bd48f2840e8c4a95ecf3fca40f76a1a8f485b29b17f2b2e9e
+-- @goal view_change::choose#s37.spec_wf.43 sha256:3d06b88413469c320b30b4ae751b2582255e5ea1f1d89191c36259c5bcf51c82
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.9 sha256:5c2902c3bdf2669ff21f657a95a1c40ff1252cee266d77205c2141c697e8c4ea
+-- @goal view_change::choose#s37.invariant_preserved.9 sha256:7b89f15d82d075a2c2fc40980c174b20e7eb77f2e0a0e42ef38b991d4765ccc6
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.41 sha256:d8282c9a2a1ae998d281a21dbfa0b7b7f6ab15e4f335b869305ca3e871afe176
+-- @goal view_change::choose#s37.spec_wf.44 sha256:ab188cbb90ee5f0aaaaed6b13f984e096f45b7aebc59853070574a4e1f3d30b9
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b6_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.42 sha256:90ca30879bda7cd7c713585fb1acfbb6a39be1e24a5d0c118fee56c2d5ceb9b1
+-- @goal view_change::choose#s37.spec_wf.45 sha256:d0fc058b3ae2377dd5bfbc2d7d64ccfcc5a5663d2b9a5a4c11f699f77561a429
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b6_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113 h114 h115
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
+subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.10 sha256:f30efd84e8efec15474f862a50d472549f33c7d7342e09c6ac020a42de0756a4
+-- @goal view_change::choose#s37.invariant_preserved.10 sha256:78f50efe087b878135dcba1b74832a794a808d35faddc47825b24fb5355b5fb9
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112
-cases t21_0 <;> cases x1_found <;> cases t23_0 <;> cases x3_take <;> simp only [Bool.false_eq_true, Bool.true_eq_false, false_implies, forall_const] at * <;> subst_vars <;> first | omega | assumption | (constructor <;> omega) | (simp_all <;> omega) | simp_all
-
+rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
+· rcases Bool.eq_false_or_eq_true x3_take with hx | hx
+  · rw [h96 ht, h94 ht hx, h92 ht hx, h91 ht hx]
+    first | exact h86 ht hx | exact h88 ht hx
+  · rw [h96 ht, h95 ht hx]
+    first | exact h48 | exact h51
+· rw [h97 ht]
+  first | exact h48 | exact h51

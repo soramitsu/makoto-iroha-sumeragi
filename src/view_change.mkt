@@ -113,7 +113,7 @@ pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31
     let mut s: usize = 0;
     while s < n
         invariant s <= n && n <= 31
-        invariant found ==> top < s && has_hq[top] && hq[top] == best
+        invariant found ==> top < s && present[top] && has_hq[top] && hq[top] == best
         invariant forall |k in 0..s| present[k] && has_hq[k] ==> found && hq[k] <= best
         decreases n - s
     {
@@ -130,7 +130,7 @@ pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31
         invariant i <= n && 1 <= n && n <= 31
         invariant out.count <= i
         invariant q == n - (n - 1) / 3
-        invariant found ==> top < n && has_hq[top] && hq[top] == best
+        invariant found ==> top < n && present[top] && has_hq[top] && hq[top] == best
         invariant forall |k in 0..n| present[k] && has_hq[k] ==> found && hq[k] <= best
         invariant found && top < i ==> out.has_high && best <= out.high_view
         invariant forall |j in 1..out.count| out.seats[j - 1] < out.seats[j]

@@ -40,6 +40,7 @@ pub fn start(height: u64) -> Round {
         lock: zero_value(),
         has_timeout: false,
         timeout_view: 0,
+        signed_timeout: false,
         record: record,
     }
 }
@@ -54,6 +55,7 @@ pub fn restore(record: &Durable, view: u64) -> Round {
         lock: record.lock,
         has_timeout: record.has_timeout,
         timeout_view: record.timeout_view,
+        signed_timeout: false,
         record: record,
     }
 }
@@ -66,6 +68,84 @@ fn fenced(r: &Round, view: u64) -> bool
         return r.timeout_view >= view;
     }
     false
+}
+
+// Reserve and sign the Prepare value p: the record holds it before the signature.
+fn sign_prepare(r: &mut Round, p: &Value) -> Out
+    ensures r.record.has_prepare && r.record.prepare == p && r.signed_prepare
+    ensures r.signed_commit == old(r.signed_commit)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.record.has_lock == old(r.record.has_lock) && r.record.lock == old(r.record.lock)
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
+    ensures r.record.height == old(r.record.height)
+    ensures r.record.has_timeout == old(r.record.has_timeout)
+        && r.record.timeout_view == old(r.record.timeout_view)
+    ensures result.sign == Sign::Prepare && result.persist && result.record == r.record
+    ensures result.vote == p
+    ensures r.signed_timeout == old(r.signed_timeout)
+{
+    let mut record = r.record;
+    record.has_prepare = true;
+    record.prepare = p;
+    r.record = record;
+    r.signed_prepare = true;
+    Out {
+        persist: true,
+        record: record,
+        sign: Sign::Prepare,
+        vote: p,
+        timeout_has_hq: false,
+        timeout_hq: 0,
+        entered: false,
+    }
+}
+
+// Raise the lock (high_pqc) to qc in memory and in the record.
+fn raise_lock(r: &mut Round, qc: &Value)
+    ensures r.has_lock && r.lock == qc && r.record.has_lock && r.record.lock == qc
+    ensures r.signed_prepare == old(r.signed_prepare) && r.signed_commit == old(r.signed_commit)
+    ensures r.record.has_prepare == old(r.record.has_prepare)
+        && r.record.prepare == old(r.record.prepare)
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
+    ensures r.record.height == old(r.record.height)
+    ensures r.record.has_timeout == old(r.record.has_timeout)
+        && r.record.timeout_view == old(r.record.timeout_view)
+    ensures r.signed_timeout == old(r.signed_timeout)
+{
+    let mut record = r.record;
+    record.has_lock = true;
+    record.lock = qc;
+    r.record = record;
+    r.has_lock = true;
+    r.lock = qc;
+}
+
+// Sign the Commit over the lock of the current view (SR25: the persisted lock is its record).
+fn sign_commit(r: &mut Round, entered: bool) -> Out
+    ensures r.signed_commit && r.signed_prepare == old(r.signed_prepare)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.record == old(r.record)
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
+    ensures r.record.height == old(r.record.height)
+    ensures r.record.has_timeout == old(r.record.has_timeout)
+        && r.record.timeout_view == old(r.record.timeout_view)
+    ensures result.sign == Sign::Commit && result.persist && result.record == r.record
+    ensures result.vote == r.lock
+    ensures r.signed_timeout == old(r.signed_timeout)
+{
+    r.signed_commit = true;
+    Out {
+        persist: true,
+        record: r.record,
+        sign: Sign::Commit,
+        vote: r.lock,
+        timeout_has_hq: false,
+        timeout_hq: 0,
+        entered: entered,
+    }
 }
 
 pub fn prepare(r: &mut Round, p: &Value, justify: &Justify, eligible: bool) -> Out {
@@ -127,18 +207,8 @@ pub fn prepare(r: &mut Round, p: &Value, justify: &Justify, eligible: bool) -> O
             }
         }
     }
-    r.record.has_prepare = true;
-    r.record.prepare = p;
-    r.signed_prepare = true;
-    Out {
-        persist: true,
-        record: r.record,
-        sign: Sign::Prepare,
-        vote: p,
-        timeout_has_hq: false,
-        timeout_hq: 0,
-        entered: false,
-    }
+    let out = sign_prepare(&mut r, &p);
+    out
 }
 
 // advance_to(view): a new view forgets the per-view sign-once flags.
@@ -148,72 +218,190 @@ fn advance(r: &mut Round, view: u64)
     ensures r.height == old(r.height) && r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
     ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
     ensures r.record == old(r.record)
+    ensures r.signed_timeout == old(r.signed_timeout)
 {
     r.view = view;
     r.signed_prepare = false;
     r.signed_commit = false;
 }
 
+pub fn try_commit(r: &mut Round, eligible: bool) -> Out {
+    let none = nothing(&r);
+    if !r.has_lock {
+        return none;
+    }
+    if r.lock.view != r.view {
+        return none;
+    }
+    if fenced(&r, r.view) {
+        return none;
+    }
+    if r.signed_commit {
+        return none;
+    }
+    if !eligible {
+        return none;
+    }
+    // SR25: the record persisted with the Commit must already hold the lock it votes for.
+    if !r.record.has_lock {
+        return none;
+    }
+    if r.record.lock.view != r.lock.view {
+        return none;
+    }
+    if r.record.lock.block != r.lock.block {
+        return none;
+    }
+    if r.record.lock.outcome != r.lock.outcome {
+        return none;
+    }
+    let signed = sign_commit(&mut r, false);
+    signed
+}
+
 pub fn prepare_qc(r: &mut Round, qc: &Value, eligible: bool) -> Out {
-    // A lower or equal view is ignored (equal = same value by the uniqueness lemma).
+    // A wire PrepareQC is cheap-rejected unless it raises the lock.
     if r.has_lock {
         if r.lock.view >= qc.view {
             return nothing(&r);
         }
     }
-    r.has_lock = true;
-    r.lock = qc;
-    r.record.has_lock = true;
-    r.record.lock = qc;
+    raise_lock(&mut r, &qc);
     let mut entered = false;
     if qc.view > r.view {
         advance(&mut r, qc.view);
         entered = true;
     }
-    // try_commit: the PrepareQC of the current view only, once per view, outside the fence.
-    let mut out = nothing(&r);
+    let mut out = try_commit(&mut r, eligible);
     out.entered = entered;
-    if r.lock.view != r.view {
-        return out;
-    }
-    if fenced(&r, r.view) {
-        return out;
-    }
-    if r.signed_commit {
-        return out;
-    }
-    if !eligible {
-        return out;
-    }
-    r.signed_commit = true;
-    out.persist = true;
-    out.record = r.record;
-    out.sign = Sign::Commit;
-    out.vote = r.lock;
     out
 }
 
-pub fn time_out(r: &mut Round) -> Out {
-    if fenced(&r, r.view) {
-        return nothing(&r);
+// Sign the timeout of the current view (SR8): a fresh one carries the lock, a retry the
+// recorded hq; the record holds it first.
+fn sign_timeout(r: &mut Round, retry: bool) -> Out
+    ensures r.has_timeout && r.timeout_view == r.view && r.signed_timeout
+    ensures r.record.has_timeout && r.record.timeout_view == r.view
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.signed_prepare == old(r.signed_prepare) && r.signed_commit == old(r.signed_commit)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.record.height == old(r.record.height)
+    ensures r.record.has_lock == old(r.record.has_lock) && r.record.lock == old(r.record.lock)
+    ensures r.record.has_prepare == old(r.record.has_prepare)
+        && r.record.prepare == old(r.record.prepare)
+    ensures result.sign == Sign::Timeout && result.persist && result.record == r.record
+    ensures result.vote.view == r.view
+    ensures retry
+        ==> result.timeout_has_hq == old(r.record.timeout_has_hq)
+            && result.timeout_hq == old(r.record.timeout_hq)
+    ensures !retry ==> result.timeout_has_hq == r.has_lock
+    ensures !retry && r.has_lock ==> result.timeout_hq == r.lock.view
+{
+    let mut has_hq = r.has_lock;
+    let mut hq = if r.has_lock { r.lock.view } else { 0u64 };
+    if retry {
+        has_hq = r.record.timeout_has_hq;
+        hq = r.record.timeout_hq;
     }
+    let mut record = r.record;
+    record.has_timeout = true;
+    record.timeout_view = r.view;
+    record.timeout_has_hq = has_hq;
+    record.timeout_hq = hq;
+    r.record = record;
     r.has_timeout = true;
     r.timeout_view = r.view;
-    r.record.has_timeout = true;
-    r.record.timeout_view = r.view;
-    r.record.timeout_has_hq = r.has_lock;
-    r.record.timeout_hq = if r.has_lock { r.lock.view } else { 0u64 };
-    let mut out = nothing(&r);
-    out.persist = true;
-    out.sign = Sign::Timeout;
-    out.vote.view = r.view;
-    out.timeout_has_hq = r.record.timeout_has_hq;
-    out.timeout_hq = r.record.timeout_hq;
+    r.signed_timeout = true;
+    let mut vote = zero_value();
+    vote.view = r.view;
+    Out {
+        persist: true,
+        record: record,
+        sign: Sign::Timeout,
+        vote: vote,
+        timeout_has_hq: has_hq,
+        timeout_hq: hq,
+        entered: false,
+    }
+}
+
+pub fn time_out(r: &mut Round, w: u64) -> Out {
+    let none = nothing(&r);
+    if w < r.view {
+        return none;
+    }
+    let mut retry = false;
+    if r.has_timeout {
+        if r.timeout_view > w {
+            return none;
+        }
+        if r.timeout_view == w {
+            if r.signed_timeout {
+                return none;
+            }
+            // A reservation of w left unsigned by a restart is retried with its recorded
+            // hq (a consistent round mirrors the record's timeout view).
+            retry = true;
+        }
+    }
+    let mut entered = false;
+    if w > r.view {
+        advance(&mut r, w);
+        entered = true;
+    }
+    let mut out = sign_timeout(&mut r, retry);
+    out.entered = entered;
     out
+}
+
+pub fn restore_timeout(r: &mut Round) -> Out {
+    let none = nothing(&r);
+    if !r.record.has_timeout {
+        return none;
+    }
+    if r.has_timeout {
+        if r.timeout_view == r.record.timeout_view {
+            r.signed_timeout = true;
+        }
+    }
+    let mut vote = zero_value();
+    vote.view = r.record.timeout_view;
+    Out {
+        persist: false,
+        record: r.record,
+        sign: Sign::Timeout,
+        vote: vote,
+        timeout_has_hq: r.record.timeout_has_hq,
+        timeout_hq: r.record.timeout_hq,
+        entered: false,
+    }
+}
+
+// Keep the highest TC view in the record.
+fn note_tc(r: &mut Round, tc_view: u64)
+    ensures r.record.has_tc && r.record.tc_view == tc_view
+    ensures r.height == old(r.height) && r.view == old(r.view)
+    ensures r.signed_prepare == old(r.signed_prepare) && r.signed_commit == old(r.signed_commit)
+    ensures r.has_lock == old(r.has_lock) && r.lock == old(r.lock)
+    ensures r.has_timeout == old(r.has_timeout) && r.timeout_view == old(r.timeout_view)
+    ensures r.record.height == old(r.record.height)
+    ensures r.record.has_lock == old(r.record.has_lock) && r.record.lock == old(r.record.lock)
+    ensures r.record.has_timeout == old(r.record.has_timeout)
+        && r.record.timeout_view == old(r.record.timeout_view)
+    ensures r.record.has_prepare == old(r.record.has_prepare)
+        && r.record.prepare == old(r.record.prepare)
+    ensures r.signed_timeout == old(r.signed_timeout)
+{
+    let mut record = r.record;
+    record.has_tc = true;
+    record.tc_view = tc_view;
+    r.record = record;
 }
 
 pub fn enter_tc(r: &mut Round, tc_view: u64, has_high: bool, high: &Value) -> Out {
-    let mut changed = false;
+    if tc_view == 18446744073709551615u64 {
+        return nothing(&r);
+    }
     if has_high {
         let mut raise = true;
         if r.has_lock {
@@ -222,11 +410,7 @@ pub fn enter_tc(r: &mut Round, tc_view: u64, has_high: bool, high: &Value) -> Ou
             }
         }
         if raise {
-            r.has_lock = true;
-            r.lock = high;
-            r.record.has_lock = true;
-            r.record.lock = high;
-            changed = true;
+            raise_lock(&mut r, &high);
         }
     }
     let mut take = true;
@@ -236,19 +420,14 @@ pub fn enter_tc(r: &mut Round, tc_view: u64, has_high: bool, high: &Value) -> Ou
         }
     }
     if take {
-        r.record.has_tc = true;
-        r.record.tc_view = tc_view;
-        changed = true;
+        note_tc(&mut r, tc_view);
     }
     let mut entered = false;
-    if tc_view < 18446744073709551615u64 {
-        if tc_view >= r.view {
-            advance(&mut r, tc_view + 1);
-            entered = true;
-        }
+    if tc_view >= r.view {
+        advance(&mut r, tc_view + 1);
+        entered = true;
     }
     let mut out = nothing(&r);
-    out.persist = changed;
     out.entered = entered;
     out
 }
@@ -288,9 +467,9 @@ fn fence_tc_rule_and_restart_never_equivocate() {
         has_high: false,
         high: zero_value(),
     };
-    let t = time_out(&mut r);
+    let t = time_out(&mut r, 0);
     assert (t.sign == Sign::Timeout && t.persist && !t.timeout_has_hq);
-    let t2 = time_out(&mut r);
+    let t2 = time_out(&mut r, 0);
     assert (t2.sign == Sign::Nothing);
     let fenced_out = prepare(&mut r, &b, &none, true);
     assert (fenced_out.sign == Sign::Nothing);
@@ -322,4 +501,50 @@ fn fence_tc_rule_and_restart_never_equivocate() {
     assert (same.sign == Sign::Prepare && same.vote.view == 1);
     let stale = prepare(&mut back, &other, &none, true);
     assert (stale.sign == Sign::Nothing);
+}
+
+#[test]
+fn timeouts_join_later_views_and_retry_only_the_recorded_one_after_restart() {
+    let mut r = start(5);
+    let b = Value { view: 0, block: [7u8; 32], outcome: [8u8; 32] };
+    let c = prepare_qc(&mut r, &b, false);
+    assert (c.sign == Sign::Nothing && r.has_lock);
+    let late = try_commit(&mut r, true);
+    assert (late.sign == Sign::Commit && late.persist && late.vote.view == 0);
+    let twice = try_commit(&mut r, true);
+    assert (twice.sign == Sign::Nothing);
+    // Joining the (f + 1)-th highest timeout view enters it and carries the lock.
+    let joined = time_out(&mut r, 3);
+    assert (joined.sign == Sign::Timeout && joined.entered && r.view == 3);
+    assert (joined.timeout_has_hq && joined.timeout_hq == 0);
+    let lower = time_out(&mut r, 2);
+    assert (lower.sign == Sign::Nothing);
+    let again = time_out(&mut r, 3);
+    assert (again.sign == Sign::Nothing);
+    // A restart re-signs the recorded timeout once, with the recorded hq, never a new one.
+    let mut back = restore(&joined.record, 3);
+    let resent = restore_timeout(&mut back);
+    assert (resent.sign == Sign::Timeout && !resent.persist && resent.vote.view == 3);
+    let retry = time_out(&mut back, 3);
+    assert (retry.sign == Sign::Nothing);
+    let mut cold = restore(&joined.record, 3);
+    let raised = Value { view: 2, block: [9u8; 32], outcome: [8u8; 32] };
+    let q = prepare_qc(&mut cold, &raised, false);
+    assert (q.sign == Sign::Nothing && cold.lock.view == 2);
+    let retried = time_out(&mut cold, 3);
+    assert (retried.sign == Sign::Timeout && retried.timeout_hq == 0);
+    // A TC is not written by itself.
+    let e = enter_tc(&mut cold, 3, false, &b);
+    assert (e.entered && !e.persist && cold.view == 4);
+}
+
+#[test]
+fn a_tc_of_the_last_view_is_refused_whole() {
+    let mut r = start(5);
+    let high = Value { view: 18446744073709551615u64, block: [7u8; 32], outcome: [8u8; 32] };
+    let e = enter_tc(&mut r, 18446744073709551615u64, true, &high);
+    assert (e.sign == Sign::Nothing && !e.entered && !r.has_lock && r.view == 0);
+    assert (!r.record.has_tc);
+    let below = enter_tc(&mut r, 18446744073709551614u64, false, &high);
+    assert (below.entered && r.view == 18446744073709551615u64 && r.record.has_tc);
 }

@@ -1,0 +1,38 @@
+-- @goal round_core::try_commit#s42.postcondition.2 sha256:ef6fa2a77b69be2a4d82124f37899653ac8c54f23388134d9ee7eafef3672062
+intro x0_r x0_eligible cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 cr12 t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 t14_0 t15_0 t16_0 t17_0 t18_0 t19_0 t20_0 cr40 cw40_0 x1_r t21_0 x0_signed h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62
+clear h62 h48 h47 h7 h2 h1
+have e1 : x0_r.f_record.f_lock.f_view = x0_r.f_lock.f_view := by
+  apply Classical.byContradiction; intro hne
+  have d : decide (t12_0 ≠ t13_0) = true := by rw [h29, h31]; exact decide_eq_true hne
+  rw [← h33, h34] at d; exact Bool.false_ne_true d
+have e2 : x0_r.f_record.f_lock.f_block = x0_r.f_lock.f_block := by
+  apply Classical.byContradiction; intro hne
+  have d : decide (t15_0 ≠ t16_0) = true := by rw [h35, h37]; exact decide_eq_true hne
+  rw [← h39, h40] at d; exact Bool.false_ne_true d
+have e3 : x0_r.f_record.f_lock.f_outcome = x0_r.f_lock.f_outcome := by
+  apply Classical.byContradiction; intro hne
+  have d : decide (t18_0 ≠ t19_0) = true := by rw [h41, h43]; exact decide_eq_true hne
+  rw [← h45, h46] at d; exact Bool.false_ne_true d
+have hv : x0_r.f_record.f_lock = x0_r.f_lock := by
+  generalize x0_r.f_record.f_lock = a at e1 e2 e3 ⊢
+  generalize x0_r.f_lock = b at e1 e2 e3 ⊢
+  cases a
+  cases b
+  simp only at e1 e2 e3
+  subst e1 e2 e3
+  rfl
+subst_vars
+grind
+
+-- @goal round_core::try_commit#s42.postcondition.3 sha256:90773af211a792b8b655319b42ce95f68a7180b86f84d2421a14c49539c06d49
+intro x0_r x0_eligible cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 cr12 t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 t14_0 t15_0 t16_0 t17_0 t18_0 t19_0 t20_0 cr40 cw40_0 x1_r t21_0 x0_signed h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62
+clear h62 h48 h47 h7 h2 h1
+subst_vars <;> grind
+
+-- @goal round_core::try_commit#s42.postcondition.8 sha256:40ea22e91c5ee74ec2ce40a831919bec321f7744f45a0cd3358b2657edf1c59d
+intro x0_r x0_eligible cr0 t0_0 x0_none t1_0 t2_0 t3_0 t4_0 t5_0 t6_0 cr12 t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 t14_0 t15_0 t16_0 t17_0 t18_0 t19_0 t20_0 cr40 cw40_0 x1_r t21_0 x0_signed h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62
+clear h62 h48 h47 h7 h2 h1
+intro hc
+simp only [MakotoPkg.m_round_core.sf_consistent] at hc ⊢
+subst_vars
+grind

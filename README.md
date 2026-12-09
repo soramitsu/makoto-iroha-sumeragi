@@ -152,6 +152,12 @@ Run `python3 conformance/check_prepare.py --kamotsu "$KAMOTSU" --rust-reference 
 
 The Rust source `conformance/timeout_reference.rs` forms valid aggregates and runs every certificate through the stock Sumeragi verifier. Build it with Iroha's `iroha_core`, `iroha_crypto`, `iroha_sumeragi` and `norito`. Run `python3 conformance/timeouts/compare.py --kamotsu "$KAMOTSU" --rust-reference "$TIMEOUT_REFERENCE"`. The comparison covers 132 decisions, including the difference between an absent high view and view zero.
 
+### Round reducer traces
+
+`round_core` holds the signing rules of one height as a pure reducer over verified inputs. The caller verifies certificates, executes bodies, runs the timers and computes the resume view at a restart. When a step returns `persist`, the caller signs and sends the vote only after `record` is durable. A TC of view u64::MAX is refused whole, because no view follows it. `conformance/round_core/reference.rs` is the Rust example `makoto_round_core_traces`: it runs simulator scenarios with stock `Core`s behind a recording host and writes, for each handled event of each honest replica, the core's safety state before and after, its persisted records and every signature it produced. Build it with `--features sim` and run `makoto_round_core_traces DIR SEEDS`, then `python3 conformance/round_core/compare.py --kamotsu "$KAMOTSU" --traces DIR`.
+
+The comparison derives reducer calls from each event and requires the same signatures, the same safety fields in every persisted record (height, Prepare reservation, lock, timeout view and hq, TC view) and the same height, view, lock and TC view after each event. Probes on a copy of the round check that the reducer refuses every stale, duplicate and conflicting proposal the core refused. `--flip N` alters one Rust signature and must fail. Not compared: record bytes beyond those fields (certificates, signatures, proposal reservation, parent CommitQC), certificate verification, eligibility and execution, which the caller owns.
+
 ## Use with Kamotsu
 
 This [Makoto](https://github.com/soramitsu/makoto) source library uses the package name `iroha_sumeragi`. With a matching Kamotsu toolchain on your path, run these commands from a directory for sibling checkouts.
