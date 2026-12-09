@@ -1,0 +1,88 @@
+use sumeragi::Context;
+use sumeragi::VoteKind;
+use qc_wire::Certificate;
+use qc_wire::TimeoutCertificate;
+use qc_wire::ProposalFrame;
+
+/// The signature scheme of a round machine. Every scheme-dependent preimage hash, digest,
+/// aggregate and verification of `round_machine` goes through this module.
+///
+/// `Bls` is the production scheme: BLS12-381 min-pk shares and aggregates verified through
+/// `qc_wire` against an `AdmittedRoster`, and the Iroha hash (Blake2b-256 with the low bit of
+/// the last byte set) for digests, block hashes and the topology seed.
+///
+/// `Simulated` reproduces the stock Rust simulator (`testing.rs` FakeCrypto,
+/// `sim/crypto.rs`): a 96-byte signature is three SHA-256 limbs of
+/// `"sumeragi/fake-sig" ‖ limb ‖ be16(len(key)) ‖ key ‖ msg`, an aggregate is the limb-wise
+/// big-endian sum modulo 2^256, the hash is SHA-256 and keys are 32 bytes. Anyone holding a
+/// public key can produce its signatures, so a peer must never construct `Simulated`; it
+/// exists only to replay stock Rust traces.
+pub enum Scheme {
+    Bls,
+    Simulated,
+}
+
+/// `H(data[..used])` of the scheme.
+pub fn hash_prefix(scheme: Scheme, data: &[u8], used: usize) -> [u8; 32];
+
+/// Rust preimage.rs `vote_preimage`: `"sumeragi/sig" ‖ kind ‖ I ‖ be64(epoch) ‖ epoch context
+/// ‖ be64(h) ‖ be64(v) ‖ block_hash ‖ result` (kind 2 Prepare, 3 Commit). Returns the length.
+pub fn vote_preimage(
+    kind: VoteKind,
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    outcome: &[u8; 32],
+    out: &mut [u8; 192],
+) -> usize;
+/// `tmo_preimage`: kind 4, round, then `enc_view(hq)` (`00`, or `01 ‖ be64(hq)`).
+pub fn timeout_preimage(
+    ctx: Context,
+    view: u64,
+    has_hq: bool,
+    hq: u64,
+    out: &mut [u8; 192],
+) -> usize;
+/// `prop_preimage`: kind 1, round, block hash and attachment digest.
+pub fn proposal_preimage(
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    attachments: &[u8; 32],
+    out: &mut [u8; 192],
+) -> usize;
+
+/// `qc_digest` (§3.3) under the scheme's hash.
+pub fn qc_digest(scheme: Scheme, cert: &Certificate) -> [u8; 32];
+/// `tc_digest` (§3.3), including `opt(qc_digest(high_pqc))`.
+pub fn tc_digest(scheme: Scheme, tc: &TimeoutCertificate) -> [u8; 32];
+/// `att_digest(justify, parent_qc)` (§3.3).
+pub fn attachment_digest(
+    scheme: Scheme,
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+    has_parent: bool,
+    parent: &Certificate,
+) -> [u8; 32];
+/// `block_hash(header)` (preimage.rs `block_hash_preimage`) of a decoded proposal frame.
+pub fn block_hash(scheme: Scheme, data: &[u8], proposal: &ProposalFrame) -> [u8; 32];
+
+/// The simulator signature of `msg[..msg_len]` under `key[..key_len]`.
+pub fn fake_sig(key: &[u8; 48], key_len: usize, msg: &[u8], msg_len: usize) -> [u8; 96];
+/// `sum + sig`, limb-wise modulo 2^256 (the simulator aggregate).
+pub fn add_signature(sum: &[u8; 96], sig: &[u8; 96]) -> [u8; 96];
+/// Aggregate `count` 96-byte shares stored back to back.
+pub fn aggregate(scheme: Scheme, shares: &[u8; 2976], count: usize) -> Option<[u8; 96]>;
+
+/// `perm_C = prf_shuffle(seed_C, n)` (topology.rs `committee_permutation`, §2.1) with
+/// `seed_C = H("sumeragi/topology" ‖ I ‖ E ‖ leader_seed ‖ committee_digest(C))` and
+/// `committee_digest = H("sumeragi/committee" ‖ be32(n) ‖ (be16(len) ‖ key)*)`. Keys are
+/// stored at `seat * 48`, each `key_len` bytes long.
+pub fn permutation(
+    scheme: Scheme,
+    ctx: Context,
+    leader_seed: &[u8; 32],
+    keys: &[u8; 1488],
+    key_len: usize,
+    seats: usize,
+) -> [u8; 31];

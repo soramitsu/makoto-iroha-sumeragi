@@ -1374,6 +1374,55 @@ fn safety_contract() -> [u8; 32] {
     iroha_hash::hash_bytes(&result_tag)
 }
 
+// The simulator closes records with SHA-256 where production uses the Iroha hash.
+fn suite_with(hash: RecordHash) -> [u8; 32] {
+    let suite_tag = b"sumeragi/safety/signature-suite/v1\x00SHA-256(preimage)\x00BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_\x00consensus-and-rs16-allowlist/v1";
+    match hash {
+        RecordHash::Iroha => iroha_hash::hash_bytes(&suite_tag),
+        RecordHash::Sha256 => sha2::digest(&suite_tag),
+    }
+}
+fn contract_with(hash: RecordHash) -> [u8; 32] {
+    let result_tag = b"sumeragi/safety/certified-result/v1\x00SHA-256(RESULT_TAG||SccpFinalityHeaderV1||H_iroha(RESULT_BODY_TAG||ExecutionResultCommitment))";
+    match hash {
+        RecordHash::Iroha => iroha_hash::hash_bytes(&result_tag),
+        RecordHash::Sha256 => sha2::digest(&result_tag),
+    }
+}
+fn sha_prefix(data: &[u8], n: usize) -> [u8; 32] {
+    let end = if n > data.len() { data.len() } else { n };
+    let mut h = sha2::new();
+    let mut block = [0u8; 64];
+    let mut i: usize = 0;
+    while end - i >= 64
+        decreases end - i
+    {
+        let mut j: usize = 0;
+        while j < 64
+            decreases 64 - j
+        {
+            block[j] = data[i + j];
+            j += 1;
+        }
+        sha2::update(&mut h, &block);
+        i += 64;
+    }
+    while i < end
+        decreases end - i
+    {
+        let one = [data[i]];
+        sha2::update(&mut h, &one);
+        i += 1;
+    }
+    sha2::finalize(&h)
+}
+fn record_digest(hash: RecordHash, data: &[u8], n: usize) -> [u8; 32] {
+    match hash {
+        RecordHash::Iroha => iroha_hash::hash_prefix(&data, n),
+        RecordHash::Sha256 => sha_prefix(&data, n),
+    }
+}
+
 fn empty_option(w: &mut encoder::Writer, out: &mut [u8]) {
     let none = [0u8];
     encoder::write_field(&mut w, &mut out, &none);
@@ -3318,7 +3367,14 @@ pub fn decode_timeout_vote(data: &[u8], used: usize) -> Option<TimeoutVote> {
             return None;
         }
     };
-    let mut r = Cursor { at: body.start, end: body.end, failed: false };
+    decode_timeout_vote_span(&data, body.start, body.end)
+}
+
+pub fn decode_timeout_vote_span(data: &[u8], start: usize, end: usize) -> Option<TimeoutVote> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut r = Cursor { at: start, end: end, failed: false };
     let ctx = read_context(&data, &mut r);
     let view = word(&data, &mut r, 8);
     let high = optional_certificate(&data, &mut r);
@@ -4007,6 +4063,17 @@ fn record_result(check: RecordCheck, record: SafetyRecord) -> RecordRead {
 }
 
 pub fn read_safety_record(data: &[u8], used: usize) -> RecordRead {
+    let read = read_safety_record_unsigned(&data, used, RecordHash::Iroha);
+    if read.check != RecordCheck::Valid {
+        return read;
+    }
+    if !signatures_verify(&read.record) {
+        return record_result(RecordCheck::Inconsistent, empty_record());
+    }
+    read
+}
+
+pub fn read_safety_record_unsigned(data: &[u8], used: usize, hash: RecordHash) -> RecordRead {
     let none = empty_record();
     if used > 1048576 {
         return record_result(RecordCheck::TooLarge, none);
@@ -4018,7 +4085,7 @@ pub fn read_safety_record(data: &[u8], used: usize) -> RecordRead {
         return record_result(RecordCheck::Decode, none);
     }
     let end = used - 32;
-    let checksum = iroha_hash::hash_prefix(&data, end);
+    let checksum = record_digest(hash, &data, end);
     let mut i: usize = 0;
     while i < 32
         decreases 32 - i
@@ -4052,21 +4119,29 @@ pub fn read_safety_record(data: &[u8], used: usize) -> RecordRead {
             return record_result(RecordCheck::Decode, none);
         }
     };
-    if suite != safety_suite() || contract != safety_contract() {
+    if suite != suite_with(hash) || contract != contract_with(hash) {
         return record_result(RecordCheck::WrongProtocol, none);
     }
-    if !consistent(&r) || !signatures_verify(&r) {
+    if !consistent(&r) {
         return record_result(RecordCheck::Inconsistent, none);
     }
     record_result(RecordCheck::Valid, r)
 }
 
 pub fn encode_safety_record(record: &SafetyRecord, out: &mut [u8]) -> Option<usize> {
+    encode_safety_record_with(&record, RecordHash::Iroha, &mut out)
+}
+
+pub fn encode_safety_record_with(
+    record: &SafetyRecord,
+    hash: RecordHash,
+    out: &mut [u8],
+) -> Option<usize> {
     let r = record;
     let ctx = r.context;
     let mut w = encoder::start(Layout::Compact, 1);
-    let suite = safety_suite();
-    let contract = safety_contract();
+    let suite = suite_with(hash);
+    let contract = contract_with(hash);
     encode_wrapped(&mut w, &mut out, &suite);
     encode_wrapped(&mut w, &mut out, &contract);
     let root = encoder::begin_field(&mut w, &mut out);
@@ -4150,7 +4225,7 @@ pub fn encode_safety_record(record: &SafetyRecord, out: &mut [u8]) -> Option<usi
     if n > out.len() || out.len() - n < 32 {
         return None;
     }
-    let checksum = iroha_hash::hash_prefix(&out, n);
+    let checksum = record_digest(hash, &out, n);
     let mut i: usize = 0;
     while i < 32
         decreases 32 - i
@@ -4188,7 +4263,19 @@ pub fn decode_status(data: &[u8], used: usize) -> Option<Status> {
     if f.layout != Layout::Compact || f.start != 40 {
         return None;
     }
-    let mut c = Cursor { at: f.start, end: used, failed: false };
+    status_body(&data, f.start, used, true)
+}
+
+pub fn decode_status_span(data: &[u8], start: usize, end: usize) -> Option<Status> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    status_body(&data, start, end, false)
+}
+
+// `echo_fields` false keeps only the Option shape of the echo (its key width is scheme-specific).
+fn status_body(data: &[u8], start: usize, end: usize, echo_fields: bool) -> Option<Status> {
+    let mut c = Cursor { at: start, end: end, failed: false };
     let instance = hash32(&data, &mut c);
     let height = word(&data, &mut c, 8);
     let view = word(&data, &mut c, 8);
@@ -4255,7 +4342,7 @@ pub fn decode_status(data: &[u8], used: usize) -> Option<Status> {
         echo_key: [0u8; 48],
         echo_signature: [0u8; 96],
     };
-    if echo.some {
+    if echo.some && echo_fields {
         let mut e = Cursor { at: echo.start, end: echo.end, failed: c.failed };
         let span = field(&data, &mut e);
         let mut id = Cursor { at: span.start, end: span.end, failed: e.failed };
@@ -4319,4 +4406,341 @@ pub fn encode_status(status: &Status, out: &mut [u8]) -> Option<usize> {
     let name = b"iroha_sumeragi::Status";
     let schema = sha256::schema_hash(&name);
     encoder::seal(&w, &mut out, &schema)
+}
+
+pub fn decode_tc_span(data: &[u8], start: usize, end: usize) -> Option<TimeoutCertificate> {
+    read_tc(&data, start, end)
+}
+
+pub fn wire_part(data: &[u8], used: usize) -> Option<WirePart> {
+    if used > data.len() {
+        return None;
+    }
+    let name = b"iroha_sumeragi::WireMessage";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, used, &schema, 8) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.layout != Layout::Compact {
+        return None;
+    }
+    let tag = match payload::read_tag(&data, f.start, used, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if tag.value > 11 {
+        return None;
+    }
+    let outer = match payload::read_field(&data, tag.next, used, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if outer.end != used {
+        return None;
+    }
+    let value = (tag.value & 255) as u32;
+    if value != 0 && value != 3 && value != 4 && value != 5 {
+        return Some(WirePart { tag: value, start: outer.start, end: outer.end });
+    }
+    let inner = match payload::read_field(&data, outer.start, outer.end, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if inner.end != outer.end {
+        return None;
+    }
+    Some(WirePart { tag: value, start: inner.start, end: inner.end })
+}
+
+fn seal_wire(w: &encoder::Writer, out: &mut [u8]) -> Option<usize> {
+    let name = b"iroha_sumeragi::WireMessage";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}
+
+pub fn encode_wire_vote(vote: &SignedVote, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 8);
+    encoder::write_tag(&mut w, &mut out, 1);
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encode_subject(&mut w, &mut out, vote.subject, &vote.block_hash, &vote.execution_result);
+    encode_word(&mut w, &mut out, 4, vote.signer as u64);
+    encode_wrapped(&mut w, &mut out, &vote.signature);
+    encoder::finish_field(&mut w, &mut out, outer);
+    seal_wire(&w, &mut out)
+}
+
+pub fn encode_wire_qc(cert: &Certificate, out: &mut [u8]) -> Option<usize> {
+    if cert.bitmap_bytes == 0 || cert.bitmap_bytes > 4 {
+        return None;
+    }
+    let mut w = encoder::start(Layout::Compact, 8);
+    encoder::write_tag(&mut w, &mut out, 2);
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encode_certificate(&mut w, &mut out, &cert);
+    encoder::finish_field(&mut w, &mut out, outer);
+    seal_wire(&w, &mut out)
+}
+
+pub fn encode_wire_timeout(vote: &TimeoutVote, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 8);
+    encoder::write_tag(&mut w, &mut out, 3);
+    let outer = encoder::begin_field(&mut w, &mut out);
+    let boxed = encoder::begin_field(&mut w, &mut out);
+    encode_round(&mut w, &mut out, vote.context, vote.view);
+    let high: Option<Certificate> = if vote.has_high { Some(vote.high) } else { None };
+    let encoded = encode_optional_certificate(&mut w, &mut out, high);
+    encode_word(&mut w, &mut out, 4, vote.signer as u64);
+    encode_wrapped(&mut w, &mut out, &vote.signature);
+    encoder::finish_field(&mut w, &mut out, boxed);
+    encoder::finish_field(&mut w, &mut out, outer);
+    if !encoded {
+        return None;
+    }
+    seal_wire(&w, &mut out)
+}
+
+pub fn encode_wire_tc(tc: &TimeoutCertificate, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 8);
+    encoder::write_tag(&mut w, &mut out, 4);
+    let outer = encoder::begin_field(&mut w, &mut out);
+    let boxed = encoder::begin_field(&mut w, &mut out);
+    let encoded = encode_tc_fields(&mut w, &mut out, &tc);
+    encoder::finish_field(&mut w, &mut out, boxed);
+    encoder::finish_field(&mut w, &mut out, outer);
+    if !encoded {
+        return None;
+    }
+    seal_wire(&w, &mut out)
+}
+
+// One counted byte vector (`u64` count, then the bytes) filling exactly `start..end`.
+fn byte_vector(data: &[u8], start: usize, end: usize) -> Option<Span> {
+    let count = match payload::read_count(&data, start, end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if count.next > end || count.value != (end - count.next) as u64 {
+        return None;
+    }
+    Some(Span { start: count.next, end: end })
+}
+
+// The `index`-th key of a header's skipped-leader list (each key a field holding a field
+// holding its counted bytes).
+fn skipped_key_span(
+    data: &[u8],
+    at: usize,
+    end: usize,
+    index: usize,
+    count: usize,
+) -> Option<Span> {
+    if index >= count {
+        return None;
+    }
+    let mut cursor = at;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let element = match payload::read_field(&data, cursor, end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let inner = match payload::read_field(&data, element.start, element.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if inner.end != element.end {
+            return None;
+        }
+        let bytes = match byte_vector(&data, inner.start, inner.end) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if i == index {
+            return Some(bytes);
+        }
+        cursor = element.end;
+        i += 1;
+    }
+    None
+}
+
+pub fn decode_proposal(data: &[u8], used: usize) -> Option<ProposalFrame> {
+    let part = match wire_part(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if part.tag != 0 {
+        return None;
+    }
+    let mut m = Cursor { at: part.start, end: part.end, failed: false };
+    let proposal = field(&data, &mut m);
+    let availability = field(&data, &mut m);
+    if m.failed || m.at != m.end || availability.end < availability.start {
+        return None;
+    }
+    let mut c = Cursor { at: proposal.start, end: proposal.end, failed: false };
+    let instance = hash32(&data, &mut c);
+    let height = word(&data, &mut c, 8);
+    let view = word(&data, &mut c, 8);
+    let header = field(&data, &mut c);
+    let justify = optional(&data, &mut c);
+    let parent = optional_certificate(&data, &mut c);
+    let mut signature = [0u8; 96];
+    read_fixed(&data, &mut c, &mut signature);
+    if c.failed || c.at != c.end {
+        return None;
+    }
+    let mut h = Cursor { at: header.start, end: header.end, failed: false };
+    let context = read_context(&data, &mut h);
+    let origin_view = word(&data, &mut h, 8);
+    let parent_hash = hash32(&data, &mut h);
+    let parent_result = hash32(&data, &mut h);
+    let payload_hash = hash32(&data, &mut h);
+    let availability_digest = hash32(&data, &mut h);
+    let payload_len = word(&data, &mut h, 4);
+    let proposer = word(&data, &mut h, 4);
+    let skipped = field(&data, &mut h);
+    let control = field(&data, &mut h);
+    if h.failed || h.at != h.end {
+        return None;
+    }
+    let listed = match payload::read_count(&data, skipped.start, skipped.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if listed.value > 31 || listed.next > skipped.end {
+        return None;
+    }
+    let count = listed.value as usize;
+    let mut at = listed.next;
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        let element = match payload::read_field(&data, at, skipped.end, Layout::Compact) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        let key = match skipped_key_span(&data, at, skipped.end, 0, 1) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if key.end - key.start > 48 {
+            return None;
+        }
+        at = element.end;
+        i += 1;
+    }
+    if at != skipped.end {
+        return None;
+    }
+    let witness = match byte_vector(&data, control.start, control.end) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut pf = ProposalFrame {
+        instance: instance,
+        height: height,
+        view: view,
+        context: context,
+        origin_view: origin_view,
+        parent_hash: parent_hash,
+        parent_result: parent_result,
+        payload_hash: payload_hash,
+        availability_digest: availability_digest,
+        payload_len: (payload_len & 4294967295) as u32,
+        proposer: (proposer & 4294967295) as u32,
+        skipped_count: count,
+        skipped_at: listed.next,
+        skipped_end: skipped.end,
+        control_at: witness.start,
+        control_len: witness.end - witness.start,
+        has_justify: justify.some,
+        justify: blank_timeout_certificate(),
+        has_parent: parent.bitmap_bytes != 0,
+        parent: parent,
+        signature: signature,
+    };
+    if justify.some {
+        pf.justify = match read_tc(&data, justify.start, justify.end) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+    }
+    Some(pf)
+}
+
+pub fn proposal_skipped_key(
+    data: &[u8],
+    proposal: &ProposalFrame,
+    index: usize,
+    out: &mut [u8; 48],
+) -> usize {
+    if proposal.skipped_end > data.len() {
+        return 0;
+    }
+    let key = match skipped_key_span(
+        &data,
+        proposal.skipped_at,
+        proposal.skipped_end,
+        index,
+        proposal.skipped_count,
+    ) {
+        Some(v) => v,
+        None => {
+            return 0;
+        }
+    };
+    let len = key.end - key.start;
+    if len > 48 {
+        return 0;
+    }
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        out[i] = if i < len { data[key.start + i] } else { 0 };
+        i += 1;
+    }
+    len
+}
+
+pub fn empty_roster() -> AdmittedRoster {
+    AdmittedRoster {
+        context: Context { instance: [0u8; 32], epoch: 0, epoch_context: [0u8; 32], height: 0 },
+        seats: 0,
+        keys: [0u8; 1554],
+        points: bls_min_pk::empty_roster(),
+    }
 }

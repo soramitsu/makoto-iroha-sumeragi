@@ -1,0 +1,459 @@
+// One incremental hash of either scheme. SHA-256 input is buffered into 64-byte blocks.
+struct Hasher {
+    scheme: Scheme,
+    sha: sha2::Sha256,
+    blake: blake2::Stream,
+    block: [u8; 64],
+    fill: usize,
+}
+
+fn start(scheme: Scheme) -> Hasher {
+    Hasher { scheme: scheme, sha: sha2::new(), blake: blake2::start(), block: [0u8; 64], fill: 0 }
+}
+
+fn push(h: &mut Hasher, b: u8) {
+    if h.scheme == Scheme::Bls {
+        let ok = blake2::push(&mut h.blake, b);
+        assert ok;
+        return;
+    }
+    h.block[h.fill] = b;
+    h.fill += 1;
+    if h.fill == 64 {
+        let block = h.block;
+        sha2::update(&mut h.sha, &block);
+        h.fill = 0;
+    }
+}
+
+fn feed(h: &mut Hasher, data: &[u8], at: usize, n: usize) {
+    if at > data.len() || n > data.len() - at {
+        return;
+    }
+    if h.scheme == Scheme::Bls {
+        let ok = blake2::update(&mut h.blake, &data, at, n);
+        assert ok;
+        return;
+    }
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        push(&mut h, data[at + i]);
+        i += 1;
+    }
+}
+
+fn feed_word(h: &mut Hasher, value: u64, width: usize) {
+    let mut i: usize = 0;
+    while i < width && i < 8
+        decreases width - i
+    {
+        let shift = ((width - i - 1) * 8) as u32;
+        push(&mut h, ((value >> shift) & 255) as u8);
+        i += 1;
+    }
+}
+
+fn finish(h: &mut Hasher) -> [u8; 32] {
+    if h.scheme == Scheme::Bls {
+        let mut out = blake2::finish(&h.blake);
+        out[31] |= 1;
+        return out;
+    }
+    let fill = h.fill;
+    let mut i: usize = 0;
+    while i < fill
+        decreases fill - i
+    {
+        let one = [h.block[i]];
+        sha2::update(&mut h.sha, &one);
+        i += 1;
+    }
+    h.fill = 0;
+    sha2::finalize(&h.sha)
+}
+
+pub fn hash_prefix(scheme: Scheme, data: &[u8], used: usize) -> [u8; 32] {
+    let mut h = start(scheme);
+    let n = if used > data.len() { data.len() } else { used };
+    feed(&mut h, &data, 0, n);
+    finish(&mut h)
+}
+
+fn put(out: &mut [u8; 192], at: usize, bytes: &[u8], n: usize) -> usize {
+    let mut i: usize = 0;
+    while i < n && at + i < 192 && i < bytes.len()
+        decreases n - i
+    {
+        out[at + i] = bytes[i];
+        i += 1;
+    }
+    at + i
+}
+
+fn put_word(out: &mut [u8; 192], at: usize, value: u64) -> usize {
+    let mut i: usize = 0;
+    while i < 8 && at + i < 192
+        decreases 8 - i
+    {
+        out[at + i] = ((value >> ((56 - 8 * i) as u32)) & 255) as u8;
+        i += 1;
+    }
+    at + i
+}
+
+fn signing_round(kind: u8, ctx: Context, view: u64, out: &mut [u8; 192]) -> usize {
+    let tag = b"sumeragi/sig";
+    let mut at = put(&mut out, 0, &tag, tag.len());
+    out[at] = kind;
+    at += 1;
+    at = put(&mut out, at, &ctx.instance, 32);
+    at = put_word(&mut out, at, ctx.epoch);
+    at = put(&mut out, at, &ctx.epoch_context, 32);
+    at = put_word(&mut out, at, ctx.height);
+    put_word(&mut out, at, view)
+}
+
+pub fn vote_preimage(
+    kind: VoteKind,
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    outcome: &[u8; 32],
+    out: &mut [u8; 192],
+) -> usize {
+    let byte = if kind == VoteKind::Prepare { 2u8 } else { 3u8 };
+    let mut at = signing_round(byte, ctx, view, &mut out);
+    at = put(&mut out, at, &block, 32);
+    put(&mut out, at, &outcome, 32)
+}
+
+pub fn timeout_preimage(
+    ctx: Context,
+    view: u64,
+    has_hq: bool,
+    hq: u64,
+    out: &mut [u8; 192],
+) -> usize {
+    let at = signing_round(4, ctx, view, &mut out);
+    if !has_hq {
+        out[at] = 0;
+        return at + 1;
+    }
+    out[at] = 1;
+    put_word(&mut out, at + 1, hq)
+}
+
+pub fn proposal_preimage(
+    ctx: Context,
+    view: u64,
+    block: &[u8; 32],
+    attachments: &[u8; 32],
+    out: &mut [u8; 192],
+) -> usize {
+    let mut at = signing_round(1, ctx, view, &mut out);
+    at = put(&mut out, at, &block, 32);
+    put(&mut out, at, &attachments, 32)
+}
+
+fn feed_round(h: &mut Hasher, ctx: Context, view: u64) {
+    feed(&mut h, &ctx.instance, 0, 32);
+    feed_word(&mut h, ctx.epoch, 8);
+    feed(&mut h, &ctx.epoch_context, 0, 32);
+    feed_word(&mut h, ctx.height, 8);
+    feed_word(&mut h, view, 8);
+}
+
+pub fn qc_digest(scheme: Scheme, cert: &Certificate) -> [u8; 32] {
+    let width = if cert.bitmap_bytes > 4 { 4 } else { cert.bitmap_bytes };
+    let mut h = start(scheme);
+    let tag = b"sumeragi/qc";
+    feed(&mut h, &tag, 0, tag.len());
+    feed_word(&mut h, if cert.subject.kind == VoteKind::Prepare { 2 } else { 3 }, 1);
+    feed_round(&mut h, cert.subject.context, cert.subject.view);
+    feed(&mut h, &cert.block_hash, 0, 32);
+    feed(&mut h, &cert.execution_result, 0, 32);
+    feed_word(&mut h, width as u64, 4);
+    feed(&mut h, &cert.bitmap, 0, width);
+    feed(&mut h, &cert.signature, 0, 96);
+    finish(&mut h)
+}
+
+pub fn tc_digest(scheme: Scheme, tc: &TimeoutCertificate) -> [u8; 32] {
+    let count = if tc.count > 31 { 31 } else { tc.count };
+    let mut h = start(scheme);
+    let tag = b"sumeragi/tc";
+    feed(&mut h, &tag, 0, tag.len());
+    feed_round(&mut h, tc.context, tc.view);
+    feed_word(&mut h, count as u64, 4);
+    let mut i: usize = 0;
+    while i < count
+        decreases count - i
+    {
+        feed_word(&mut h, tc.seats[i] as u64, 4);
+        if tc.has_hq[i] {
+            feed_word(&mut h, 1, 1);
+            feed_word(&mut h, tc.hq[i], 8);
+        } else {
+            feed_word(&mut h, 0, 1);
+        }
+        i += 1;
+    }
+    feed(&mut h, &tc.signature, 0, 96);
+    if tc.has_high {
+        let high = qc_digest(scheme, &tc.high);
+        feed_word(&mut h, 1, 1);
+        feed(&mut h, &high, 0, 32);
+    } else {
+        feed_word(&mut h, 0, 1);
+    }
+    finish(&mut h)
+}
+
+pub fn attachment_digest(
+    scheme: Scheme,
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+    has_parent: bool,
+    parent: &Certificate,
+) -> [u8; 32] {
+    let mut h = start(scheme);
+    let tag = b"sumeragi/attach";
+    feed(&mut h, &tag, 0, tag.len());
+    if has_justify {
+        let id = tc_digest(scheme, &justify);
+        feed_word(&mut h, 1, 1);
+        feed(&mut h, &id, 0, 32);
+    } else {
+        feed_word(&mut h, 0, 1);
+    }
+    if has_parent {
+        let id = qc_digest(scheme, &parent);
+        feed_word(&mut h, 1, 1);
+        feed(&mut h, &id, 0, 32);
+    } else {
+        feed_word(&mut h, 0, 1);
+    }
+    finish(&mut h)
+}
+
+pub fn block_hash(scheme: Scheme, data: &[u8], proposal: &ProposalFrame) -> [u8; 32] {
+    let p = proposal;
+    let mut h = start(scheme);
+    let tag = b"sumeragi/block";
+    feed(&mut h, &tag, 0, tag.len());
+    feed_round(&mut h, p.context, p.origin_view);
+    feed(&mut h, &p.parent_hash, 0, 32);
+    feed(&mut h, &p.parent_result, 0, 32);
+    feed(&mut h, &p.payload_hash, 0, 32);
+    feed(&mut h, &p.availability_digest, 0, 32);
+    feed_word(&mut h, p.payload_len as u64, 4);
+    feed_word(&mut h, p.proposer as u64, 4);
+    feed_word(&mut h, p.skipped_count as u64, 4);
+    let mut i: usize = 0;
+    while i < p.skipped_count && i < 31
+        decreases 31 - i
+    {
+        let mut key = [0u8; 48];
+        let len = qc_wire::proposal_skipped_key(&data, &p, i, &mut key);
+        feed_word(&mut h, len as u64, 2);
+        feed(&mut h, &key, 0, len);
+        i += 1;
+    }
+    feed_word(&mut h, p.control_len as u64, 4);
+    feed(&mut h, &data, p.control_at, p.control_len);
+    finish(&mut h)
+}
+
+pub fn fake_sig(key: &[u8; 48], key_len: usize, msg: &[u8], msg_len: usize) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let klen = if key_len > 48 { 48 } else { key_len };
+    let mlen = if msg_len > msg.len() { msg.len() } else { msg_len };
+    let tag = b"sumeragi/fake-sig";
+    let mut limb: usize = 0;
+    while limb < 3
+        decreases 3 - limb
+    {
+        let mut h = start(Scheme::Simulated);
+        feed(&mut h, &tag, 0, tag.len());
+        feed_word(&mut h, limb as u64, 1);
+        feed_word(&mut h, klen as u64, 2);
+        feed(&mut h, &key, 0, klen);
+        feed(&mut h, &msg, 0, mlen);
+        let d = finish(&mut h);
+        let mut i: usize = 0;
+        while i < 32
+            decreases 32 - i
+        {
+            out[limb * 32 + i] = d[i];
+            i += 1;
+        }
+        limb += 1;
+    }
+    out
+}
+
+pub fn add_signature(sum: &[u8; 96], sig: &[u8; 96]) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    let mut limb: usize = 0;
+    while limb < 3
+        decreases 3 - limb
+    {
+        let mut carry: u32 = 0;
+        let mut j: usize = 0;
+        while j < 32
+            decreases 32 - j
+        {
+            let i = limb * 32 + 31 - j;
+            let s = (sum[i] as u32) + (sig[i] as u32) + carry;
+            out[i] = (s & 255) as u8;
+            carry = s >> 8;
+            j += 1;
+        }
+        limb += 1;
+    }
+    out
+}
+
+pub fn aggregate(scheme: Scheme, shares: &[u8; 2976], count: usize) -> Option<[u8; 96]> {
+    if count == 0 || count > 31 {
+        return None;
+    }
+    if scheme == Scheme::Bls {
+        return bls_min_pk::aggregate_signatures(&shares, count);
+    }
+    let mut sum = [0u8; 96];
+    let mut k: usize = 0;
+    while k < count
+        decreases count - k
+    {
+        let mut sig = [0u8; 96];
+        let mut i: usize = 0;
+        while i < 96
+            decreases 96 - i
+        {
+            sig[i] = shares[k * 96 + i];
+            i += 1;
+        }
+        sum = add_signature(&sum, &sig);
+        k += 1;
+    }
+    Some(sum)
+}
+
+pub fn permutation(
+    scheme: Scheme,
+    ctx: Context,
+    leader_seed: &[u8; 32],
+    keys: &[u8; 1488],
+    key_len: usize,
+    seats: usize,
+) -> [u8; 31] {
+    let n = if seats > 31 { 31 } else { seats };
+    let klen = if key_len > 48 { 48 } else { key_len };
+    let mut c = start(scheme);
+    let ctag = b"sumeragi/committee";
+    feed(&mut c, &ctag, 0, ctag.len());
+    feed_word(&mut c, n as u64, 4);
+    let mut i: usize = 0;
+    while i < n
+        decreases n - i
+    {
+        feed_word(&mut c, klen as u64, 2);
+        feed(&mut c, &keys, i * 48, klen);
+        i += 1;
+    }
+    let committee = finish(&mut c);
+    let mut t = start(scheme);
+    let ttag = b"sumeragi/topology";
+    feed(&mut t, &ttag, 0, ttag.len());
+    feed(&mut t, &ctx.instance, 0, 32);
+    feed_word(&mut t, ctx.epoch, 8);
+    feed(&mut t, &ctx.epoch_context, 0, 32);
+    feed(&mut t, &leader_seed, 0, 32);
+    feed(&mut t, &committee, 0, 32);
+    let seed = finish(&mut t);
+    let mut available = [0u8; 31];
+    let mut out = [0u8; 31];
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        available[i] = i as u8;
+        i += 1;
+    }
+    i = 0;
+    while i < n
+        decreases n - i
+    {
+        let mut h = start(scheme);
+        feed(&mut h, &seed, 0, 32);
+        feed_word(&mut h, i as u64, 8);
+        let d = finish(&mut h);
+        let mut word = 0u64;
+        let mut j: usize = 0;
+        while j < 8
+            decreases 8 - j
+        {
+            word = (word << 8) | (d[j] as u64);
+            j += 1;
+        }
+        let remaining = n - i;
+        let chosen = (word % (remaining as u64)) as usize;
+        out[i] = available[chosen];
+        available[chosen] = available[remaining - 1];
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn bls_digests_equal_qc_wire() {
+    let ctx = Context { instance: [7u8; 32], epoch: 3, epoch_context: [9u8; 32], height: 12 };
+    let mut qc = qc_wire::empty_record().lock;
+    qc.subject = sumeragi::Qc { kind: VoteKind::Prepare, context: ctx, view: 5 };
+    qc.block_hash = [1u8; 32];
+    qc.execution_result = [2u8; 32];
+    qc.bitmap = [11u8, 0, 0, 0];
+    qc.bitmap_bytes = 1;
+    qc.signature = [5u8; 96];
+    let ours = qc_digest(Scheme::Bls, &qc);
+    let theirs = qc_wire::certificate_digest(&qc);
+    assert ours == theirs;
+    let mut tc = qc_wire::empty_record().high_tc;
+    tc.context = ctx;
+    tc.view = 6;
+    tc.count = 3;
+    tc.seats = [0u32; 31];
+    tc.seats[1] = 1;
+    tc.seats[2] = 3;
+    tc.has_hq[1] = true;
+    tc.hq[1] = 5;
+    tc.signature = [4u8; 96];
+    tc.has_high = true;
+    tc.high = qc;
+    let ours_tc = tc_digest(Scheme::Bls, &tc);
+    let theirs_tc = qc_wire::timeout_certificate_digest(&tc);
+    assert ours_tc == theirs_tc;
+    let mut parent = qc;
+    parent.subject.kind = VoteKind::Commit;
+    let ours_att = attachment_digest(Scheme::Bls, true, &tc, true, &parent);
+    let theirs_att = qc_wire::attachment_digest(true, &tc, true, &parent);
+    assert ours_att == theirs_att;
+    let bare = attachment_digest(Scheme::Bls, false, &tc, false, &parent);
+    let bare_theirs = qc_wire::attachment_digest(false, &tc, false, &parent);
+    assert bare == bare_theirs;
+}
+
+#[test]
+fn simulator_aggregate_is_limb_wise() {
+    let mut a = [0u8; 96];
+    let mut b = [0u8; 96];
+    a[31] = 255;
+    b[31] = 1;
+    a[32] = 255;
+    b[63] = 1;
+    let s = add_signature(&a, &b);
+    assert s[31] == 0 && s[30] == 1 && s[32] == 255 && s[63] == 1;
+}
