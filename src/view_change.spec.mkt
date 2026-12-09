@@ -1,0 +1,98 @@
+/// The q timeouts that form a TimeoutCert (spec §6.6, Rust crypto.rs form_tc, SR11).
+/// Rank: a signed hq above none, a higher hq above a lower one, then the lower seat.
+/// The first q seats in rank order are listed in seat order. The carried PrepareQC is
+/// that of the highest-ranked chosen seat, so its view is the maximal signed hq (SR12).
+#[derive(Copy)]
+pub struct Choice {
+    pub formed: bool,
+    pub count: usize,
+    pub seats: [u32; 31],
+    pub has_hq: [bool; 31],
+    pub hq: [u64; 31],
+    pub has_high: bool,
+    pub high_index: usize,
+    pub high_view: u64,
+}
+
+/// Choose the certificate entries among the present seats of an n-seat committee.
+/// Formation needs at least q present seats; more are truncated by rank (Rust accepts a superset).
+pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31]) -> Choice
+    ensures result.count <= 31
+    ensures result.formed ==> 1 <= n && n <= 31 && result.count == n - (n - 1) / 3
+    ensures forall |j in 1..result.count| result.seats[j - 1] < result.seats[j]
+    ensures result.count > 0 ==> (result.seats[result.count - 1] as usize) < n
+    ensures result.has_high
+        ==> result.high_index < result.count
+            && result.has_hq[result.high_index]
+            && result.hq[result.high_index] == result.high_view
+    ensures forall |j in 0..result.count|
+        result.has_hq[j] ==> result.has_high && result.hq[j] <= result.high_view;
+
+/// Rust Proposal::justify_defect (message.rs:139) once the certificate has been verified.
+pub enum JustifyDefect {
+    Valid,
+    UnexpectedJustify,
+    MissingJustify,
+    InvalidJustify,
+}
+
+/// A view-v proposal is justified exactly by a verified TC of view v - 1 at its height.
+pub fn justify_defect(
+    height: u64,
+    view: u64,
+    has_justify: bool,
+    tc_height: u64,
+    tc_view: u64,
+    verified: bool,
+) -> JustifyDefect
+    ensures (result == JustifyDefect::Valid)
+        == ((view == 0 && !has_justify)
+            || (view > 0 && has_justify && verified && tc_height == height && tc_view + 1 == view));
+
+/// §7.4 restart classification of one key's checked record against the store tip t.
+pub enum RestartPlan {
+    Unanchored,
+    Past,
+    Resume,
+    Ahead,
+}
+
+/// R2 without a record, R3 at or below t, R4 at t + 1, R6 above (Rust safety.rs RestartPlan::classify).
+pub fn classify(has_record: bool, record_height: u64, tip: u64) -> RestartPlan
+    ensures !has_record ==> result == RestartPlan::Unanchored
+    ensures has_record && record_height <= tip ==> result == RestartPlan::Past
+    ensures has_record && record_height > tip && record_height - tip == 1
+        ==> result == RestartPlan::Resume
+    ensures has_record && record_height > tip && record_height - tip >= 2
+        ==> result == RestartPlan::Ahead;
+
+/// The first height at which the key may sign: the record height for R6, otherwise 0.
+pub fn abstain_below(plan: RestartPlan, record_height: u64) -> u64
+    ensures plan == RestartPlan::Ahead ==> result == record_height
+    ensures plan != RestartPlan::Ahead ==> result == 0;
+
+/// The view a restored round resumes at: the greatest recorded proposal, Prepare, timeout
+/// and lock view, and one past the highest TC (Rust SafetyRecord::resume_view, saturating).
+pub fn resume_view(
+    has_proposal: bool,
+    proposal_view: u64,
+    has_prepare: bool,
+    prepare_view: u64,
+    has_timeout: bool,
+    timeout_view: u64,
+    has_lock: bool,
+    lock_view: u64,
+    has_high_tc: bool,
+    high_tc_view: u64,
+) -> u64
+    ensures has_proposal ==> result >= proposal_view
+    ensures has_prepare ==> result >= prepare_view
+    ensures has_timeout ==> result >= timeout_view
+    ensures has_lock ==> result >= lock_view
+    ensures has_high_tc && high_tc_view < 18446744073709551615 ==> result > high_tc_view
+    ensures result == 0
+        || (has_proposal && result == proposal_view)
+        || (has_prepare && result == prepare_view)
+        || (has_timeout && result == timeout_view)
+        || (has_lock && result == lock_view)
+        || (has_high_tc && (result == high_tc_view + 1 || result == high_tc_view));

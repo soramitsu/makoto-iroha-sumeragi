@@ -3176,3 +3176,1147 @@ pub fn first_fallback_author(
         }
     }
 }
+
+// General view-change objects: timeout votes carrying a PrepareQC, TC formation and digests,
+// the general safety record and Status. Layouts follow the stock Rust Norito encoding.
+
+fn zero_context() -> Context {
+    Context { instance: [0u8; 32], epoch: 0, epoch_context: [0u8; 32], height: 0 }
+}
+
+fn absent_certificate() -> Certificate {
+    blank_certificate(
+        Qc { context: zero_context(), view: 0, kind: VoteKind::Prepare },
+        [0u8; 32],
+        [0u8; 32],
+    )
+}
+
+fn read_context(data: &[u8], cursor: &mut Cursor) -> Context {
+    let instance = hash32(&data, &mut cursor);
+    let span = field(&data, &mut cursor);
+    let mut id = Cursor { at: span.start, end: span.end, failed: cursor.failed };
+    let number = word(&data, &mut id, 8);
+    let epoch_context = hash32(&data, &mut id);
+    if id.failed || id.at != id.end {
+        cursor.failed = true;
+    }
+    let height = word(&data, &mut cursor, 8);
+    Context { instance: instance, epoch: number, epoch_context: epoch_context, height: height }
+}
+
+#[derive(Copy)]
+struct Optional {
+    some: bool,
+    start: usize,
+    end: usize,
+}
+
+fn optional(data: &[u8], cursor: &mut Cursor) -> Optional {
+    let opt = field(&data, &mut cursor);
+    let none = Optional { some: false, start: 0, end: 0 };
+    if cursor.failed {
+        return none;
+    }
+    match payload::read_option(&data, opt.start, opt.end, Layout::Compact) {
+        Some(v) => {
+            if v.end == opt.end {
+                return Optional { some: v.tag == 1, start: v.start, end: v.end };
+            }
+        }
+        None => {}
+    };
+    cursor.failed = true;
+    none
+}
+
+// A present certificate always has a nonzero bitmap width.
+fn optional_certificate(data: &[u8], cursor: &mut Cursor) -> Certificate {
+    let o = optional(&data, &mut cursor);
+    if !o.some {
+        return absent_certificate();
+    }
+    match decode(&data, o.start, o.end) {
+        Some(c) => c,
+        None => {
+            cursor.failed = true;
+            absent_certificate()
+        }
+    }
+}
+
+fn some_word(w: &mut encoder::Writer, out: &mut [u8], value: u64) {
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 1, 1);
+    let inner = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 8, value);
+    encoder::finish_field(&mut w, &mut out, inner);
+    encoder::finish_field(&mut w, &mut out, outer);
+}
+
+fn some_hash(w: &mut encoder::Writer, out: &mut [u8], value: &[u8; 32]) {
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 1, 1);
+    encode_wrapped(&mut w, &mut out, &value);
+    encoder::finish_field(&mut w, &mut out, outer);
+}
+
+fn timeout_vote_body(data: &[u8], used: usize) -> Option<Span> {
+    let name = b"iroha_sumeragi::TimeoutVote";
+    let schema = sha256::schema_hash(&name);
+    match frame::open_frame(&data, used, &schema, 1) {
+        Some(f) => {
+            if f.layout != Layout::Compact || f.start != 40 {
+                return None;
+            }
+            return Some(Span { start: f.start, end: used });
+        }
+        None => {}
+    };
+    let boxed = b"iroha_sumeragi::WireMessage";
+    let boxed_schema = sha256::schema_hash(&boxed);
+    let f = match frame::open_frame(&data, used, &boxed_schema, 8) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.layout != Layout::Compact {
+        return None;
+    }
+    let tag = match payload::read_tag(&data, f.start, used, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if tag.value != 3 {
+        return None;
+    }
+    let wrap = match payload::read_field(&data, tag.next, used, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let bare = match payload::read_field(&data, wrap.start, wrap.end, f.layout) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if wrap.end != used || bare.end != wrap.end {
+        return None;
+    }
+    Some(bare)
+}
+
+pub fn decode_timeout_vote(data: &[u8], used: usize) -> Option<TimeoutVote> {
+    let body = match timeout_vote_body(&data, used) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let mut r = Cursor { at: body.start, end: body.end, failed: false };
+    let ctx = read_context(&data, &mut r);
+    let view = word(&data, &mut r, 8);
+    let high = optional_certificate(&data, &mut r);
+    let seat = word(&data, &mut r, 4);
+    let mut sig = [0u8; 96];
+    read_fixed(&data, &mut r, &mut sig);
+    if r.failed || r.at != r.end || seat > 4294967295 {
+        return None;
+    }
+    Some(TimeoutVote {
+        context: ctx,
+        view: view,
+        has_high: high.bitmap_bytes != 0,
+        high: high,
+        signer: (seat & 4294967295) as u32,
+        signature: sig,
+    })
+}
+
+pub fn encode_timeout_vote(vote: &TimeoutVote, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 1);
+    encode_round(&mut w, &mut out, vote.context, vote.view);
+    let high: Option<Certificate> = if vote.has_high { Some(vote.high) } else { None };
+    let encoded = encode_optional_certificate(&mut w, &mut out, high);
+    if !encoded {
+        return None;
+    }
+    encode_word(&mut w, &mut out, 4, vote.signer as u64);
+    encode_wrapped(&mut w, &mut out, &vote.signature);
+    let name = b"iroha_sumeragi::TimeoutVote";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}
+
+pub fn verify_timeout_vote(vote: &TimeoutVote, roster: &AdmittedRoster) -> TimeoutCheck {
+    let ctx = vote.context;
+    let own = roster.context;
+    if ctx.instance != own.instance {
+        return TimeoutCheck::WrongInstance;
+    }
+    if ctx.epoch != own.epoch || ctx.epoch_context != own.epoch_context {
+        return TimeoutCheck::WrongEpoch;
+    }
+    let seat = vote.signer as usize;
+    if seat >= roster.seats || seat >= 31 {
+        return TimeoutCheck::SignerOutOfRange;
+    }
+    let high = vote.high.subject;
+    if vote.has_high {
+        if high.kind != VoteKind::Prepare
+            || high.context.instance != ctx.instance
+            || high.context.epoch != ctx.epoch
+            || high.context.epoch_context != ctx.epoch_context
+            || high.context.height != ctx.height {
+            return TimeoutCheck::HighQcMismatch;
+        }
+        if high.view > vote.view {
+            return TimeoutCheck::HqAboveView;
+        }
+    }
+    let mut mask = [0u8; 4];
+    mask[seat / 8] = 1u8 << ((seat % 8) as u32);
+    let digest = timeout_digest(ctx, vote.view, vote.has_high, high.view);
+    let signed = bls_min_pk::verify_selected(
+        &roster.points,
+        &mask,
+        (roster.seats + 7) / 8,
+        &digest,
+        &vote.signature,
+    );
+    if !signed {
+        return TimeoutCheck::BadSignature;
+    }
+    if vote.has_high
+        && !verify_prepare_admitted(
+            &vote.high,
+            high.context,
+            high.view,
+            &roster,
+            &vote.high.block_hash,
+            &vote.high.execution_result,
+        ) {
+        return TimeoutCheck::HighQcInvalid;
+    }
+    TimeoutCheck::Valid
+}
+
+fn blank_timeout_certificate() -> TimeoutCertificate {
+    TimeoutCertificate {
+        context: zero_context(),
+        view: 0,
+        count: 0,
+        seats: [0u32; 31],
+        has_hq: [false; 31],
+        hq: [0u64; 31],
+        signature: [0u8; 96],
+        has_high: false,
+        high: absent_certificate(),
+    }
+}
+
+fn read_tc(data: &[u8], start: usize, end: usize) -> Option<TimeoutCertificate> {
+    if start > end || end > data.len() {
+        return None;
+    }
+    let mut c = Cursor { at: start, end: end, failed: false };
+    let mut tc = blank_timeout_certificate();
+    tc.context = read_context(&data, &mut c);
+    tc.view = word(&data, &mut c, 8);
+    let list = field(&data, &mut c);
+    if c.failed {
+        return None;
+    }
+    let counted = match payload::read_count(&data, list.start, list.end, Layout::Compact) {
+        Some(w) => w,
+        None => {
+            return None;
+        }
+    };
+    if counted.value > 31 {
+        return None;
+    }
+    let count = counted.value as usize;
+    let mut items = Cursor { at: counted.next, end: list.end, failed: false };
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && count <= 31
+        decreases count - i
+    {
+        let item = field(&data, &mut items);
+        let mut entry = Cursor { at: item.start, end: item.end, failed: items.failed };
+        let seat = word(&data, &mut entry, 4);
+        let hq = optional(&data, &mut entry);
+        if entry.failed || entry.at != entry.end {
+            return None;
+        }
+        tc.seats[i] = (seat & 4294967295) as u32;
+        if hq.some {
+            let h = match payload::read_word(&data, hq.start, hq.end, 8) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            if h.next != hq.end {
+                return None;
+            }
+            tc.has_hq[i] = true;
+            tc.hq[i] = h.value;
+        }
+        i += 1;
+    }
+    if items.failed || items.at != items.end {
+        return None;
+    }
+    tc.count = count;
+    let mut sig = [0u8; 96];
+    read_fixed(&data, &mut c, &mut sig);
+    let high = optional_certificate(&data, &mut c);
+    if c.failed || c.at != c.end {
+        return None;
+    }
+    tc.signature = sig;
+    tc.has_high = high.bitmap_bytes != 0;
+    tc.high = high;
+    Some(tc)
+}
+
+fn encode_tc_fields(w: &mut encoder::Writer, out: &mut [u8], tc: &TimeoutCertificate) -> bool {
+    let count = tc.count;
+    if count > 31 {
+        return false;
+    }
+    encode_round(&mut w, &mut out, tc.context, tc.view);
+    let list = encoder::begin_field(&mut w, &mut out);
+    encoder::write_count(&mut w, &mut out, count as u64);
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && count <= 31
+        decreases count - i
+    {
+        let item = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 4, tc.seats[i] as u64);
+        if tc.has_hq[i] {
+            some_word(&mut w, &mut out, tc.hq[i]);
+        } else {
+            empty_option(&mut w, &mut out);
+        }
+        encoder::finish_field(&mut w, &mut out, item);
+        i += 1;
+    }
+    encoder::finish_field(&mut w, &mut out, list);
+    encode_wrapped(&mut w, &mut out, &tc.signature);
+    let high: Option<Certificate> = if tc.has_high { Some(tc.high) } else { None };
+    encode_optional_certificate(&mut w, &mut out, high)
+}
+
+fn optional_tc(
+    w: &mut encoder::Writer,
+    out: &mut [u8],
+    present: bool,
+    tc: &TimeoutCertificate,
+) -> bool {
+    if !present {
+        empty_option(&mut w, &mut out);
+        return true;
+    }
+    let outer = encoder::begin_field(&mut w, &mut out);
+    encoder::write_word(&mut w, &mut out, 1, 1);
+    let inner = encoder::begin_field(&mut w, &mut out);
+    let encoded = encode_tc_fields(&mut w, &mut out, &tc);
+    encoder::finish_field(&mut w, &mut out, inner);
+    encoder::finish_field(&mut w, &mut out, outer);
+    encoded
+}
+
+pub fn decode_timeout_certificate(data: &[u8], used: usize) -> Option<TimeoutCertificate> {
+    let name = b"iroha_sumeragi::TimeoutCert";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, used, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.layout != Layout::Compact || f.start != 40 {
+        return None;
+    }
+    read_tc(&data, f.start, used)
+}
+
+pub fn encode_timeout_certificate(tc: &TimeoutCertificate, out: &mut [u8]) -> Option<usize> {
+    let mut w = encoder::start(Layout::Compact, 1);
+    let encoded = encode_tc_fields(&mut w, &mut out, &tc);
+    if !encoded {
+        return None;
+    }
+    let name = b"iroha_sumeragi::TimeoutCert";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}
+
+pub fn certificate_digest(cert: &Certificate) -> [u8; 32] {
+    let ctx = cert.subject.context;
+    let width = if cert.bitmap_bytes > 4 { 4 } else { cert.bitmap_bytes };
+    let mut s = blake2::start();
+    let tag = b"sumeragi/qc";
+    hash_feed(&mut s, &tag, tag.len());
+    hash_word(&mut s, if cert.subject.kind == VoteKind::Prepare { 2 } else { 3 }, 1);
+    hash_feed(&mut s, &ctx.instance, 32);
+    hash_word(&mut s, ctx.epoch, 8);
+    hash_feed(&mut s, &ctx.epoch_context, 32);
+    hash_word(&mut s, ctx.height, 8);
+    hash_word(&mut s, cert.subject.view, 8);
+    hash_feed(&mut s, &cert.block_hash, 32);
+    hash_feed(&mut s, &cert.execution_result, 32);
+    hash_word(&mut s, width as u64, 4);
+    hash_feed(&mut s, &cert.bitmap, width);
+    hash_feed(&mut s, &cert.signature, 96);
+    hash_marked(&s)
+}
+
+pub fn timeout_certificate_digest(tc: &TimeoutCertificate) -> [u8; 32] {
+    let ctx = tc.context;
+    let count = if tc.count > 31 { 31 } else { tc.count };
+    let mut s = blake2::start();
+    let tag = b"sumeragi/tc";
+    hash_feed(&mut s, &tag, tag.len());
+    hash_feed(&mut s, &ctx.instance, 32);
+    hash_word(&mut s, ctx.epoch, 8);
+    hash_feed(&mut s, &ctx.epoch_context, 32);
+    hash_word(&mut s, ctx.height, 8);
+    hash_word(&mut s, tc.view, 8);
+    hash_word(&mut s, count as u64, 4);
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && count <= 31
+        decreases count - i
+    {
+        hash_word(&mut s, tc.seats[i] as u64, 4);
+        if tc.has_hq[i] {
+            hash_word(&mut s, 1, 1);
+            hash_word(&mut s, tc.hq[i], 8);
+        } else {
+            hash_word(&mut s, 0, 1);
+        }
+        i += 1;
+    }
+    hash_feed(&mut s, &tc.signature, 96);
+    if tc.has_high {
+        let high = certificate_digest(&tc.high);
+        hash_word(&mut s, 1, 1);
+        hash_feed(&mut s, &high, 32);
+    } else {
+        hash_word(&mut s, 0, 1);
+    }
+    hash_marked(&s)
+}
+
+pub fn attachment_digest(
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+    has_parent: bool,
+    parent: &Certificate,
+) -> [u8; 32] {
+    let tc: Option<[u8; 32]> = if has_justify {
+        Some(timeout_certificate_digest(&justify))
+    } else {
+        None
+    };
+    let qc: Option<[u8; 32]> = if has_parent { Some(certificate_digest(&parent)) } else { None };
+    attachment_ids(tc, qc)
+}
+
+pub fn timeout_set(ctx: Context, view: u64, roster: &AdmittedRoster) -> Option<TimeoutSet> {
+    if roster.seats == 0 || roster.seats > 31 {
+        return None;
+    }
+    Some(TimeoutSet {
+        context: ctx,
+        view: view,
+        roster: roster,
+        present: [false; 31],
+        has_hq: [false; 31],
+        hq: [0u64; 31],
+        shares: [0u8; 2976],
+        has_best: false,
+        best_seat: 0,
+        best: absent_certificate(),
+    })
+}
+
+pub fn add_timeout_vote(set: &mut TimeoutSet, vote: &TimeoutVote) -> TimeoutAdd {
+    if vote.context != set.context || vote.view != set.view {
+        return TimeoutAdd::Mismatch;
+    }
+    let seat = vote.signer as usize;
+    if seat >= set.roster.seats || seat >= 31 || set.present[seat] {
+        return TimeoutAdd::BadSigner;
+    }
+    let check = verify_timeout_vote(&vote, &set.roster);
+    if check != TimeoutCheck::Valid {
+        return TimeoutAdd::Invalid;
+    }
+    let mut i: usize = 0;
+    while i < 96
+        decreases 96 - i
+    {
+        set.shares[seat * 96 + i] = vote.signature[i];
+        i += 1;
+    }
+    let view = vote.high.subject.view;
+    set.present[seat] = true;
+    set.has_hq[seat] = vote.has_high;
+    set.hq[seat] = if vote.has_high { view } else { 0 };
+    if vote.has_high
+        && (!set.has_best
+            || view > set.best.subject.view
+            || (view == set.best.subject.view && vote.signer < set.best_seat)) {
+        set.has_best = true;
+        set.best_seat = vote.signer;
+        set.best = vote.high;
+    }
+    TimeoutAdd::Added
+}
+
+pub fn form_timeout_certificate(set: &TimeoutSet, out: &mut [u8]) -> Option<usize> {
+    let choice = view_change::choose(set.roster.seats, &set.present, &set.has_hq, &set.hq);
+    if !choice.formed || choice.has_high != set.has_best {
+        return None;
+    }
+    if choice.has_high && choice.seats[choice.high_index] != set.best_seat {
+        return None;
+    }
+    let count = choice.count;
+    let mut grouped = [0u8; 2976];
+    let mut i: usize = 0;
+    while i < count
+        invariant i <= count && count <= 31
+        decreases count - i
+    {
+        let seat = choice.seats[i] as usize;
+        if seat >= 31 {
+            return None;
+        }
+        let mut k: usize = 0;
+        while k < 96
+            decreases 96 - k
+        {
+            grouped[i * 96 + k] = set.shares[seat * 96 + k];
+            k += 1;
+        }
+        i += 1;
+    }
+    let sig = match bls_min_pk::aggregate_signatures(&grouped, count) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    let tc = TimeoutCertificate {
+        context: set.context,
+        view: set.view,
+        count: count,
+        seats: choice.seats,
+        has_hq: choice.has_hq,
+        hq: choice.hq,
+        signature: sig,
+        has_high: set.has_best,
+        high: set.best,
+    };
+    encode_timeout_certificate(&tc, &mut out)
+}
+
+pub fn empty_record() -> SafetyRecord {
+    SafetyRecord {
+        context: zero_context(),
+        key: [0u8; 48],
+        has_parent: false,
+        parent: absent_certificate(),
+        has_proposal: false,
+        proposal_view: 0,
+        proposal_block: [0u8; 32],
+        has_justify: false,
+        justify: blank_timeout_certificate(),
+        has_proposal_signature: false,
+        proposal_signature: [0u8; 96],
+        has_prepare: false,
+        prepare_view: 0,
+        prepare_block: [0u8; 32],
+        prepare_result: [0u8; 32],
+        has_prepare_signature: false,
+        prepare_signature: [0u8; 96],
+        has_timeout: false,
+        timeout_view: 0,
+        has_timeout_high: false,
+        timeout_high: absent_certificate(),
+        has_lock: false,
+        lock: absent_certificate(),
+        has_high_tc: false,
+        high_tc: blank_timeout_certificate(),
+    }
+}
+
+fn read_key(data: &[u8], cursor: &mut Cursor) -> [u8; 48] {
+    let mut key = [0u8; 48];
+    let pk = field(&data, &mut cursor);
+    let mut inner = Cursor { at: pk.start, end: pk.end, failed: cursor.failed };
+    let vec = field(&data, &mut inner);
+    if inner.failed || inner.at != inner.end {
+        cursor.failed = true;
+        return key;
+    }
+    let bytes = match payload::read_bytes(&data, vec.start, vec.end, Layout::Compact) {
+        Some(v) => v,
+        None => {
+            cursor.failed = true;
+            return key;
+        }
+    };
+    if bytes.end != vec.end || bytes.end - bytes.start != 48 {
+        cursor.failed = true;
+        return key;
+    }
+    let mut i: usize = 0;
+    while i < 48
+        decreases 48 - i
+    {
+        key[i] = data[bytes.start + i];
+        i += 1;
+    }
+    key
+}
+
+fn encode_key(w: &mut encoder::Writer, out: &mut [u8], key: &[u8; 48]) {
+    let pk = encoder::begin_field(&mut w, &mut out);
+    let vec = encoder::begin_field(&mut w, &mut out);
+    encoder::write_bytes(&mut w, &mut out, &key);
+    encoder::finish_field(&mut w, &mut out, vec);
+    encoder::finish_field(&mut w, &mut out, pk);
+}
+
+// Some(Signature) or Some(Hash32): the option payload is the single wrapped array.
+fn optional_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8]) -> bool {
+    let o = optional(&data, &mut cursor);
+    if !o.some {
+        return false;
+    }
+    let mut inner = Cursor { at: o.start, end: o.end, failed: cursor.failed };
+    let s = field(&data, &mut inner);
+    if inner.failed || inner.at != inner.end || s.end - s.start != out.len() {
+        cursor.failed = true;
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant i <= out.len()
+        decreases out.len() - i
+    {
+        out[i] = data[s.start + i];
+        i += 1;
+    }
+    true
+}
+
+fn read_record_body(data: &[u8], start: usize, end: usize) -> Option<SafetyRecord> {
+    let mut r = empty_record();
+    let mut c = Cursor { at: start, end: end, failed: false };
+    r.context = read_context_split(&data, &mut c);
+    let key = read_key(&data, &mut c);
+    r.key = key;
+    r.context.height = word(&data, &mut c, 8);
+    let parent = optional_certificate(&data, &mut c);
+    r.has_parent = parent.bitmap_bytes != 0;
+    r.parent = parent;
+    let proposal = optional(&data, &mut c);
+    if proposal.some {
+        let mut p = Cursor { at: proposal.start, end: proposal.end, failed: c.failed };
+        r.has_proposal = true;
+        r.proposal_view = word(&data, &mut p, 8);
+        r.proposal_block = hash32(&data, &mut p);
+        let justify = optional(&data, &mut p);
+        if p.failed || p.at != p.end {
+            return None;
+        }
+        if justify.some {
+            let tc = match read_tc(&data, justify.start, justify.end) {
+                Some(v) => v,
+                None => {
+                    return None;
+                }
+            };
+            r.has_justify = true;
+            r.justify = tc;
+        }
+    }
+    let mut proposal_signature = [0u8; 96];
+    let has_proposal_signature = optional_fixed(&data, &mut c, &mut proposal_signature);
+    r.has_proposal_signature = has_proposal_signature;
+    r.proposal_signature = proposal_signature;
+    let prepare = optional(&data, &mut c);
+    if prepare.some {
+        let mut p = Cursor { at: prepare.start, end: prepare.end, failed: c.failed };
+        r.has_prepare = true;
+        r.prepare_view = word(&data, &mut p, 8);
+        r.prepare_block = hash32(&data, &mut p);
+        r.prepare_result = hash32(&data, &mut p);
+        if p.failed || p.at != p.end {
+            return None;
+        }
+    }
+    let mut prepare_signature = [0u8; 96];
+    let has_prepare_signature = optional_fixed(&data, &mut c, &mut prepare_signature);
+    r.has_prepare_signature = has_prepare_signature;
+    r.prepare_signature = prepare_signature;
+    let timeout = optional(&data, &mut c);
+    if timeout.some {
+        let mut t = Cursor { at: timeout.start, end: timeout.end, failed: c.failed };
+        r.has_timeout = true;
+        r.timeout_view = word(&data, &mut t, 8);
+        let high = optional_certificate(&data, &mut t);
+        if t.failed || t.at != t.end {
+            return None;
+        }
+        r.has_timeout_high = high.bitmap_bytes != 0;
+        r.timeout_high = high;
+    }
+    let lock = optional_certificate(&data, &mut c);
+    r.has_lock = lock.bitmap_bytes != 0;
+    r.lock = lock;
+    let high_tc = optional(&data, &mut c);
+    if high_tc.some {
+        let tc = match read_tc(&data, high_tc.start, high_tc.end) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        r.has_high_tc = true;
+        r.high_tc = tc;
+    }
+    if c.failed || c.at != c.end { None } else { Some(r) }
+}
+
+// SafetyRecord starts with instance and epoch; the height follows the key.
+fn read_context_split(data: &[u8], cursor: &mut Cursor) -> Context {
+    let instance = hash32(&data, &mut cursor);
+    let span = field(&data, &mut cursor);
+    let mut id = Cursor { at: span.start, end: span.end, failed: cursor.failed };
+    let number = word(&data, &mut id, 8);
+    let epoch_context = hash32(&data, &mut id);
+    if id.failed || id.at != id.end {
+        cursor.failed = true;
+    }
+    Context { instance: instance, epoch: number, epoch_context: epoch_context, height: 0 }
+}
+
+fn prepare_here(r: &SafetyRecord, qc: &Certificate) -> bool {
+    let c = qc.subject.context;
+    qc.subject.kind == VoteKind::Prepare
+        && c.height == r.context.height
+        && c.instance == r.context.instance
+        && c.epoch == r.context.epoch
+        && c.epoch_context == r.context.epoch_context
+}
+
+fn tc_here(r: &SafetyRecord, tc: &TimeoutCertificate) -> bool {
+    let c = tc.context;
+    c.height == r.context.height
+        && c.instance == r.context.instance
+        && c.epoch == r.context.epoch
+        && c.epoch_context == r.context.epoch_context
+}
+
+// Rust SafetyRecord::check_consistency (safety.rs) for a 48-byte key and global bitmaps.
+fn consistent(r: &SafetyRecord) -> bool {
+    if (r.has_prepare_signature && !r.has_prepare)
+        || (r.has_proposal_signature && !r.has_proposal) {
+        return false;
+    }
+    if r.has_parent {
+        let p = r.parent.subject;
+        if p.kind != VoteKind::Commit
+            || p.context.instance != r.context.instance
+            || r.context.height == 0
+            || p.context.height != r.context.height - 1 {
+            return false;
+        }
+    }
+    if r.has_lock && !prepare_here(&r, &r.lock) {
+        return false;
+    }
+    if r.has_high_tc && !tc_here(&r, &r.high_tc) {
+        return false;
+    }
+    if r.has_timeout && r.has_timeout_high {
+        if !prepare_here(&r, &r.timeout_high) || r.timeout_high.subject.view > r.timeout_view {
+            return false;
+        }
+    }
+    if r.has_proposal {
+        if r.proposal_view == 0 {
+            return !r.has_justify;
+        }
+        if !r.has_justify || !tc_here(&r, &r.justify) || r.justify.view != r.proposal_view - 1 {
+            return false;
+        }
+        if r.justify.has_high && r.justify.high.block_hash != r.proposal_block {
+            return false;
+        }
+    }
+    true
+}
+
+fn signatures_verify(r: &SafetyRecord) -> bool {
+    if r.has_prepare_signature {
+        let digest = signing_digest(
+            2,
+            r.context,
+            r.prepare_view,
+            &r.prepare_block,
+            &r.prepare_result,
+        );
+        if !bls_min_pk::verify_aggregate(&r.key, 48, &digest, &r.prepare_signature) {
+            return false;
+        }
+    }
+    if r.has_proposal_signature {
+        let attachments = attachment_digest(r.has_justify, &r.justify, r.has_parent, &r.parent);
+        if !verify_origin_share(
+            r.context,
+            r.proposal_view,
+            &r.proposal_block,
+            &r.key,
+            &r.proposal_signature,
+            &attachments,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_result(check: RecordCheck, record: SafetyRecord) -> RecordRead {
+    RecordRead { check: check, record: record }
+}
+
+pub fn read_safety_record(data: &[u8], used: usize) -> RecordRead {
+    let none = empty_record();
+    if used > 1048576 {
+        return record_result(RecordCheck::TooLarge, none);
+    }
+    if used < 32 {
+        return record_result(RecordCheck::TooShort, none);
+    }
+    if used > data.len() {
+        return record_result(RecordCheck::Decode, none);
+    }
+    let end = used - 32;
+    let checksum = iroha_hash::hash_prefix(&data, end);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        if checksum[i] != data[end + i] {
+            return record_result(RecordCheck::Checksum, none);
+        }
+        i += 1;
+    }
+    let name = b"iroha_sumeragi::SafetyRecordEnvelope";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, end, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return record_result(RecordCheck::Decode, none);
+        }
+    };
+    if f.start != 40 || f.layout != Layout::Compact {
+        return record_result(RecordCheck::Decode, none);
+    }
+    let mut outer = Cursor { at: f.start, end: end, failed: false };
+    let suite = hash32(&data, &mut outer);
+    let contract = hash32(&data, &mut outer);
+    let span = field(&data, &mut outer);
+    if outer.failed || outer.at != outer.end {
+        return record_result(RecordCheck::Decode, none);
+    }
+    let r = match read_record_body(&data, span.start, span.end) {
+        Some(v) => v,
+        None => {
+            return record_result(RecordCheck::Decode, none);
+        }
+    };
+    if suite != safety_suite() || contract != safety_contract() {
+        return record_result(RecordCheck::WrongProtocol, none);
+    }
+    if !consistent(&r) || !signatures_verify(&r) {
+        return record_result(RecordCheck::Inconsistent, none);
+    }
+    record_result(RecordCheck::Valid, r)
+}
+
+pub fn encode_safety_record(record: &SafetyRecord, out: &mut [u8]) -> Option<usize> {
+    let r = record;
+    let ctx = r.context;
+    let mut w = encoder::start(Layout::Compact, 1);
+    let suite = safety_suite();
+    let contract = safety_contract();
+    encode_wrapped(&mut w, &mut out, &suite);
+    encode_wrapped(&mut w, &mut out, &contract);
+    let root = encoder::begin_field(&mut w, &mut out);
+    encode_wrapped(&mut w, &mut out, &ctx.instance);
+    let epoch = encoder::begin_field(&mut w, &mut out);
+    encode_word(&mut w, &mut out, 8, ctx.epoch);
+    encode_wrapped(&mut w, &mut out, &ctx.epoch_context);
+    encoder::finish_field(&mut w, &mut out, epoch);
+    encode_key(&mut w, &mut out, &r.key);
+    encode_word(&mut w, &mut out, 8, ctx.height);
+    let parent: Option<Certificate> = if r.has_parent { Some(r.parent) } else { None };
+    let mut ok = encode_optional_certificate(&mut w, &mut out, parent);
+    if r.has_proposal {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, r.proposal_view);
+        encode_wrapped(&mut w, &mut out, &r.proposal_block);
+        let justified = optional_tc(&mut w, &mut out, r.has_justify, &r.justify);
+        ok = ok && justified;
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if r.has_proposal_signature {
+        encode_share(&mut w, &mut out, &r.proposal_signature);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if r.has_prepare {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, r.prepare_view);
+        encode_wrapped(&mut w, &mut out, &r.prepare_block);
+        encode_wrapped(&mut w, &mut out, &r.prepare_result);
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if r.has_prepare_signature {
+        encode_share(&mut w, &mut out, &r.prepare_signature);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if r.has_timeout {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, r.timeout_view);
+        let high: Option<Certificate> = if r.has_timeout_high {
+            Some(r.timeout_high)
+        } else {
+            None
+        };
+        let carried = encode_optional_certificate(&mut w, &mut out, high);
+        ok = ok && carried;
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    let lock: Option<Certificate> = if r.has_lock { Some(r.lock) } else { None };
+    let locked = encode_optional_certificate(&mut w, &mut out, lock);
+    let timed = optional_tc(&mut w, &mut out, r.has_high_tc, &r.high_tc);
+    if !ok || !locked || !timed {
+        return None;
+    }
+    encoder::finish_field(&mut w, &mut out, root);
+    let name = b"iroha_sumeragi::SafetyRecordEnvelope";
+    let schema = sha256::schema_hash(&name);
+    let sealed = encoder::seal(&w, &mut out, &schema);
+    let n = match sealed {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if n > out.len() || out.len() - n < 32 {
+        return None;
+    }
+    let checksum = iroha_hash::hash_prefix(&out, n);
+    let mut i: usize = 0;
+    while i < 32
+        decreases 32 - i
+    {
+        out[n + i] = checksum[i];
+        i += 1;
+    }
+    Some(n + 32)
+}
+
+pub fn record_resume_view(record: &SafetyRecord) -> u64 {
+    view_change::resume_view(
+        record.has_proposal,
+        record.proposal_view,
+        record.has_prepare,
+        record.prepare_view,
+        record.has_timeout,
+        record.timeout_view,
+        record.has_lock,
+        record.lock.subject.view,
+        record.has_high_tc,
+        record.high_tc.view,
+    )
+}
+
+pub fn decode_status(data: &[u8], used: usize) -> Option<Status> {
+    let name = b"iroha_sumeragi::Status";
+    let schema = sha256::schema_hash(&name);
+    let f = match frame::open_frame(&data, used, &schema, 1) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if f.layout != Layout::Compact || f.start != 40 {
+        return None;
+    }
+    let mut c = Cursor { at: f.start, end: used, failed: false };
+    let instance = hash32(&data, &mut c);
+    let height = word(&data, &mut c, 8);
+    let view = word(&data, &mut c, 8);
+    let committed = optional_certificate(&data, &mut c);
+    let high_pqc = optional_certificate(&data, &mut c);
+    let tc_option = optional(&data, &mut c);
+    let mut has_high_tc = false;
+    let mut high_tc = blank_timeout_certificate();
+    if tc_option.some {
+        high_tc = match read_tc(&data, tc_option.start, tc_option.end) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        has_high_tc = true;
+    }
+    let mut proposal_hash = [0u8; 32];
+    let has_proposal_hash = optional_fixed(&data, &mut c, &mut proposal_hash);
+    let want = field(&data, &mut c);
+    let flag = match payload::read_bool(&data, want.start, want.end) {
+        Some(v) => v,
+        None => {
+            return None;
+        }
+    };
+    if flag.next != want.end {
+        return None;
+    }
+    let probe = optional(&data, &mut c);
+    let mut probe_value: u64 = 0;
+    if probe.some {
+        let p = match payload::read_word(&data, probe.start, probe.end, 8) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if p.next != probe.end {
+            return None;
+        }
+        probe_value = p.value;
+    }
+    let echo = optional(&data, &mut c);
+    let mut status = Status {
+        instance: instance,
+        height: height,
+        view: view,
+        has_committed: committed.bitmap_bytes != 0,
+        committed: committed,
+        has_high_pqc: high_pqc.bitmap_bytes != 0,
+        high_pqc: high_pqc,
+        has_high_tc: has_high_tc,
+        high_tc: high_tc,
+        has_proposal_hash: has_proposal_hash,
+        proposal_hash: proposal_hash,
+        want_proposal: flag.value == 1,
+        has_probe: probe.some,
+        probe: probe_value,
+        has_echo: echo.some,
+        echo_epoch: 0,
+        echo_epoch_context: [0u8; 32],
+        echo_nonce: 0,
+        echo_key: [0u8; 48],
+        echo_signature: [0u8; 96],
+    };
+    if echo.some {
+        let mut e = Cursor { at: echo.start, end: echo.end, failed: c.failed };
+        let span = field(&data, &mut e);
+        let mut id = Cursor { at: span.start, end: span.end, failed: e.failed };
+        status.echo_epoch = word(&data, &mut id, 8);
+        status.echo_epoch_context = hash32(&data, &mut id);
+        status.echo_nonce = word(&data, &mut e, 8);
+        status.echo_key = read_key(&data, &mut e);
+        let mut sig = [0u8; 96];
+        read_fixed(&data, &mut e, &mut sig);
+        if id.failed || id.at != id.end || e.failed || e.at != e.end {
+            return None;
+        }
+        status.echo_signature = sig;
+    }
+    if c.failed || c.at != c.end { None } else { Some(status) }
+}
+
+pub fn encode_status(status: &Status, out: &mut [u8]) -> Option<usize> {
+    let s = status;
+    let mut w = encoder::start(Layout::Compact, 1);
+    encode_wrapped(&mut w, &mut out, &s.instance);
+    encode_word(&mut w, &mut out, 8, s.height);
+    encode_word(&mut w, &mut out, 8, s.view);
+    let committed: Option<Certificate> = if s.has_committed { Some(s.committed) } else { None };
+    let first = encode_optional_certificate(&mut w, &mut out, committed);
+    let high: Option<Certificate> = if s.has_high_pqc { Some(s.high_pqc) } else { None };
+    let second = encode_optional_certificate(&mut w, &mut out, high);
+    let third = optional_tc(&mut w, &mut out, s.has_high_tc, &s.high_tc);
+    if s.has_proposal_hash {
+        some_hash(&mut w, &mut out, &s.proposal_hash);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    let want = encoder::begin_field(&mut w, &mut out);
+    encoder::write_bool(&mut w, &mut out, s.want_proposal);
+    encoder::finish_field(&mut w, &mut out, want);
+    if s.has_probe {
+        some_word(&mut w, &mut out, s.probe);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if s.has_echo {
+        let outer = encoder::begin_field(&mut w, &mut out);
+        encoder::write_word(&mut w, &mut out, 1, 1);
+        let inner = encoder::begin_field(&mut w, &mut out);
+        let epoch = encoder::begin_field(&mut w, &mut out);
+        encode_word(&mut w, &mut out, 8, s.echo_epoch);
+        encode_wrapped(&mut w, &mut out, &s.echo_epoch_context);
+        encoder::finish_field(&mut w, &mut out, epoch);
+        encode_word(&mut w, &mut out, 8, s.echo_nonce);
+        encode_key(&mut w, &mut out, &s.echo_key);
+        encode_wrapped(&mut w, &mut out, &s.echo_signature);
+        encoder::finish_field(&mut w, &mut out, inner);
+        encoder::finish_field(&mut w, &mut out, outer);
+    } else {
+        empty_option(&mut w, &mut out);
+    }
+    if !first || !second || !third {
+        return None;
+    }
+    let name = b"iroha_sumeragi::Status";
+    let schema = sha256::schema_hash(&name);
+    encoder::seal(&w, &mut out, &schema)
+}

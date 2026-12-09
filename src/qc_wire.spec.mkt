@@ -526,3 +526,175 @@ pub fn first_fallback_author(
     seat: u32,
     block: &[u8; 32],
 ) -> Option<PrepareRecord>;
+
+/// A timeout vote with an optional carried PrepareQC (spec §3.4; Rust message.rs TimeoutVote).
+/// The vote signs tmo_preimage(h, v, hq) with hq the carried certificate's view.
+#[derive(Copy)]
+pub struct TimeoutVote {
+    pub context: Context,
+    pub view: u64,
+    pub has_high: bool,
+    pub high: Certificate,
+    pub signer: u32,
+    pub signature: [u8; 96],
+}
+
+/// Outcomes of Rust Verifier::verify_timeout (crypto.rs:371), in its order of checks.
+pub enum TimeoutCheck {
+    Valid,
+    WrongInstance,
+    WrongEpoch,
+    SignerOutOfRange,
+    HighQcMismatch,
+    HqAboveView,
+    BadSignature,
+    HighQcInvalid,
+}
+
+/// Accept the typed TimeoutVote frame or the Rust boxed WireMessage::Timeout.
+pub fn decode_timeout_vote(data: &[u8], used: usize) -> Option<TimeoutVote>;
+pub fn encode_timeout_vote(vote: &TimeoutVote, out: &mut [u8]) -> Option<usize>;
+/// The carried PrepareQC must be of this height and epoch, at most the vote's view, and verify.
+pub fn verify_timeout_vote(vote: &TimeoutVote, roster: &AdmittedRoster) -> TimeoutCheck;
+
+/// A decoded TimeoutCert with at most 31 entries in wire order. Decoding does not verify it.
+#[derive(Copy)]
+pub struct TimeoutCertificate {
+    pub context: Context,
+    pub view: u64,
+    pub count: usize,
+    pub seats: [u32; 31],
+    pub has_hq: [bool; 31],
+    pub hq: [u64; 31],
+    pub signature: [u8; 96],
+    pub has_high: bool,
+    pub high: Certificate,
+}
+
+pub fn decode_timeout_certificate(data: &[u8], used: usize) -> Option<TimeoutCertificate>;
+pub fn encode_timeout_certificate(tc: &TimeoutCertificate, out: &mut [u8]) -> Option<usize>;
+/// qc_digest(c) of spec §3.3 for either certificate kind.
+pub fn certificate_digest(cert: &Certificate) -> [u8; 32];
+/// tc_digest(t) of spec §3.3, including opt(qc_digest(high_pqc)).
+pub fn timeout_certificate_digest(tc: &TimeoutCertificate) -> [u8; 32];
+/// att_digest(justify, parent_qc) of spec §3.3.
+pub fn attachment_digest(
+    has_justify: bool,
+    justify: &TimeoutCertificate,
+    has_parent: bool,
+    parent: &Certificate,
+) -> [u8; 32];
+
+/// Verified timeout votes of one height and view, for Rust form_tc. More than q votes
+/// may be held; formation keeps the first q by rank (view_change::choose).
+#[derive(Copy)]
+pub struct TimeoutSet {
+    context: Context,
+    view: u64,
+    roster: AdmittedRoster,
+    present: [bool; 31],
+    has_hq: [bool; 31],
+    hq: [u64; 31],
+    shares: [u8; 2976],
+    has_best: bool,
+    best_seat: u32,
+    best: Certificate,
+}
+
+/// Rust form_tc refusals for one input (FormError), plus a vote that does not verify.
+pub enum TimeoutAdd {
+    Added,
+    Mismatch,
+    BadSigner,
+    Invalid,
+}
+
+pub fn timeout_set(ctx: Context, view: u64, roster: &AdmittedRoster) -> Option<TimeoutSet>;
+/// A vote for another round is a Mismatch; a repeated or out-of-range seat is a BadSigner.
+pub fn add_timeout_vote(set: &mut TimeoutSet, vote: &TimeoutVote) -> TimeoutAdd;
+/// The canonical TimeoutCert frame of Rust form_tc, or None with fewer than q votes.
+pub fn form_timeout_certificate(set: &TimeoutSet, out: &mut [u8]) -> Option<usize>;
+
+/// The general per-key safety record of spec §7.4 (Rust safety.rs SafetyRecord) with a
+/// 48-byte BLS key. Absent optional values are false flags with zero contents.
+#[derive(Copy)]
+pub struct SafetyRecord {
+    pub context: Context,
+    pub key: [u8; 48],
+    pub has_parent: bool,
+    pub parent: Certificate,
+    pub has_proposal: bool,
+    pub proposal_view: u64,
+    pub proposal_block: [u8; 32],
+    pub has_justify: bool,
+    pub justify: TimeoutCertificate,
+    pub has_proposal_signature: bool,
+    pub proposal_signature: [u8; 96],
+    pub has_prepare: bool,
+    pub prepare_view: u64,
+    pub prepare_block: [u8; 32],
+    pub prepare_result: [u8; 32],
+    pub has_prepare_signature: bool,
+    pub prepare_signature: [u8; 96],
+    pub has_timeout: bool,
+    pub timeout_view: u64,
+    pub has_timeout_high: bool,
+    pub timeout_high: Certificate,
+    pub has_lock: bool,
+    pub lock: Certificate,
+    pub has_high_tc: bool,
+    pub high_tc: TimeoutCertificate,
+}
+
+/// Rust SafetyRecord::decode outcomes (RecordError) in its order of checks.
+pub enum RecordCheck {
+    Valid,
+    TooShort,
+    TooLarge,
+    Checksum,
+    Decode,
+    WrongProtocol,
+    Inconsistent,
+}
+
+#[derive(Copy)]
+pub struct RecordRead {
+    pub check: RecordCheck,
+    pub record: SafetyRecord,
+}
+
+pub fn empty_record() -> SafetyRecord;
+/// Checksum, envelope, protocol hashes, check_consistency and both retained signatures.
+/// The caller still compares the instance and key with its own (Rust read_record).
+pub fn read_safety_record(data: &[u8], used: usize) -> RecordRead;
+/// The checksummed SafetyRecordEnvelope bytes of Rust SafetyRecord::encode.
+pub fn encode_safety_record(record: &SafetyRecord, out: &mut [u8]) -> Option<usize>;
+pub fn record_resume_view(record: &SafetyRecord) -> u64;
+
+/// Rust message.rs Status with a 48-byte echo key.
+#[derive(Copy)]
+pub struct Status {
+    pub instance: [u8; 32],
+    pub height: u64,
+    pub view: u64,
+    pub has_committed: bool,
+    pub committed: Certificate,
+    pub has_high_pqc: bool,
+    pub high_pqc: Certificate,
+    pub has_high_tc: bool,
+    pub high_tc: TimeoutCertificate,
+    pub has_proposal_hash: bool,
+    pub proposal_hash: [u8; 32],
+    pub want_proposal: bool,
+    pub has_probe: bool,
+    pub probe: u64,
+    pub has_echo: bool,
+    pub echo_epoch: u64,
+    pub echo_epoch_context: [u8; 32],
+    pub echo_nonce: u64,
+    pub echo_key: [u8; 48],
+    pub echo_signature: [u8; 96],
+}
+
+pub fn decode_status(data: &[u8], used: usize) -> Option<Status>;
+pub fn encode_status(status: &Status, out: &mut [u8]) -> Option<usize>;

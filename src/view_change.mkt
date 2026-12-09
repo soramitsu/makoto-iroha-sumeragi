@@ -1,0 +1,202 @@
+// Rank order of form_tc: a strictly higher key, or an equal key at a lower seat.
+fn outranks(j: usize, i: usize, has_hq: &[bool; 31], hq: &[u64; 31]) -> bool
+    requires j < 31 && i < 31
+{
+    if has_hq[j] != has_hq[i] {
+        return has_hq[j];
+    }
+    if has_hq[j] && hq[j] != hq[i] {
+        return hq[j] > hq[i];
+    }
+    j < i
+}
+
+fn ahead(n: usize, i: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31]) -> usize
+    requires n <= 31 && i < n
+    ensures result <= n
+{
+    let mut count: usize = 0;
+    let mut j: usize = 0;
+    while j < n
+        invariant j <= n && count <= j
+        decreases n - j
+    {
+        if j != i && present[j] && outranks(j, i, &has_hq, &hq) {
+            count += 1;
+        }
+        j += 1;
+    }
+    count
+}
+
+pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31]) -> Choice {
+    let mut out = Choice {
+        formed: false,
+        count: 0,
+        seats: [0u32; 31],
+        has_hq: [false; 31],
+        hq: [0u64; 31],
+        has_high: false,
+        high_index: 0,
+        high_view: 0,
+    };
+    if n == 0 {
+        return out;
+    }
+    if n > 31 {
+        return out;
+    }
+    let q = n - (n - 1) / 3;
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n && 1 <= n && n <= 31
+        invariant out.count <= i
+        invariant q == n - (n - 1) / 3
+        invariant forall |j in 1..out.count| out.seats[j - 1] < out.seats[j]
+        invariant out.count > 0 ==> (out.seats[out.count - 1] as usize) < i
+        invariant out.has_high
+            ==> out.high_index < out.count
+                && out.has_hq[out.high_index]
+                && out.hq[out.high_index] == out.high_view
+        invariant forall |j in 0..out.count|
+            out.has_hq[j] ==> out.has_high && out.hq[j] <= out.high_view
+        decreases n - i
+    {
+        if present[i] {
+            let rank = ahead(n, i, &present, &has_hq, &hq);
+            if rank < q {
+                let at = out.count;
+                out.seats[at] = i as u32;
+                out.has_hq[at] = has_hq[i];
+                out.hq[at] = hq[i];
+                if has_hq[i] && (!out.has_high || hq[i] > out.high_view) {
+                    out.has_high = true;
+                    out.high_view = hq[i];
+                    out.high_index = at;
+                }
+                out.count = at + 1;
+            }
+        }
+        i += 1;
+    }
+    out.formed = out.count == q;
+    out
+}
+
+pub fn justify_defect(
+    height: u64,
+    view: u64,
+    has_justify: bool,
+    tc_height: u64,
+    tc_view: u64,
+    verified: bool,
+) -> JustifyDefect {
+    if view == 0 {
+        return if has_justify { JustifyDefect::UnexpectedJustify } else { JustifyDefect::Valid };
+    }
+    if !has_justify {
+        return JustifyDefect::MissingJustify;
+    }
+    if tc_height != height || tc_view != view - 1 || !verified {
+        return JustifyDefect::InvalidJustify;
+    }
+    JustifyDefect::Valid
+}
+
+pub fn classify(has_record: bool, record_height: u64, tip: u64) -> RestartPlan {
+    if !has_record {
+        return RestartPlan::Unanchored;
+    }
+    if record_height <= tip {
+        return RestartPlan::Past;
+    }
+    if record_height - tip == 1 { RestartPlan::Resume } else { RestartPlan::Ahead }
+}
+
+pub fn abstain_below(plan: RestartPlan, record_height: u64) -> u64 {
+    if plan == RestartPlan::Ahead { record_height } else { 0 }
+}
+
+fn raise(current: u64, present: bool, view: u64) -> u64
+    ensures result >= current
+    ensures present ==> result >= view
+    ensures result == current || (present && result == view)
+{
+    if present && view > current { view } else { current }
+}
+
+pub fn resume_view(
+    has_proposal: bool,
+    proposal_view: u64,
+    has_prepare: bool,
+    prepare_view: u64,
+    has_timeout: bool,
+    timeout_view: u64,
+    has_lock: bool,
+    lock_view: u64,
+    has_high_tc: bool,
+    high_tc_view: u64,
+) -> u64 {
+    let after_tc = if high_tc_view < 18446744073709551615 {
+        high_tc_view + 1
+    } else {
+        high_tc_view
+    };
+    let a = raise(0, has_proposal, proposal_view);
+    let b = raise(a, has_prepare, prepare_view);
+    let c = raise(b, has_timeout, timeout_view);
+    let d = raise(c, has_lock, lock_view);
+    raise(d, has_high_tc, after_tc)
+}
+
+#[test]
+fn choice_truncates_by_rank_and_keeps_the_highest_carried_view() {
+    let mut present = [false; 31];
+    let mut has_hq = [false; 31];
+    let mut hq = [0u64; 31];
+    let mut seat: usize = 0;
+    while seat < 7
+        decreases 7 - seat
+    {
+        present[seat] = true;
+        seat += 1;
+    }
+    has_hq[1] = true;
+    hq[1] = 2;
+    has_hq[4] = true;
+    hq[4] = 6;
+    has_hq[6] = true;
+    hq[6] = 6;
+    let chosen = choose(7, &present, &has_hq, &hq);
+    let first = chosen.seats[0];
+    let last = chosen.seats[4];
+    let top = chosen.seats[chosen.high_index];
+    assert chosen.formed && chosen.count == 5 && first == 0 && last == 6;
+    assert chosen.has_high && chosen.high_view == 6 && top == 4;
+    let few = choose(7, &has_hq, &has_hq, &hq);
+    assert !few.formed;
+}
+
+#[test]
+fn justify_and_restart_rules() {
+    let a = justify_defect(5, 0, false, 0, 0, false);
+    let b = justify_defect(5, 0, true, 5, 0, true);
+    let c = justify_defect(5, 3, false, 0, 0, false);
+    let d = justify_defect(5, 3, true, 5, 1, true);
+    let e = justify_defect(5, 3, true, 5, 2, true);
+    assert a == JustifyDefect::Valid && b == JustifyDefect::UnexpectedJustify;
+    assert c == JustifyDefect::MissingJustify && d == JustifyDefect::InvalidJustify;
+    assert e == JustifyDefect::Valid;
+    let resume = classify(true, 9, 8);
+    let ahead = classify(true, 9, 7);
+    let past = classify(true, 9, 9);
+    let none = classify(false, 9, 1);
+    assert resume == RestartPlan::Resume && ahead == RestartPlan::Ahead;
+    assert past == RestartPlan::Past && none == RestartPlan::Unanchored;
+    let held = abstain_below(RestartPlan::Ahead, 9);
+    let free = abstain_below(RestartPlan::Resume, 9);
+    assert held == 9 && free == 0;
+    let view = resume_view(true, 3, true, 4, false, 9, false, 9, true, 6);
+    let fresh = resume_view(false, 3, false, 4, false, 9, false, 9, false, 6);
+    assert view == 7 && fresh == 0;
+}
