@@ -59,7 +59,9 @@ impl Rng {
             2 => self.below(5_000),
             3 => self.below(100_000),
             4 => 1u64 << self.below(64),
-            5 => (1u64 << self.below(64)).wrapping_add(self.below(3)).wrapping_sub(1),
+            5 => (1u64 << self.below(64))
+                .wrapping_add(self.below(3))
+                .wrapping_sub(1),
             6 => self.below(1u64 << 41),
             _ => self.next(),
         }
@@ -75,7 +77,11 @@ impl Rng {
     }
 
     fn option(&mut self) -> Option<u64> {
-        if self.below(3) == 0 { None } else { Some(self.word()) }
+        if self.below(3) == 0 {
+            None
+        } else {
+            Some(self.word())
+        }
     }
 }
 
@@ -194,15 +200,30 @@ fn random_local(rng: &mut Rng, n: usize) -> LocalParams {
     for _ in 0..rng.below(4) {
         match rng.below(13) {
             0 => local.t_base = rng.word(),
-            1 => local.t_max = local.t_max.wrapping_add(rng.below(40_000)).wrapping_sub(20_000),
+            1 => {
+                local.t_max = local
+                    .t_max
+                    .wrapping_add(rng.below(40_000))
+                    .wrapping_sub(20_000)
+            }
             2 => local.start_cap = rng.word32(),
             3 => local.decay_after = rng.word32(),
-            4 => local.rebroadcast_interval = (local.t_base / 2).wrapping_add(rng.below(3)).wrapping_sub(1),
+            4 => {
+                local.rebroadcast_interval = (local.t_base / 2)
+                    .wrapping_add(rng.below(3))
+                    .wrapping_sub(1)
+            }
             5 => local.status_keepalive = rng.below(3),
             6 => local.build_timeout = rng.below(3),
-            7 => local.fetch_retry = local.rebroadcast_interval.wrapping_add(rng.below(3)).wrapping_sub(1),
+            7 => {
+                local.fetch_retry = local
+                    .rebroadcast_interval
+                    .wrapping_add(rng.below(3))
+                    .wrapping_sub(1)
+            }
             8 => {
-                local.sync_batch = [0, 1, 1024, 1025, u16::MAX][usize::try_from(rng.below(5)).unwrap()]
+                local.sync_batch =
+                    [0, 1, 1024, 1025, u16::MAX][usize::try_from(rng.below(5)).unwrap()]
             }
             9 => local.sync_retry = rng.below(3),
             10 => {
@@ -252,9 +273,19 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
     for _ in 0..cases {
         let (base, max) = (rng.word(), rng.word());
         let level = rng.word32();
-        writeln!(out, "view_timeout {base} {max} {level} = {}", view_timeout(base, max, level)).unwrap();
+        writeln!(
+            out,
+            "view_timeout {base} {max} {level} = {}",
+            view_timeout(base, max, level)
+        )
+        .unwrap();
         let level = u32::try_from(rng.below(140)).unwrap();
-        writeln!(out, "view_timeout {base} {max} {level} = {}", view_timeout(base, max, level)).unwrap();
+        writeln!(
+            out,
+            "view_timeout {base} {max} {level} = {}",
+            view_timeout(base, max, level)
+        )
+        .unwrap();
         writeln!(out, "level_cap {base} {max} = {}", level_cap(base, max)).unwrap();
         let x = rng.word();
         writeln!(out, "ceil_log2 {x} = {}", ceil_log2(x)).unwrap();
@@ -284,15 +315,25 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
                 (n, random_chain(rng))
             })
             .collect::<Vec<_>>();
-        let heights = configs.iter().map(|(n, chain)| config(*n, *chain)).collect::<Vec<_>>();
+        let heights = configs
+            .iter()
+            .map(|(n, chain)| config(*n, *chain))
+            .collect::<Vec<_>>();
         let borrowed = heights.iter().collect::<Vec<_>>();
         let mut line = format!("validate_local {} {count}", local_words(&local));
         for (n, chain) in &configs {
             write!(line, " {} {n}", chain_words(chain)).unwrap();
         }
-        writeln!(out, "{line} = {}", verdict(validate_local(&local, &borrowed))).unwrap();
+        writeln!(
+            out,
+            "{line} = {}",
+            verdict(validate_local(&local, &borrowed))
+        )
+        .unwrap();
         let limit = match rng.below(3) {
-            0 => minimum_transport_frame_bytes(chain.max_block_bytes).wrapping_add(rng.below(3)).wrapping_sub(1),
+            0 => minimum_transport_frame_bytes(chain.max_block_bytes)
+                .wrapping_add(rng.below(3))
+                .wrapping_sub(1),
             _ => rng.word(),
         };
         writeln!(
@@ -323,9 +364,19 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
         let (a, b) = (rng.word(), rng.word());
         writeln!(out, "ewma {a} {b} = {}", ewma(a, b)).unwrap();
         let attempt = rng.word32();
-        writeln!(out, "exec_retry_delay {attempt} {a} = {}", exec_retry_delay(attempt, a)).unwrap();
+        writeln!(
+            out,
+            "exec_retry_delay {attempt} {a} = {}",
+            exec_retry_delay(attempt, a)
+        )
+        .unwrap();
         let k = rng.word32();
-        writeln!(out, "retransmit_spacing {k} {a} {b} = {}", retransmit_spacing(k, a, b)).unwrap();
+        writeln!(
+            out,
+            "retransmit_spacing {k} {a} {b} = {}",
+            retransmit_spacing(k, a, b)
+        )
+        .unwrap();
         let bytes = rng.word32();
         writeln!(
             out,
@@ -361,22 +412,41 @@ fn pacemaker_scenario(rng: &mut Rng, out: &mut String, steps: usize) {
     .unwrap();
     for _ in 0..steps {
         let small_view = rng.below(12);
-        let view = if rng.below(4) == 0 { rng.word() } else { small_view };
+        let view = if rng.below(4) == 0 {
+            rng.word()
+        } else {
+            small_view
+        };
         match rng.below(16) {
             0 => {
                 let value = rng.word();
                 pm.set_t_max_eff(value);
-                writeln!(out, "pm_set_t_max_eff {value} = {} {}", pm.t_max_eff(), pm.level_cap()).unwrap();
+                writeln!(
+                    out,
+                    "pm_set_t_max_eff {value} = {} {}",
+                    pm.t_max_eff(),
+                    pm.level_cap()
+                )
+                .unwrap();
             }
             1 => writeln!(out, "pm_level {view} = {}", pm.level(view)).unwrap(),
             2 => {
-                let level = if rng.below(2) == 0 { u32::try_from(small_view).unwrap() } else { rng.word32() };
+                let level = if rng.below(2) == 0 {
+                    u32::try_from(small_view).unwrap()
+                } else {
+                    rng.word32()
+                };
                 writeln!(out, "pm_timeout_at {level} = {}", pm.timeout_at(level)).unwrap();
             }
             3 => writeln!(out, "pm_view_timeout {view} = {}", pm.view_timeout(view)).unwrap(),
             4 => {
                 let at = rng.word();
-                writeln!(out, "pm_view_deadline {at} {view} = {}", pm.view_deadline(at, view)).unwrap();
+                writeln!(
+                    out,
+                    "pm_view_deadline {at} {view} = {}",
+                    pm.view_deadline(at, view)
+                )
+                .unwrap();
             }
             5 => writeln!(out, "pm_t_retx {view} = {}", pm.t_retx(view)).unwrap(),
             6 => {
@@ -418,17 +488,40 @@ fn pacemaker_scenario(rng: &mut Rng, out: &mut String, steps: usize) {
             10 => {
                 let sample = rng.word();
                 pm.record_commit_latency(sample);
-                writeln!(out, "pm_record_commit_latency {sample} = {}", pm.pace(u64::MAX)).unwrap();
+                writeln!(
+                    out,
+                    "pm_record_commit_latency {sample} = {}",
+                    pm.pace(u64::MAX)
+                )
+                .unwrap();
             }
             11 => {
-                let sample = if rng.below(2) == 0 { rng.below(2_000) } else { rng.word() };
+                let sample = if rng.below(2) == 0 {
+                    rng.below(2_000)
+                } else {
+                    rng.word()
+                };
                 pm.record_qc_latency(sample);
-                writeln!(out, "pm_record_qc_latency {sample} = {}", pm.t_retx(u64::MAX)).unwrap();
+                writeln!(
+                    out,
+                    "pm_record_qc_latency {sample} = {}",
+                    pm.t_retx(u64::MAX)
+                )
+                .unwrap();
             }
             12 => {
-                let ms = if rng.below(2) == 0 { rng.below(40_000) } else { rng.word() };
+                let ms = if rng.below(2) == 0 {
+                    rng.below(40_000)
+                } else {
+                    rng.word()
+                };
                 pm.record_exec(ms);
-                writeln!(out, "pm_record_exec {ms} = {}", option_text(pm.last_exec_ms())).unwrap();
+                writeln!(
+                    out,
+                    "pm_record_exec {ms} = {}",
+                    option_text(pm.last_exec_ms())
+                )
+                .unwrap();
             }
             _ => {
                 let commit_view = if rng.below(2) == 0 { 0 } else { view };
@@ -464,8 +557,17 @@ fn main() {
     for n in [1usize, 4, 7, 10, 22, 31] {
         let local = LocalParams::for_committee_size(n);
         let chain = ChainParams::default();
-        let line = format!("validate_local {} 1 {} {n}", local_words(&local), chain_words(&chain));
-        writeln!(out, "{line} = {}", verdict(validate_local(&local, &[&config(n, chain)]))).unwrap();
+        let line = format!(
+            "validate_local {} 1 {} {n}",
+            local_words(&local),
+            chain_words(&chain)
+        );
+        writeln!(
+            out,
+            "{line} = {}",
+            verdict(validate_local(&local, &[&config(n, chain)]))
+        )
+        .unwrap();
     }
     writeln!(
         out,
@@ -480,13 +582,57 @@ fn main() {
     let edges = [
         (base, limit),
         (base, limit - 1),
-        (ChainParams { block_time: 5_001, ..base }, limit),
-        (ChainParams { block_time: 5_000, ..base }, limit),
-        (ChainParams { block_time: 0, payload_retry_interval: 0, ..base }, limit),
-        (ChainParams { block_time: 1, payload_retry_interval: 0, ..base }, limit),
-        (ChainParams { max_block_bytes: u32::MAX - FRAME_OVERHEAD, ..base }, u64::MAX),
-        (ChainParams { max_block_bytes: u32::MAX - FRAME_OVERHEAD + 1, ..base }, u64::MAX),
-        (ChainParams { max_block_bytes: u32::MAX, ..base }, u64::MAX),
+        (
+            ChainParams {
+                block_time: 5_001,
+                ..base
+            },
+            limit,
+        ),
+        (
+            ChainParams {
+                block_time: 5_000,
+                ..base
+            },
+            limit,
+        ),
+        (
+            ChainParams {
+                block_time: 0,
+                payload_retry_interval: 0,
+                ..base
+            },
+            limit,
+        ),
+        (
+            ChainParams {
+                block_time: 1,
+                payload_retry_interval: 0,
+                ..base
+            },
+            limit,
+        ),
+        (
+            ChainParams {
+                max_block_bytes: u32::MAX - FRAME_OVERHEAD,
+                ..base
+            },
+            u64::MAX,
+        ),
+        (
+            ChainParams {
+                max_block_bytes: u32::MAX - FRAME_OVERHEAD + 1,
+                ..base
+            },
+            u64::MAX,
+        ),
+        (
+            ChainParams {
+                max_block_bytes: u32::MAX,
+                ..base
+            },
+            u64::MAX,
+        ),
     ];
     for (chain, limit) in edges {
         writeln!(
