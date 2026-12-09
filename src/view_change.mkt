@@ -29,6 +29,46 @@ fn ahead(n: usize, i: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u6
     count
 }
 
+// Append seat i with its carried view; the high entry stays the first maximal one.
+fn push(out: Choice, i: usize, has: bool, view: u64) -> Choice
+    requires out.count < 31 && i < 31
+    requires out.count > 0 ==> (out.seats[out.count - 1] as usize) < i
+    requires forall |j in 1..out.count| out.seats[j - 1] < out.seats[j]
+    requires out.has_high
+        ==> out.high_index < out.count
+            && out.has_hq[out.high_index]
+            && out.hq[out.high_index] == out.high_view
+    requires forall |j in 0..out.count| out.has_hq[j] ==> out.has_high && out.hq[j] <= out.high_view
+    ensures result.count == out.count + 1
+    ensures (result.seats[result.count - 1] as usize) == i
+    ensures forall |j in 1..result.count| result.seats[j - 1] < result.seats[j]
+    ensures result.has_high
+        ==> result.high_index < result.count
+            && result.has_hq[result.high_index]
+            && result.hq[result.high_index] == result.high_view
+    ensures forall |j in 0..result.count|
+        result.has_hq[j] ==> result.has_high && result.hq[j] <= result.high_view
+{
+    let mut next = out;
+    let at = out.count;
+    next.seats[at] = i as u32;
+    next.has_hq[at] = has;
+    next.hq[at] = view;
+    next.count = at + 1;
+    if has {
+        if !out.has_high {
+            next.has_high = true;
+            next.high_view = view;
+            next.high_index = at;
+        } else if view > out.high_view {
+            next.has_high = true;
+            next.high_view = view;
+            next.high_index = at;
+        }
+    }
+    next
+}
+
 pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31]) -> Choice {
     let mut out = Choice {
         formed: false,
@@ -65,16 +105,7 @@ pub fn choose(n: usize, present: &[bool; 31], has_hq: &[bool; 31], hq: &[u64; 31
         if present[i] {
             let rank = ahead(n, i, &present, &has_hq, &hq);
             if rank < q {
-                let at = out.count;
-                out.seats[at] = i as u32;
-                out.has_hq[at] = has_hq[i];
-                out.hq[at] = hq[i];
-                if has_hq[i] && (!out.has_high || hq[i] > out.high_view) {
-                    out.has_high = true;
-                    out.high_view = hq[i];
-                    out.high_index = at;
-                }
-                out.count = at + 1;
+                out = push(out, i, has_hq[i], hq[i]);
             }
         }
         i += 1;
