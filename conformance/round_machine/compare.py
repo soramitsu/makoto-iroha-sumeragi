@@ -30,6 +30,13 @@ signing request is answered with Rust's signature of that event after comparing 
 and each answer is verified with Makoto's BLS under the replica's key (sigcheck). Every
 other check is the same.
 
+Every run also restarts the machine from the BLS records of `record_verdicts.txt`, written by
+the stock Rust example `makoto_record_verdicts` (one record at tip + 1 per line, whose retained
+Prepare or proposal signature does or does not verify), and requires Rust's verdict: a record
+`SafetyRecord::decode` refuses (R1) halts the restarted machine, one it accepts resumes. The
+harness reads records without verifying signatures, so the machine's own restart check
+(restart.rs `record_matches_tip`, R4) is what decides.
+
 Usage: compare.py --kamotsu K --traces DIR [--traces DIR2] [--self-test] [--show N]
 """
 
@@ -45,6 +52,9 @@ HERE = Path(__file__).resolve().parent
 KINDS = ("prepare", "commit", "timeout", "proposal")
 CHECKS = ("persist", "sig", "frame", "state", "tick", "commit", "leader")
 NONE = 0xFFFFFFFFFFFFFFFF
+RECORDS = HERE / "record_verdicts.txt"
+# Chain and local parameters of a header, in the harness's order (none matters to a restart).
+PARAMS = (1000, 5000, 4000, 1000, 16777216, 3600, 2000, 30000, 4, 8, 500, 5000, 200, 250, 1000)
 
 
 def frame_tag(frame_hex):
@@ -277,6 +287,69 @@ def run(traces, corrupt_answer=None):
         elif block:
             setup.append((traces[ti].name, what, block))
     return setup
+
+
+def harness_blocks(stream):
+    """Run the harness on `stream`; one list of output lines per command."""
+    proc = subprocess.run([HERE / "target/debug/round_machine_traces"], input=bytes(stream.data),
+                          capture_output=True, check=False, env={**os.environ, "PATH": ""})
+    if proc.returncode != 0:
+        raise SystemExit(f"Makoto harness exited with {proc.returncode}: "
+                         f"{proc.stderr.decode()[-2000:]}")
+    blocks, cur = [], []
+    for line in proc.stdout.decode().splitlines():
+        if line == ".":
+            blocks.append(cur)
+            cur = []
+        else:
+            cur.append(line.split())
+    if len(blocks) != len(stream.meta):
+        raise SystemExit(f"{len(blocks)} answers for {len(stream.meta)} commands")
+    return blocks
+
+
+def record_verdicts(path=RECORDS, invert=None):
+    """Restart the machine from every record of `path` (tip = genesis = height - 1) and
+    compare halting with Rust's decode verdict. `invert` names a record whose expected
+    verdict is reversed (the self-test). Returns (lines, failures)."""
+    fields, cases = {}, []
+    for line in path.read_text().splitlines():
+        t = line.split()
+        if not t or t[0].startswith("#"):
+            continue
+        if t[0] == "record":
+            cases.append((t[1], (t[2] == "decode=ok") != (t[1] == invert), bytes.fromhex(t[4])))
+        else:
+            fields[t[0]] = t[1:]
+    instance = bytes.fromhex(fields["instance"][0])
+    epoch, context = int(fields["epoch"][0]), bytes.fromhex(fields["epoch"][1])
+    own, height = int(fields["own"][0]), int(fields["own"][2])
+    keys, pops = bytes.fromhex(fields["keys"][0]), bytes.fromhex(fields["pops"][0])
+    n = len(keys) // 48
+    s = Stream()
+    for name, _, record in cases:
+        s.op(14, (name, "header"), n, own, height - 1, 128, epoch)
+        s.raw(instance + context + keys + pops + keys[own * 48:(own + 1) * 48])
+        for value in PARAMS:
+            s.raw(struct.pack("<Q", value))
+        s.op(2, (name, "restart"), 0, height - 1)
+        s.raw(bytes(64))
+        s.blob(record)
+    lines, failures = [], []
+    for (name, what), block in zip(s.meta, harness_blocks(s), strict=True):
+        accepted = next(a for c, a, _ in cases if c == name)
+        if what == "header":
+            if block:
+                failures.append(f"{name}: header output {block[:2]}")
+            continue
+        unread = any(l[:2] == ["A", "badrecord"] for l in block)
+        z = next((l for l in block if l[0] == "Z"), [])
+        halted = "halted" in z
+        verdict = "unread" if unread else "halted" if halted else "resumed"
+        lines.append(f"{name}: Rust {'accepts' if accepted else 'refuses'}, Makoto {verdict}")
+        if unread or halted == accepted:
+            failures.append(lines[-1])
+    return lines, failures
 
 
 def frames(actions):
@@ -537,6 +610,24 @@ def main():
         for f in fs[:args.show]:
             print(describe(f, traces))
     status = 0 if not failures else 1
+    if RECORDS.exists():
+        lines, bad = record_verdicts()
+        print(f"record verdicts: {len(lines) - len(bad)} of {len(lines)} restarts agree with Rust")
+        for line in lines:
+            print(f"{'---' if line in bad else '   '} record {line}")
+        for line in bad:
+            if line not in lines:
+                print(f"--- record {line}")
+        status |= 4 if bad else 0
+        if args.self_test:
+            for verdict in ("accepts", "refuses"):
+                name = next((l.split(":")[0] for l in lines if f"Rust {verdict}" in l), None)
+                if name is None:
+                    continue
+                _, caught = record_verdicts(invert=name)
+                print(f"self-test record: reversed Rust's verdict on {name}: "
+                      f"{'caught' if caught else 'NOT caught'}")
+                status |= 0 if caught else 2
     if args.self_test:
         status |= 0 if self_test(traces) else 2
     sys.exit(status)
