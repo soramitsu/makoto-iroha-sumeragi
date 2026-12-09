@@ -1,54 +1,54 @@
--- @goal round_core::sign_timeout#s28.postcondition.1 sha256:5313fe1d9ef54c858fb1580bd623b08c13a7a80eea1342d97d3f32f542b9fce2
+-- @goal round_core::sign_timeout#s28.postcondition.1 sha256:2eb5f68d7f6536e6c2e4517747703fd11885d82178c24c2cd87b88992890f3fd
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.2 sha256:ff65940cc96067aa82dfc11a5df5cb66841302c57b5f5b9f4d266c0d3da7bc7c
+-- @goal round_core::sign_timeout#s28.postcondition.2 sha256:fce21f331a6dcbfc6eb469bed5feba6947ca254ee135f8fd59c22edef3ea071d
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.3 sha256:0de8de2cb517038238c8ceecbdcd3658d30c80e95fa3eaf12d891e19e47e4223
+-- @goal round_core::sign_timeout#s28.postcondition.3 sha256:b32ea2c29e14e186156361d38c25395ea4e33c44dbc061a3132736a685d920c9
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.4 sha256:36f9426b7a31849af91efa810dd29d98ecf541dfda5981264932c85356a01cf5
+-- @goal round_core::sign_timeout#s28.postcondition.4 sha256:a753b28586342eec3a7ce80fdb1eeb00f97ba33b1f659a8210a42a1586c41624
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.5 sha256:e7f730b6c2b0fbb714ab2c0b0410184bafc84c6505354ad20cd6d8ec2676419d
+-- @goal round_core::sign_timeout#s28.postcondition.5 sha256:28d2f22f585573fab59f969e044034b8467ccc57ab1c874a586fa3230a78116b
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.7 sha256:53231685e24eaade40e2f477575e8a3d2c3c5b2c4b1c27542ad9cb520d02eb58
+-- @goal round_core::sign_timeout#s28.postcondition.7 sha256:077f8bcaa17685b054de9693ce968f2cdcd3ad26e02ba367957ebc7a4e11ce17
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.8 sha256:b078515e7129a8a8a48166530e91fd8136740d349a1ae9abd949b4289296eed9
+-- @goal round_core::sign_timeout#s28.postcondition.8 sha256:a6d042e43ad67839c030204aa3ef5b7d92068c6753eb679f4c088b65cd1f4bb2
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.9 sha256:e4c117093e2317bac32d01952eb754b2013c800a3e816a6aff7f8976878f5f3c
+-- @goal round_core::sign_timeout#s28.postcondition.9 sha256:8f4ff1e076416a6a3ff17c5ec44e2120005e6f70ad147285e81935a88e9997bd
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp
 
--- @goal round_core::sign_timeout#s28.postcondition.11 sha256:8ad19e7ee8e17797455c21191a7743edcad257a4f414c2e4aa8b0264cdab14e8
+-- @goal round_core::sign_timeout#s28.postcondition.11 sha256:f1d076ce051d6c6d46cde6e2d87728a3e5b39f2a2a6a1ca5d727227e785b84de
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp_all
 
--- @goal round_core::sign_timeout#s28.postcondition.12 sha256:f471f3e2a25101d12f79d680c4f52fbe1c57dbf71f39adb9a0724c5e0ad25ddf
+-- @goal round_core::sign_timeout#s28.postcondition.12 sha256:f504902bfe71a8cdfaf2776712f17e04dd5aad709422e529519f69e6f59fa25f
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp_all
 
--- @goal round_core::sign_timeout#s28.postcondition.13 sha256:62140e853b7ef2665cb2887e8cefe2c390c7ec1473baf48d4f5014c334b3c5a9
+-- @goal round_core::sign_timeout#s28.postcondition.13 sha256:efeb920cb2c3badf04a3de17303fb8e6d177af939bb56375a9887de080e10ea5
 intro x0_r x0_retry x0_has_hq t0_0 t1_0 t1_1 t1_2 x0_hq t2_0 x1_has_hq t3_0 x1_hq x2_has_hq x2_hq x0_record x1_record t4_0 x2_record x3_record x4_record x1_r x2_r t5_0 x3_r x4_r cr22 t6_0 x0_vote t7_0 x1_vote t8_0 t9_0 h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56
 clear h56 h53 h49 h46 h45 h43 h39 h37 h35 h33 h31 h27 h25 h1
 subst_vars <;> simp_all

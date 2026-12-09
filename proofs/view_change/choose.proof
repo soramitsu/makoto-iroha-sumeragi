@@ -1,28 +1,28 @@
--- @goal view_change::choose#s17.spec_wf.13 sha256:ec53a6ee36e4b51dc935586f4a600213212e886a68a4da3b871ebc0a798e6dd5
+-- @goal view_change::choose#s17.spec_wf.13 sha256:9d3631ad66dbf9a74f8223924dcb67719042c539647086146259ab2e12a7360b
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
 subst_vars <;> grind
 
--- @goal view_change::choose#s17.spec_wf.14 sha256:3182161f86640540e1bbc8b6a29a48374e407c46eefcb235838d40d1efc2d485
+-- @goal view_change::choose#s17.spec_wf.14 sha256:2e3e56cb24271a7e6e5b6cb14f54a40dded64333fa76e6bb5e99f9683ab1c1b9
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
 subst_vars <;> grind
 
--- @goal view_change::choose#s17.spec_wf.15 sha256:cb22576da3043db40692c20af658c5a34f3b745baf68e4f4aeb88e0e8306aabb
+-- @goal view_change::choose#s17.spec_wf.15 sha256:e7b35560e898fb17435343d42ac4aadf26005f9bb0d7591fd7040391dbfff87f
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79
 subst_vars <;> grind
 
--- @goal view_change::choose#s17.invariant_preserved.2 sha256:4fe6d69cfc8c78a3fdcbd1a3607e722bb351fbc22feec231e317bba804555b81
+-- @goal view_change::choose#s17.invariant_preserved.2 sha256:b44558c4a48421d449bb64f94d353c7e8d8b0107be7b152089a9b69eae385fb5
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77
 subst_vars <;> grind
 
--- @goal view_change::choose#s17.invariant_preserved.3 sha256:bd79b8b4fef785b5c2eb477a471f462f764d0b037a32c54a00af6305fa58709d
+-- @goal view_change::choose#s17.invariant_preserved.3 sha256:ae3ef8db1c145f37700a031b7d706cfc7cfbd7bb30d9ef536adffb42e902cc3b
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 t8_0 t9_0 t10_0 t11_0 t12_0 t13_0 cr25 t14_0 x0_better x2_found t15_0 t16_0 x2_best x2_top x3_found x3_best x3_top t17_0 t18_0 x2_s h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.2 sha256:f48565f7dfe5641538771377a33f888e726b13cb60b414c92e7e5564ece76dab
+-- @goal view_change::choose#s37.invariant_preserved.2 sha256:681099819c5d2d7c12a64a9d2934289fa528b8bd7985ba3b098ab79827a52ada
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.6 sha256:97ecb42b8ff4fc747b359b8ea6ef0d1f0f0b6837b51340272d6c8b8153c61277
+-- @goal view_change::choose#s37.invariant_preserved.6 sha256:77310c24dd63422b01ea2449a573677fedc473b52be0e010f679a4ad5a89a586
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108
 intro hg
 obtain ⟨hf, hlt⟩ := hg
@@ -49,15 +49,15 @@ by_cases hprev : x1_top < x1_i
   obtain ⟨hc, hcv⟩ := h89 ht hx h25
   exact ⟨hc, by omega⟩
 
--- @goal view_change::choose#s37.spec_wf.38 sha256:2f706f6613598afdb234f8c0f0ec64cf3ad48ae06171df98b5364dc1eb4bcba1
+-- @goal view_change::choose#s37.spec_wf.38 sha256:b1840c974ed1dd66a8ef995c26bd49650faf9ca13a4db1bec58ccd088f80f73b
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b5_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.39 sha256:60ebfd2252676babea3336223f156559e0710f375f819cd812556c2c0c688332
+-- @goal view_change::choose#s37.spec_wf.39 sha256:5332048260e883e05d9c990f67256b40068770905e6b3492abf3654a31b09062
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b5_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.7 sha256:17edef5c9569c687be51fdebe9daa3fff045ff2e4c04570850c2f25c3e4d53fc
+-- @goal view_change::choose#s37.invariant_preserved.7 sha256:93d89e7b14810085f0b81c4870924d26bc03a25394a5fd689f9004851b68db52
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109
 rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
 · rcases Bool.eq_false_or_eq_true x3_take with hx | hx
@@ -68,39 +68,39 @@ rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
 · rw [h97 ht]
   first | exact h48 | exact h51
 
--- @goal view_change::choose#s37.spec_wf.40 sha256:03437f8d38269ddf6ab5ae04840839de183931fd771001ff318b3b3720c9e8cc
+-- @goal view_change::choose#s37.spec_wf.40 sha256:1b02508e9900b555db9e5c8734d34b52ee443c3ba77d784d078e603a2f74049f
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.41 sha256:7fba8ed1d805af04dad12ccde93ca642f742f7b65932ac73b8397e4906a19a35
+-- @goal view_change::choose#s37.spec_wf.41 sha256:53e03f4eac48a34c078f4cfd7b206f4deca7c154a34ceef995044af9f26b5330
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.8 sha256:42bbd2350e1e935136e910897482ea4e8fd7c0261ea66e28b07553e445898c58
+-- @goal view_change::choose#s37.invariant_preserved.8 sha256:a64eca040f4daca7b4aa1ab0800bf537b2f4c899d43fb411d82406eef5b138a3
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.42 sha256:43273fa147f3fb9225db7741edc64b5f768885e4f5656083e33d4042e66f6cc8
+-- @goal view_change::choose#s37.spec_wf.42 sha256:c4b7d5be9ed30647a664befa5e8394864f4ad890447ad12c0b90a7a05e16674e
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.43 sha256:3d06b88413469c320b30b4ae751b2582255e5ea1f1d89191c36259c5bcf51c82
+-- @goal view_change::choose#s37.spec_wf.43 sha256:2b1efea5c65ad29b30ab6eb8edfc78eddf6f509fb9e9574f33e6cdaeec37a6ca
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.9 sha256:7b89f15d82d075a2c2fc40980c174b20e7eb77f2e0a0e42ef38b991d4765ccc6
+-- @goal view_change::choose#s37.invariant_preserved.9 sha256:b0e1fab1dfcb2052a7c5016ab860a90e7c570f6febf677da44c61fe9fa7b5acb
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.44 sha256:ab188cbb90ee5f0aaaaed6b13f984e096f45b7aebc59853070574a4e1f3d30b9
+-- @goal view_change::choose#s37.spec_wf.44 sha256:1f88f533c92e26366e16321c2508f60821b644d2263baf10f4e4827bc17830a9
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b6_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.spec_wf.45 sha256:d0fc058b3ae2377dd5bfbc2d7d64ccfcc5a5663d2b9a5a4c11f699f77561a429
+-- @goal view_change::choose#s37.spec_wf.45 sha256:8f6b91359773ad0ea132a6522889a5e1b3d3929b789a8a5a92b60d80bd67e7c5
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i b6_j h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112 h113 h114 h115
 subst_vars <;> grind
 
--- @goal view_change::choose#s37.invariant_preserved.10 sha256:78f50efe087b878135dcba1b74832a794a808d35faddc47825b24fb5355b5fb9
+-- @goal view_change::choose#s37.invariant_preserved.10 sha256:4801eda56600f03d34ed6d7b9fbcc1bb501954a96143402edca30c0010c78308
 intro x0_n x0_present x0_has_hq x0_hq t0_0 t1_0 t2_0 x0_out t3_0 t4_0 t5_0 t6_0 x0_q x0_found x0_best x0_top x0_s x1_found x1_best x1_top x1_s t7_0 x0_i x1_out x1_i t19_0 t20_0 t21_0 cr42 t22_0 x0_rank x0_take t23_0 x1_take x2_take x3_take t24_0 t25_0 t26_0 t27_0 cr54 t28_0 x2_out x3_out x4_out t29_0 t30_0 x2_i h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 h13 h14 h15 h16 h17 h18 h19 h20 h21 h22 h23 h24 h25 h26 h27 h28 h29 h30 h31 h32 h33 h34 h35 h36 h37 h38 h39 h40 h41 h42 h43 h44 h45 h46 h47 h48 h49 h50 h51 h52 h53 h54 h55 h56 h57 h58 h59 h60 h61 h62 h63 h64 h65 h66 h67 h68 h69 h70 h71 h72 h73 h74 h75 h76 h77 h78 h79 h80 h81 h82 h83 h84 h85 h86 h87 h88 h89 h90 h91 h92 h93 h94 h95 h96 h97 h98 h99 h100 h101 h102 h103 h104 h105 h106 h107 h108 h109 h110 h111 h112
 rcases Bool.eq_false_or_eq_true t21_0 with ht | ht
 · rcases Bool.eq_false_or_eq_true x3_take with hx | hx

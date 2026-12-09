@@ -66,6 +66,8 @@ fn committee(own: u32) -> Committee {
         own: own,
         record_key: key(own),
         leader_seed: [226u8; 32],
+        has_permutation: false,
+        permutation: [0u8; 31],
     }
 }
 

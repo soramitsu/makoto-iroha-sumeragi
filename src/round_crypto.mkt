@@ -31,7 +31,8 @@ fn feed(h: &mut Hasher, data: &[u8], at: usize, n: usize) {
         return;
     }
     if h.scheme == Scheme::Bls {
-        let ok = blake2::update(&mut h.blake, &data, at, n);
+        // blake2::update takes the span [start, end) of `data`.
+        let ok = blake2::update(&mut h.blake, &data, at, at + n);
         assert ok;
         return;
     }
@@ -456,4 +457,38 @@ fn simulator_aggregate_is_limb_wise() {
     b[63] = 1;
     let s = add_signature(&a, &b);
     assert s[31] == 0 && s[30] == 1 && s[32] == 255 && s[63] == 1;
+}
+
+#[test]
+fn every_committee_key_enters_the_bls_topology() {
+    // A BLAKE2 span bug once hashed only key 0 into the committee digest, so a later key
+    // never moved the permutation (found by the BLS round traces).
+    let ctx = Context { instance: [7u8; 32], epoch: 3, epoch_context: [9u8; 32], height: 12 };
+    let seed = [5u8; 32];
+    let mut keys = [0u8; 1488];
+    let mut i: usize = 0;
+    while i < 7 * 48
+        decreases 7 * 48 - i
+    {
+        keys[i] = ((i * 31 + 7) & 255) as u8;
+        i += 1;
+    }
+    let first = permutation(Scheme::Bls, ctx, &seed, &keys, 48, 7);
+    keys[5 * 48 + 17] ^= 1;
+    let moved = permutation(Scheme::Bls, ctx, &seed, &keys, 48, 7);
+    let mut digest_a = start(Scheme::Bls);
+    feed(&mut digest_a, &keys, 48, 48);
+    let a = finish(&mut digest_a);
+    let mut copy = [0u8; 48];
+    let mut j: usize = 0;
+    while j < 48
+        decreases 48 - j
+    {
+        copy[j] = keys[48 + j];
+        j += 1;
+    }
+    let mut digest_b = start(Scheme::Bls);
+    feed(&mut digest_b, &copy, 0, 48);
+    let b = finish(&mut digest_b);
+    assert first != moved && a == b;
 }
