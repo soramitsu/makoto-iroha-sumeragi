@@ -41,7 +41,7 @@ fn word(data: &[u8], cursor: &mut Cursor, width: usize) -> u64 {
     0
 }
 
-// Hash32 and AggregateSignature are single-field records of fixed-width raw arrays.
+// Hash32 and the historical AggregateSignature are single-field records of fixed-width raw arrays.
 fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
     let outer = field(&data, &mut cursor);
     let mut inner = Cursor { at: outer.start, end: outer.end, failed: cursor.failed };
@@ -148,6 +148,14 @@ fn blank_certificate(subject: Qc, block_hash: [u8; 32], execution_result: [u8; 3
 }
 
 pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
+    decode_certificate(&data, start, end, false)
+}
+
+pub fn decode_bls_v2(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
+    decode_certificate(&data, start, end, true)
+}
+
+fn decode_certificate(data: &[u8], start: usize, end: usize, counted: bool) -> Option<Certificate> {
     if start > end || end > data.len() {
         return None;
     }
@@ -160,7 +168,34 @@ pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
         }
     };
     cert.bitmap_bytes = read_bitmap(&data, &mut record, &mut cert.bitmap);
-    read_fixed(&data, &mut record, &mut cert.signature);
+    if counted {
+        let signature = field(&data, &mut record);
+        let raw = match payload::read_bytes(
+            &data,
+            signature.start,
+            signature.end,
+            Layout::Compact,
+        ) {
+            Some(v) => v,
+            None => {
+                return None;
+            }
+        };
+        if record.failed
+            || raw.end != signature.end
+            || raw.end - raw.start != cert.signature.len() {
+            return None;
+        }
+        let mut i: usize = 0;
+        while i < cert.signature.len()
+            decreases cert.signature.len() - i
+        {
+            cert.signature[i] = data[raw.start + i];
+            i += 1;
+        }
+    } else {
+        read_fixed(&data, &mut record, &mut cert.signature);
+    }
     if record.failed || record.at != record.end { None } else { Some(cert) }
 }
 
@@ -1135,6 +1170,24 @@ fn canonical_certificate_round_trip_and_distinct_vote_schema() {
     let restored = decode_frame(&wire, used);
     let vote = decode_vote_frame(&wire, used);
     assert restored == Some(cert) && vote == None;
+    let historical = decode_bls_v2(&wire, 40, used);
+    assert historical == None;
+    // The final compact field grows from 97 to 104 bytes. Test its body
+    // independently of the outer frame checksum.
+    let at = used - 98;
+    wire[at] = 104;
+    let count = payload::write_word(&mut wire, at + 1, 8, 96);
+    let current = decode_bls_v2(&wire, 40, used + 7);
+    let wrong_profile = decode(&wire, 40, used + 7);
+    let truncated = decode_bls_v2(&wire, 40, used + 6);
+    let after = at + 9;
+    assert count == Some(after) && current == Some(cert);
+    assert wrong_profile == None && truncated == None;
+    wire[at + 1] = 95;
+    let short = decode_bls_v2(&wire, 40, used + 7);
+    wire[at + 1] = 97;
+    let long = decode_bls_v2(&wire, 40, used + 7);
+    assert short == None && long == None;
 }
 
 fn encode_subject(

@@ -15,6 +15,13 @@ pub struct Certificate {
 /// Decode exactly one unframed compact Qc from an enclosing declared compact message.
 pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>;
 
+/// At Rust a1fce15b31, AggregateSignatureV2 in a compact QC is a byte sequence
+/// (u64 little-endian count and raw bytes), not a wrapped fixed array. Select
+/// this codec from trusted configuration. The outer Qc schema is unchanged.
+/// A BLS roster admits exactly 96 bytes. No ML-DSA bundle or trailing bytes.
+/// This checks the representation. verify_commit_admitted checks the signatures.
+pub fn decode_bls_v2(data: &[u8], start: usize, end: usize) -> Option<Certificate>;
+
 /// Decode a canonical compact Norito root frame of iroha_sumeragi::Qc.
 pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>;
 
