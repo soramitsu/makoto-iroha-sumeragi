@@ -25,6 +25,14 @@ pub fn decode_bls_v2(data: &[u8], start: usize, end: usize) -> Option<Certificat
 /// Decode a canonical compact Norito root frame of iroha_sumeragi::Qc.
 pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>;
 
+/// The same compact root schema with the AggregateSignatureV2 byte sequence.
+/// Enforce the original frame length and CRC before decoding the BLS subset.
+pub fn decode_bls_v2_frame(data: &[u8], used: usize) -> Option<Certificate>;
+
+/// Emit the current Global BLS QC exactly as in native-finality/advance/proof-2.nrt.
+/// Caller checks quorum, bitmap selection and signature validity separately.
+pub fn encode_bls_v2_frame(cert: &Certificate, out: &mut [u8]) -> Option<usize>;
+
 /// SHA-256 of the fixed 165-byte Sumeragi vote preimage.
 pub fn vote_digest(cert: &Certificate) -> [u8; 32];
 
