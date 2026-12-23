@@ -1,6 +1,5 @@
 use payload::Layout;
 use payload::Span;
-use sumeragi::VoteKind;
 
 #[derive(Copy)]
 struct Cursor {
@@ -10,7 +9,12 @@ struct Cursor {
 }
 
 // Consumption is monotonic and failure permanent, including failed nested reads.
-fn field(data: &[u8], cursor: &mut Cursor) -> Span {
+fn field(data: &[u8], cursor: &mut Cursor) -> Span
+    ensures result.start <= result.end <= data.len()
+    ensures cursor.end == old(cursor).end
+    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at < result.start
+        && cursor.at == result.end && cursor.at <= cursor.end
+{
     if !cursor.failed {
         let member = payload::read_field(&data, cursor.at, cursor.end, Layout::Compact);
         match member {
@@ -42,7 +46,12 @@ fn word(data: &[u8], cursor: &mut Cursor, width: usize) -> u64 {
 }
 
 // Hash32 and AggregateSignature are single-field records of fixed-width raw arrays.
-fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
+fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span
+    ensures result.start <= result.end <= data.len()
+    ensures cursor.end == old(cursor).end
+    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at < result.start
+        && cursor.at == result.end && cursor.at <= cursor.end
+{
     let outer = field(&data, &mut cursor);
     let mut inner = Cursor { at: outer.start, end: outer.end, failed: cursor.failed };
     let span = field(&data, &mut inner);
@@ -52,7 +61,11 @@ fn wrapped(data: &[u8], cursor: &mut Cursor) -> Span {
     span
 }
 
-fn read_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8]) {
+fn read_fixed(data: &[u8], cursor: &mut Cursor, out: &mut [u8])
+    ensures cursor.end == old(cursor).end
+    ensures !cursor.failed ==> !old(cursor).failed && old(cursor).at + out.len() < cursor.at <= cursor.end
+    ensures cursor.failed ==> out == old(out)
+{
     let span = wrapped(&data, &mut cursor);
     if cursor.failed || span.end - span.start != out.len() {
         cursor.failed = true;
@@ -74,7 +87,10 @@ fn hash32(data: &[u8], cursor: &mut Cursor) -> [u8; 32] {
     bytes
 }
 
-fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
+fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize
+    ensures !cursor.failed ==> 1 <= result <= 4
+    ensures cursor.failed ==> result == 0
+{
     let span = wrapped(&data, &mut cursor);
     let count = match payload::read_count(&data, span.start, span.end, Layout::Compact) {
         Some(w) => w,
@@ -103,7 +119,8 @@ fn read_bitmap(data: &[u8], cursor: &mut Cursor, out: &mut [u8; 4]) -> usize {
 }
 
 pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate> {
-    if start > end || end > data.len() {
+    // Even the aggregate signature alone takes 96 bytes.
+    if start > end || end > data.len() || end - start < 96 {
         return None;
     }
     let mut record = Cursor { at: start, end: end, failed: false };
@@ -162,45 +179,49 @@ pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate> {
     decode(&data, view.start, used)
 }
 
-fn put_word(out: &mut [u8; 165], start: usize, value: u64)
-    requires start <= 157
+fn encode_vote(cert: &Certificate) -> [u8; 165]
+    ensures result == vote_bytes(cert)
 {
-    let mut i: usize = 0;
-    while i < 8
-        invariant i <= 8
-        decreases 8 - i
-    {
-        out[start + i] = ((value >> (8 * (7 - i) as u32)) & 255) as u8;
-        i += 1;
-    }
+    let tag = b"sumeragi/sig";
+    let kind = if cert.subject.kind == VoteKind::Prepare { 2u8 } else { 3u8 };
+    let id = cert.subject.context.instance;
+    let epoch = cert.subject.context.epoch;
+    let ctx = cert.subject.context.epoch_context;
+    let height = cert.subject.context.height;
+    let view = cert.subject.view;
+    let block = cert.block_hash;
+    let result_hash = cert.execution_result;
+    [
+        tag[0], tag[1], tag[2], tag[3], tag[4], tag[5], tag[6], tag[7],
+        tag[8], tag[9], tag[10], tag[11],
+        kind,
+        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+        id[16], id[17], id[18], id[19], id[20], id[21], id[22], id[23],
+        id[24], id[25], id[26], id[27], id[28], id[29], id[30], id[31],
+        (epoch >> 56) as% u8, (epoch >> 48) as% u8, (epoch >> 40) as% u8, (epoch >> 32) as% u8,
+        (epoch >> 24) as% u8, (epoch >> 16) as% u8, (epoch >> 8) as% u8, (epoch >> 0) as% u8,
+        ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7],
+        ctx[8], ctx[9], ctx[10], ctx[11], ctx[12], ctx[13], ctx[14], ctx[15],
+        ctx[16], ctx[17], ctx[18], ctx[19], ctx[20], ctx[21], ctx[22], ctx[23],
+        ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30], ctx[31],
+        (height >> 56) as% u8, (height >> 48) as% u8, (height >> 40) as% u8, (height >> 32) as% u8,
+        (height >> 24) as% u8, (height >> 16) as% u8, (height >> 8) as% u8, (height >> 0) as% u8,
+        (view >> 56) as% u8, (view >> 48) as% u8, (view >> 40) as% u8, (view >> 32) as% u8,
+        (view >> 24) as% u8, (view >> 16) as% u8, (view >> 8) as% u8, (view >> 0) as% u8,
+        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        result_hash[0], result_hash[1], result_hash[2], result_hash[3], result_hash[4], result_hash[5], result_hash[6], result_hash[7],
+        result_hash[8], result_hash[9], result_hash[10], result_hash[11], result_hash[12], result_hash[13], result_hash[14], result_hash[15],
+        result_hash[16], result_hash[17], result_hash[18], result_hash[19], result_hash[20], result_hash[21], result_hash[22], result_hash[23],
+        result_hash[24], result_hash[25], result_hash[26], result_hash[27], result_hash[28], result_hash[29], result_hash[30], result_hash[31],
+    ]
 }
 
 pub fn vote_digest(cert: &Certificate) -> [u8; 32] {
-    let mut bytes = [0u8; 165];
-    let tag = b"sumeragi/sig";
-    let mut i: usize = 0;
-    while i < 12
-        invariant i <= 12
-        decreases 12 - i
-    {
-        bytes[i] = tag[i];
-        i += 1;
-    }
-    bytes[12] = if cert.subject.kind == VoteKind::Prepare { 2 } else { 3 };
-    i = 0;
-    while i < 32
-        invariant i <= 32
-        decreases 32 - i
-    {
-        bytes[13 + i] = cert.subject.context.instance[i];
-        bytes[53 + i] = cert.subject.context.epoch_context[i];
-        bytes[101 + i] = cert.block_hash[i];
-        bytes[133 + i] = cert.execution_result[i];
-        i += 1;
-    }
-    put_word(&mut bytes, 45, cert.subject.context.epoch);
-    put_word(&mut bytes, 85, cert.subject.context.height);
-    put_word(&mut bytes, 93, cert.subject.view);
+    let bytes = encode_vote(&cert);
     sha2::digest(&bytes)
 }
 
@@ -252,7 +273,10 @@ fn verify_signed(
     key_bytes: usize,
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
-) -> bool {
+) -> bool
+    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
+        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
+{
     if !subject_matches(kind, &cert, expected, &core_hash, &execution_result) {
         return false;
     }
@@ -331,7 +355,9 @@ pub fn admit_roster(
 }
 
 fn subject_matches(kind: VoteKind, cert: &Certificate, expected: Context,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
+    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
+{
     if cert.subject.kind != kind || cert.subject.context != expected { return false; }
     let mut i: usize = 0;
     while i < 32 decreases 32 - i {
@@ -346,6 +372,9 @@ pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
     if !admit_roster(expected, &keys, key_bytes, &proofs, proof_bytes) { return None; }
     // The accepted global roster has exactly 4 + 50*n bytes and n <= 31.
     let seats = (key_bytes - 4) / 50;
+    if seats < 4 || seats > 31 || key_bytes != 4 + 50 * seats || proof_bytes != 96 * seats {
+        return None;
+    }
     let mut points = bls_min_pk::empty_roster();
     let mut original = [0u8; 1554];
     let mut i: usize = 0;
@@ -368,12 +397,17 @@ pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
     Some(AdmittedRoster { context: expected, seats: seats, keys: original, points: points })
 }
 
-fn same_epoch(a: Context, b: Context) -> bool {
+fn same_epoch(a: Context, b: Context) -> bool
+    ensures result == (a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context)
+{
     a.instance == b.instance && a.epoch == b.epoch && a.epoch_context == b.epoch_context
 }
 
 pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool {
-    if !same_epoch(roster.context, expected) || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {return false;}
+    if !same_epoch(roster.context, expected) || roster.seats < 4 || roster.seats > 31
+        || key_bytes != 4 + 50 * roster.seats || key_bytes > keys.len() {
+        return false;
+    }
     let mut i: usize = 0;
     while i < key_bytes decreases key_bytes - i {
         if keys[i] != roster.keys[i] { return false; }
@@ -383,7 +417,10 @@ pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], k
 }
 
 fn verify_admitted(kind: VoteKind, cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool {
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
+    ensures result ==> cert.subject.kind == kind && cert.subject.context == expected
+        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4
+{
     if !same_epoch(roster.context, expected)
         || !subject_matches(kind, &cert, expected, &core_hash, &execution_result)
         || !sumeragi::exact_signers_prefix(roster.seats, &cert.bitmap, cert.bitmap_bytes) {
@@ -478,7 +515,12 @@ struct Timeouts {
     max_view: u64,
 }
 
-fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<Timeouts> {
+fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<Timeouts>
+    ensures match result {
+        Some(t) => t.count <= 31,
+        None => true,
+    }
+{
     let count = match payload::read_count(&data, outer.start, outer.end, Layout::Compact) {
         Some(w) => w,
         None => {
@@ -499,6 +541,7 @@ fn timeout_entries(data: &[u8], outer: Span, seats: usize, view: u64) -> Option<
     let mut list = Cursor { at: count.next, end: outer.end, failed: false };
     let mut i: usize = 0;
     while i < entries.count
+        invariant entries.count == count.value as usize
         decreases entries.count - i
     {
         let item = field(&data, &mut list);
@@ -584,7 +627,9 @@ fn timeout_signature(
     view: u64,
     keys: &[u8],
     sig: &[u8; 96],
-) -> bool {
+) -> bool
+    requires entries.count <= 31
+{
     let mut selected = [0u8; 1488];
     let mut digests = [0u8; 992];
     let mut sizes = [0usize; 31];
@@ -593,6 +638,7 @@ fn timeout_signature(
     let mut signers = arrayvec::new(selected.len());
     let mut i: usize = 0;
     while i < entries.count
+        invariant groups <= i <= entries.count
         decreases entries.count - i
     {
         if !grouped[i] {
@@ -605,19 +651,22 @@ fn timeout_signature(
                 k += 1;
             }
             let mut j = i;
+            let mut size: usize = 0;
             while j < entries.count
+                invariant size <= j
                 decreases entries.count - j
             {
                 if entries.present[j] == entries.present[i]
                     && entries.high_views[j] == entries.high_views[i] {
                     grouped[j] = true;
-                    sizes[groups] += 1;
+                    size += 1;
                     let start = 6 + 50 * (entries.signers[j] as usize);
                     let added = arrayvec::try_extend_from_slice(&mut signers, &mut selected, &keys, start, 48);
                     if !added { return false; }
                 }
                 j += 1;
             }
+            sizes[groups] = size;
             groups += 1;
         }
         i += 1;

@@ -38,40 +38,112 @@ pub fn quorum(n: usize) -> usize
 
 /// Global production voting roster size policy.
 pub fn global_size(n: usize) -> bool
-    ensures result == (4 <= n <= 31 && n % 3 == 1);
+    ensures result == (4 <= n <= 31 && n % 3 == 1)
+    ensures (result && n <= 16) == (n == 4 || n == 7 || n == 10 || n == 13 || n == 16)
+    ensures (result && n > 16) == (n == 19 || n == 22 || n == 25 || n == 28 || n == 31);
 
 /// Check the canonical committee list from the Rust committee digest preimage,
 /// excluding the domain tag. Generic core committees permit 1 through 1024 keys.
+#[contract_model("sha256:c28f614db9e552f5f2eef6f4ce094e1b848dc9e0896b1c3939c084ea0f54cd4f")]
 pub fn core_authority(expected: Context, keys: &[u8]) -> Option<Authority>
     ensures match result {
-        Some(a) => a.expected == expected && 1 <= a.n <= 1024,
+        Some(a) => a.expected == expected && 1 <= a.n <= 1024 && 4 <= keys.len(),
         None => true,
     };
 
 /// Global rosters additionally require exactly 3f+1 seats for f in 1..=10
 /// and the production public-key width. Keys are opaque bytes at this boundary.
+#[contract_model("sha256:ddac1d5f4ecb24c3302e09f7865e6d5258c437ebd7b1be8d72414ede297f9f52")]
 pub fn global_authority(expected: Context, keys: &[u8]) -> Option<Authority>
     ensures match result {
-        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1,
+        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1
+            && keys.len() == 4 + 50 * a.n,
         None => true,
     };
 
 /// Number of seats in the checked roster.
+#[contract_model("sha256:356d839387221447fda206a426926ce99c18e4260162df5496aa9276bd0e637a")]
 pub fn seats(authority: Authority) -> usize
     ensures result == authority.n;
 
+// After scanning one low bit, the remaining byte fits the next smaller width.
+spec fn bit_limit(width: int) -> int
+    decreases width
+{
+    if width > 0 { 2 * bit_limit(width - 1) } else { 1 }
+}
+
+spec fn popcount(n: int) -> int
+    decreases n
+{
+    if n > 0 { popcount(n / 2) + n % 2 } else { 0 }
+}
+
+// Sum the set bits of the first used bytes. The final byte's spare bits
+// are checked separately by canonical_signers.
+spec fn votes(bitmap: Seq<u8>, used: int) -> int
+    requires 0 <= used <= bitmap.len()
+    decreases used
+{
+    if used == 0 { 0 } else { votes(bitmap, used - 1) + popcount(bitmap[used - 1] as int) }
+}
+
+spec fn canonical_signers(n: int, bitmap: Seq<u8>, used: int) -> bool {
+    1 <= n <= 1024 && used == (n + 7) / 8 && 0 < used <= bitmap.len()
+        && (n % 8 == 0 || bitmap[used - 1] >> ((n % 8) as u32) == 0)
+        && votes(bitmap, used) == n - (n - 1) / 3
+}
+
 /// An exact-width, little-bit-order bitmap with zero spare bits and exactly q seats.
 pub fn exact_signers(n: usize, bitmap: &[u8]) -> bool
-    ensures result ==> 1 <= n <= 1024 && bitmap.len() == (n + 7) / 8;
+    ensures result ==> 1 <= n <= 1024 && bitmap.len() == (n + 7) / 8
+    ensures result == canonical_signers(n as int, bitmap, bitmap.len());
 
 /// Membership by canonical seat, returning false outside the provided bytes.
 /// Check exact_signers before relying on the bitmap shape.
-pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool;
+pub fn signer_bit(bitmap: &[u8], seat: u32) -> bool
+    ensures result ==> (seat / 8) as usize < bitmap.len()
+    ensures result == ((seat / 8) as usize < bitmap.len()
+        && ((bitmap[(seat / 8) as usize] >> ((seat % 8) as u32)) & 1) == 1);
 
 /// Check context, signer bitmap and aggregate width for either QC kind.
 /// A true result is only a prerequisite for subsequent signature verification.
 pub fn qc_shape(authority: Authority, qc: Qc, bitmap: &[u8], aggregate: &[u8]) -> bool
-    ensures result ==> qc.context == authority.expected && aggregate.len() == 96;
+    ensures result ==> qc.context == authority.expected && aggregate.len() == 96
+    ensures result == (qc.context == authority.expected && aggregate.len() == 96
+        && canonical_signers(authority.n as int, bitmap, bitmap.len()));
+
+spec fn reported_at(present: Seq<bool>, i: int) -> bool
+    requires 0 <= i < present.len()
+{
+    present[i]
+}
+
+// A report of view zero is present. Encode absence as zero and each
+// reported view as its mathematical successor, including u64::MAX.
+spec fn highest(present: Seq<bool>, views: Seq<u64>, n: int) -> int
+    requires 0 <= n <= present.len() && n <= views.len()
+    decreases n
+{
+    if n == 0 { 0 } else {
+        let prior = highest(present, views, n - 1);
+        if reported_at(present, n - 1) && views[n - 1] as int + 1 > prior {
+            views[n - 1] as int + 1
+        } else { prior }
+    }
+}
+
+spec fn ordered(signers: Seq<u32>, n: int, seats: int) -> bool
+    requires 0 <= n <= signers.len()
+{
+    forall |i in 0..n| signers[i] < seats && (i == 0 || signers[i - 1] < signers[i])
+}
+
+spec fn timely(present: Seq<bool>, views: Seq<u64>, n: int, view: u64) -> bool
+    requires 0 <= n <= present.len() && n <= views.len()
+{
+    forall |i in 0..n| !reported_at(present, i) || views[i] <= view
+}
 
 /// Check the timeout certificate projection. The three entry columns must have
 /// equal length. A false presence bit means no reported high view. With no high
@@ -92,10 +164,81 @@ pub fn timeout_shape(
         ==> context == authority.expected
             && aggregate.len() == 96
             && signers.len() == has_high.len()
-            && signers.len() == high_views.len();
+            && signers.len() == high_views.len()
+    ensures result ==> signers.len() == authority.n - (if authority.n == 0 { 0 } else { (authority.n - 1) / 3 })
+        && ordered(signers, signers.len(), authority.n as int)
+    ensures result ==> has_high.len() == high_views.len() && timely(has_high, high_views, has_high.len(), view)
+    ensures result ==> match high_qc {
+        None => high_bitmap.len() == 0 && high_aggregate.len() == 0,
+        Some(qc) => qc.kind == VoteKind::Prepare && qc.context == authority.expected,
+    }
+    ensures result ==> match high_qc {
+        None => true,
+        Some(qc) => high_aggregate.len() == 96 && canonical_signers(authority.n as int, high_bitmap, high_bitmap.len()),
+    }
+    ensures result ==> has_high.len() == high_views.len() && match high_qc {
+        None => highest(has_high, high_views, has_high.len()) == 0,
+        Some(qc) => highest(has_high, high_views, has_high.len()) == qc.view as int + 1,
+    }
+    ensures context == authority.expected && aggregate.len() == 96
+        && signers.len() == authority.n - (if authority.n == 0 { 0 } else { (authority.n - 1) / 3 })
+        && signers.len() == has_high.len() && signers.len() == high_views.len()
+        && ordered(signers, signers.len(), authority.n as int)
+        && timely(has_high, high_views, has_high.len(), view)
+        && (match high_qc {
+            None => highest(has_high, high_views, has_high.len()) == 0
+                && high_bitmap.len() == 0 && high_aggregate.len() == 0,
+            Some(qc) => qc.kind == VoteKind::Prepare && qc.context == authority.expected
+                && highest(has_high, high_views, has_high.len()) == qc.view as int + 1
+                && high_aggregate.len() == 96 && canonical_signers(authority.n as int, high_bitmap, high_bitmap.len()),
+        }) ==> result;
 
 /// Check a canonical global roster in the first used bytes of a fixed buffer.
-pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority>;
+#[contract_model("sha256:9ca4460ad9fbc5ebf184f24384600b11dad29550d0077d5835b46425ee8a3d49")]
+pub fn global_authority_prefix(expected: Context, keys: &[u8], used: usize) -> Option<Authority>
+    ensures match result {
+        Some(a) => a.expected == expected && 4 <= a.n <= 31 && a.n % 3 == 1
+            && used == 4 + 50 * a.n && used <= keys.len(),
+        None => true,
+    };
 
 /// Enforce the same canonical signer rule on the first used bitmap bytes.
-pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool;
+#[contract_model("sha256:27685ff2d213cf94ede011eb39ecfe933609a5aa9ae2f78e12ad6b3c36306a30")]
+pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool
+    ensures result ==> 1 <= n <= 1024 && used == (n + 7) / 8 && used <= bitmap.len()
+    ensures result == canonical_signers(n as int, bitmap, used as int);
+
+const SAMPLE_CONTEXT: Context = Context {
+    instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4,
+};
+const SAMPLE_FOUR: Authority = Authority { expected: SAMPLE_CONTEXT, n: 4 };
+const SAMPLE_COMMIT: Qc = Qc { kind: VoteKind::Commit, context: SAMPLE_CONTEXT, view: 1 };
+
+example fault_threshold(31) == 10;
+example fault_threshold(0) != 1;
+example quorum(4) == 3;
+example quorum(31) != 20;
+example global_size(31) == true;
+example global_size(5) != true;
+example seats(SAMPLE_FOUR) == 4;
+example seats(SAMPLE_FOUR) != 3;
+example core_authority(SAMPLE_CONTEXT, [0, 0, 0]) == None;
+example core_authority(SAMPLE_CONTEXT, [0, 0, 0]) != Some(SAMPLE_FOUR);
+example global_authority(SAMPLE_CONTEXT, [0, 0, 0, 4]) == None;
+example global_authority(SAMPLE_CONTEXT, [0, 0, 0, 4]) != Some(SAMPLE_FOUR);
+example global_authority_prefix(SAMPLE_CONTEXT, [0, 0, 0, 4], 204) == None;
+example global_authority_prefix(SAMPLE_CONTEXT, [0, 0, 0, 4], 204) != Some(SAMPLE_FOUR);
+example exact_signers(4, [7]) == true;
+example exact_signers(4, [7, 0]) != true;
+example exact_signers_prefix(4, [7, 255], 1) == true;
+example exact_signers_prefix(4, [7], 2) != true;
+example signer_bit([1], 0) == true;
+example signer_bit([1], 8) != true;
+example qc_shape(SAMPLE_FOUR, SAMPLE_COMMIT, [7], [0u8; 96]) == true;
+example qc_shape(SAMPLE_FOUR, SAMPLE_COMMIT, [7], [0u8; 95]) != true;
+example timeout_shape(
+    SAMPLE_FOUR, SAMPLE_CONTEXT, 1, [0, 1, 3], [false; 3], [0u64; 3], [0u8; 96], None, [], [],
+) == true;
+example timeout_shape(
+    SAMPLE_FOUR, SAMPLE_CONTEXT, 1, [0, 1, 3], [false; 2], [0u64; 3], [0u8; 96], None, [], [],
+) != true;

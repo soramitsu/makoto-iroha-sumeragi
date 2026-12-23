@@ -1,4 +1,5 @@
 use sumeragi::Qc;
+use sumeragi::VoteKind;
 use sumeragi::Context;
 
 /// Compact Qc for a global committee with at most 31 seats.
@@ -13,13 +14,63 @@ pub struct Certificate {
 }
 
 /// Decode exactly one unframed compact Qc from an enclosing declared compact message.
-pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>;
+pub fn decode(data: &[u8], start: usize, end: usize) -> Option<Certificate>
+    ensures match result {
+        Some(v) => start + 96 <= end <= data.len() && 1 <= v.bitmap_bytes <= 4,
+        None => true,
+    };
 
 /// Decode a canonical compact Norito root frame of iroha_sumeragi::Qc.
-pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>;
+pub fn decode_frame(data: &[u8], used: usize) -> Option<Certificate>
+    ensures match result {
+        Some(v) => 136 <= used <= data.len() && 1 <= v.bitmap_bytes <= 4,
+        None => true,
+    };
+
+// Signing covers the phase, instance, epoch and context, then the height,
+// view, block and execution result. Bitmap and signature are not signed.
+spec fn vote_bytes(cert: Certificate) -> [u8; 165] {
+    let tag = b"sumeragi/sig";
+    let kind = if cert.subject.kind == VoteKind::Prepare { 2u8 } else { 3u8 };
+    let id = cert.subject.context.instance;
+    let epoch = cert.subject.context.epoch;
+    let ctx = cert.subject.context.epoch_context;
+    let height = cert.subject.context.height;
+    let view = cert.subject.view;
+    let block = cert.block_hash;
+    let result_hash = cert.execution_result;
+    [
+        tag[0], tag[1], tag[2], tag[3], tag[4], tag[5], tag[6], tag[7],
+        tag[8], tag[9], tag[10], tag[11],
+        kind,
+        id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+        id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15],
+        id[16], id[17], id[18], id[19], id[20], id[21], id[22], id[23],
+        id[24], id[25], id[26], id[27], id[28], id[29], id[30], id[31],
+        (epoch >> 56) as% u8, (epoch >> 48) as% u8, (epoch >> 40) as% u8, (epoch >> 32) as% u8,
+        (epoch >> 24) as% u8, (epoch >> 16) as% u8, (epoch >> 8) as% u8, (epoch >> 0) as% u8,
+        ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7],
+        ctx[8], ctx[9], ctx[10], ctx[11], ctx[12], ctx[13], ctx[14], ctx[15],
+        ctx[16], ctx[17], ctx[18], ctx[19], ctx[20], ctx[21], ctx[22], ctx[23],
+        ctx[24], ctx[25], ctx[26], ctx[27], ctx[28], ctx[29], ctx[30], ctx[31],
+        (height >> 56) as% u8, (height >> 48) as% u8, (height >> 40) as% u8, (height >> 32) as% u8,
+        (height >> 24) as% u8, (height >> 16) as% u8, (height >> 8) as% u8, (height >> 0) as% u8,
+        (view >> 56) as% u8, (view >> 48) as% u8, (view >> 40) as% u8, (view >> 32) as% u8,
+        (view >> 24) as% u8, (view >> 16) as% u8, (view >> 8) as% u8, (view >> 0) as% u8,
+        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+        block[16], block[17], block[18], block[19], block[20], block[21], block[22], block[23],
+        block[24], block[25], block[26], block[27], block[28], block[29], block[30], block[31],
+        result_hash[0], result_hash[1], result_hash[2], result_hash[3], result_hash[4], result_hash[5], result_hash[6], result_hash[7],
+        result_hash[8], result_hash[9], result_hash[10], result_hash[11], result_hash[12], result_hash[13], result_hash[14], result_hash[15],
+        result_hash[16], result_hash[17], result_hash[18], result_hash[19], result_hash[20], result_hash[21], result_hash[22], result_hash[23],
+        result_hash[24], result_hash[25], result_hash[26], result_hash[27], result_hash[28], result_hash[29], result_hash[30], result_hash[31],
+    ]
+}
 
 /// SHA-256 of the fixed 165-byte Sumeragi vote preimage.
-pub fn vote_digest(cert: &Certificate) -> [u8; 32];
+pub fn vote_digest(cert: &Certificate) -> [u8; 32]
+    ensures result == sha2::finished(sha2::appended(sha2::initial(), vote_bytes(cert)));
 
 /// Verify a Commit QC under the height's independently authenticated, PoP-admitted
 /// roster. key_bytes selects exactly the counted roster preimage from keys.
@@ -31,7 +82,9 @@ pub fn verify_commit(
     key_bytes: usize,
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
-) -> bool;
+) -> bool
+    ensures result ==> cert.subject.kind == VoteKind::Commit && cert.subject.context == expected
+        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len();
 
 /// Verify PrepareQC for the selected view and independently known block and execution result.
 /// The ordered roster must already have its proof of possession and context authenticated.
@@ -43,7 +96,10 @@ pub fn verify_prepare(
     key_bytes: usize,
     core_hash: &[u8; 32],
     execution_result: &[u8; 32],
-) -> bool;
+) -> bool
+    ensures result ==> cert.subject.kind == VoteKind::Prepare && cert.subject.context == expected
+        && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
+        && cert.subject.view == expected_view;
 
 /// Validate the canonical roster and the Iroha PoP for every key in seat order.
 /// Proofs are packed 96-byte values. Authenticate the roster's assignment to the
@@ -54,7 +110,10 @@ pub fn admit_roster(
     key_bytes: usize,
     proofs: &[u8],
     proof_bytes: usize,
-) -> bool;
+) -> bool
+    ensures result ==> 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
+        && 384 <= proof_bytes <= 2976 && proof_bytes <= proofs.len()
+        && 96 * (key_bytes - 4) == 50 * proof_bytes;
 
 /// The authenticated timeout's greatest carried PrepareQC, if any. A timeout does not finalize a block.
 #[derive(Copy)]
@@ -75,7 +134,12 @@ pub fn verify_timeout_frame(
     expected_view: u64,
     keys: &[u8],
     key_bytes: usize,
-) -> Option<Timeout>;
+) -> Option<Timeout>
+    ensures match result {
+        Some(v) => 40 <= used <= data.len() && 204 <= key_bytes <= 1554 && key_bytes <= keys.len()
+            && (v.has_high || (v.high_start == 0 && v.high_end == 0)),
+        None => true,
+    };
 
 /// Authenticated canonical roster, bound to an instance, epoch and epoch context.
 /// Each candidate QC must still match the caller's expected height.
@@ -89,12 +153,81 @@ pub struct AdmittedRoster {
 
 /// Check all canonical keys and PoPs once and keep a process-local epoch roster.
 pub fn prepare_roster(expected: Context, keys: &[u8], key_bytes: usize,
-    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>;
+    proofs: &[u8], proof_bytes: usize) -> Option<AdmittedRoster>
+    ensures match result {
+        Some(r) => r.context == expected && 4 <= r.seats <= 31
+            && key_bytes == 4 + 50 * r.seats && key_bytes <= keys.len()
+            && proof_bytes == 96 * r.seats && proof_bytes <= proofs.len(),
+        None => true,
+    };
 /// Compare the exact original key prefix and epoch identity without rechecking PoPs.
-pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool;
+pub fn roster_matches(roster: &AdmittedRoster, expected: Context, keys: &[u8], key_bytes: usize) -> bool
+    ensures result ==> 4 <= roster.seats <= 31 && key_bytes == 4 + 50 * roster.seats
+        && key_bytes <= keys.len() && roster.context.epoch == expected.epoch
+        && roster.context.instance == expected.instance && roster.context.epoch_context == expected.epoch_context;
 /// Verify a CommitQC using the previously admitted epoch roster.
 pub fn verify_commit_admitted(cert: &Certificate, expected: Context, roster: &AdmittedRoster,
-    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+    core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
+    ensures result ==> cert.subject.kind == VoteKind::Commit && cert.subject.context == expected
+        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4;
 /// Verify a view-bound PrepareQC using the previously admitted epoch roster.
 pub fn verify_prepare_admitted(cert: &Certificate, expected: Context, expected_view: u64,
-    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool;
+    roster: &AdmittedRoster, core_hash: &[u8; 32], execution_result: &[u8; 32]) -> bool
+    ensures result ==> cert.subject.kind == VoteKind::Prepare && cert.subject.context == expected
+        && cert.subject.view == expected_view
+        && 1 <= roster.seats <= 1024 && cert.bitmap_bytes == (roster.seats + 7) / 8 && cert.bitmap_bytes <= 4;
+
+const SAMPLE_CONTEXT: Context = Context {
+    instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4,
+};
+const SAMPLE_QC: Certificate = Certificate {
+    subject: Qc { kind: VoteKind::Commit, context: SAMPLE_CONTEXT, view: 1 },
+    block_hash: [0u8; 32], execution_result: [0u8; 32],
+    bitmap: [7, 0, 0, 0], bitmap_bytes: 1, signature: [0u8; 96],
+};
+
+example decode([4, 1], 0, 2) == None;
+example decode([4, 1], 2, 1) != Some(SAMPLE_QC);
+example decode_frame([1], 2) == None;
+example decode_frame([1], 1) != Some(SAMPLE_QC);
+example admit_roster(SAMPLE_CONTEXT, [0, 0, 0, 4], 4, [], 0) == false;
+example admit_roster(SAMPLE_CONTEXT, [], 204, [0u8; 384], 384) != true;
+example verify_commit(SAMPLE_QC, SAMPLE_CONTEXT, [], 0, [0u8; 32], [0u8; 32]) == false;
+example verify_commit(SAMPLE_QC, SAMPLE_CONTEXT, [], 204, [0u8; 32], [0u8; 32]) != true;
+example verify_prepare(SAMPLE_QC, SAMPLE_CONTEXT, 1, [], 0, [0u8; 32], [0u8; 32]) == false;
+example verify_prepare(SAMPLE_QC, SAMPLE_CONTEXT, 2, [], 0, [0u8; 32], [0u8; 32]) != true;
+example verify_timeout_frame([], 0, SAMPLE_CONTEXT, 1, [], 0) == None;
+example verify_timeout_frame([], 1, SAMPLE_CONTEXT, 1, [], 0) != Some(Timeout {
+    has_high: false, high_view: 0, high_start: 0, high_end: 0,
+});
+
+// An empty decoded roster is never an admitted committee. This sentinel is
+// only available in specifications, so executable callers must use prepare_roster.
+pub spec fn vacant(context: Context) -> AdmittedRoster {
+    AdmittedRoster {
+        context: context, seats: 0, keys: [0u8; 1554], points: bls_min_pk::initial_roster(),
+    }
+}
+
+example prepare_roster(SAMPLE_CONTEXT, [0u8; 4], 4, [], 0) == None;
+example prepare_roster(SAMPLE_CONTEXT, [0u8; 204], 204, [0u8; 383], 383) != Some(vacant(SAMPLE_CONTEXT));
+example roster_matches(vacant(SAMPLE_CONTEXT), SAMPLE_CONTEXT, [0u8; 4], 4) == false;
+example roster_matches(vacant(SAMPLE_CONTEXT), SAMPLE_CONTEXT, [0u8; 204], 204) != true;
+example verify_commit_admitted(SAMPLE_QC, SAMPLE_CONTEXT, vacant(SAMPLE_CONTEXT),
+    [0u8; 32], [0u8; 32]) == false;
+example verify_commit_admitted(SAMPLE_QC, SAMPLE_CONTEXT, vacant(SAMPLE_CONTEXT),
+    [0u8; 32], [0u8; 32]) != true;
+example verify_prepare_admitted(SAMPLE_QC, SAMPLE_CONTEXT, 1, vacant(SAMPLE_CONTEXT),
+    [0u8; 32], [0u8; 32]) == false;
+example verify_prepare_admitted(SAMPLE_QC, SAMPLE_CONTEXT, 2, vacant(SAMPLE_CONTEXT),
+    [0u8; 32], [0u8; 32]) != true;
+
+// The same payload signed as Prepare must hash differently from Commit.
+example vote_digest(SAMPLE_QC) == [
+    195, 42, 217, 141, 91, 228, 244, 114, 48, 204, 56, 156, 4, 242, 171, 129,
+    220, 236, 237, 9, 240, 80, 248, 180, 46, 177, 103, 64, 63, 204, 0, 168,
+];
+example vote_digest(SAMPLE_QC) != [
+    143, 110, 37, 197, 112, 198, 43, 162, 61, 168, 146, 17, 36, 188, 92, 144,
+    19, 35, 108, 245, 62, 99, 193, 252, 180, 200, 104, 143, 237, 148, 154, 140,
+];

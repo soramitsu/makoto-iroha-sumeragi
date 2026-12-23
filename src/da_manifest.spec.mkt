@@ -12,7 +12,15 @@ pub struct DaLayout {
 }
 
 /// Validate the signed V1 layout and return its compact RS16 geometry for one payload.
-pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape>;
+#[contract_model("sha256:6b5f35033a51cbdf500248c79840721e76fd5046ae72bfb8a632b43009fe20e1")]
+pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape>
+    ensures match result {
+        Some(g) => 1 <= payload <= layout.max_payload && layout.max_payload <= 16777216
+            && g.chunks <= layout.max_chunks <= 1024 && g.encoded <= 33554432
+            && 2 <= layout.chunk_size <= 262144 && layout.chunk_size % 2 == 0
+            && 1 <= layout.data_shards <= 16 && 1 <= layout.parity_shards <= 16,
+        None => true,
+    };
 
 /// All original author signatures checked. No row bodies or native custody supplied.
 #[derive(Copy)]
@@ -39,7 +47,52 @@ pub fn verify(
     data: &[u8],
     start: usize,
     end: usize,
-) -> Option<Manifest>;
+) -> Option<Manifest>
+    ensures match result {
+        Some(m) => start <= end <= data.len() && end == start + 100 + 128 * m.chunks
+            && m.chunks == m.geometry.chunks && m.chunks <= layout.max_chunks <= 1024
+            && m.encoded_bytes == m.geometry.encoded && m.encoded_bytes <= 33554432
+            && proposer < 31 && 6 + 50 * proposer + 48 <= key_bytes <= keys.len(),
+        None => true,
+    };
 
-pub fn row_length(m: &Manifest, index: usize) -> Option<usize>;
-pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>;
+pub fn row_length(m: &Manifest, index: usize) -> Option<usize>
+    ensures match result {
+        Some(size) => index < m.geometry.chunks && size <= m.geometry.encoded,
+        None => true,
+    };
+pub fn row_hash(m: &Manifest, index: usize) -> Option<[u8; 32]>
+    ensures (result == None) == (index >= m.geometry.chunks || index >= 1024);
+
+const SAMPLE_LAYOUT: DaLayout = DaLayout {
+    chunk_size: 4, data_shards: 2, parity_shards: 1, max_payload: 13, max_chunks: 6,
+};
+const SAMPLE_SHAPE: Shape = Shape {
+    payload: 13, k: 2, m: 1, maximum_row: 4, stripes: 2, terminal_row: 4, chunks: 6, encoded: 24,
+};
+
+// Construct the large repeated buffer in the specification so its
+// representation stays compact inside Some and the row examples.
+spec fn sample_manifest() -> Manifest {
+    Manifest {
+        chunks: 6, encoded_bytes: 24, geometry: SAMPLE_SHAPE, commitments: [0u8; 32768],
+    }
+}
+
+example geometry(0, SAMPLE_LAYOUT) == None;
+example geometry(14, SAMPLE_LAYOUT) != Some(SAMPLE_SHAPE);
+example row_length(sample_manifest(), 6) == None;
+example row_length(sample_manifest(), 6) != Some(4);
+example row_hash(sample_manifest(), 6) == None;
+example row_hash(sample_manifest(), 6) != Some([0u8; 32]);
+
+const SAMPLE_CONTEXT: Context = Context {
+    instance: [0u8; 32], epoch: 1, epoch_context: [0u8; 32], height: 1,
+};
+
+// Six commitments require 868 bytes including the signed header.
+// A zero row count and a one-byte truncation each fail independently.
+example verify(SAMPLE_CONTEXT, 0, 0, [0u8; 32], [0u8; 32], 13, SAMPLE_LAYOUT,
+    [0u8; 204], 204, [0u8; 868], 0, 868) == None;
+example verify(SAMPLE_CONTEXT, 0, 0, [0u8; 32], [0u8; 32], 13, SAMPLE_LAYOUT,
+    [0u8; 204], 204, [0u8; 867], 0, 867) != Some(sample_manifest());

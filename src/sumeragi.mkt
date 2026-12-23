@@ -13,6 +13,18 @@ pub fn quorum(n: usize) -> usize {
 }
 
 pub fn global_size(n: usize) -> bool {
+    // Consecutive eligible sizes differ by exactly three seats.
+    proof {
+        assert n % 3 == 1 && n > 4 ==> n >= 7;
+        assert n % 3 == 1 && n > 7 ==> n >= 10;
+        assert n % 3 == 1 && n > 10 ==> n >= 13;
+        assert n % 3 == 1 && n > 13 ==> n >= 16;
+        assert n % 3 == 1 && n > 16 ==> n >= 19;
+        assert n % 3 == 1 && n > 19 ==> n >= 22;
+        assert n % 3 == 1 && n > 22 ==> n >= 25;
+        assert n % 3 == 1 && n > 25 ==> n >= 28;
+        assert n % 3 == 1 && n > 28 ==> n >= 31;
+    }
     n >= 4 && n <= 31 && n % 3 == 1
 }
 
@@ -34,7 +46,13 @@ fn precedes(keys: &[u8], left: usize, right: usize, width: usize) -> bool
 
 // Rust preimage::put_keys writes be32(n) followed by be16(width) and raw
 // bytes per canonical key. A decoded roster must already have canonical indices.
-fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Option<Authority> {
+fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Option<Authority>
+    ensures match result {
+        Some(a) => a.expected == expected && 1 <= a.n <= 1024 && 4 <= used <= keys.len()
+            && (!global || (4 <= a.n <= 31 && a.n % 3 == 1 && used == 4 + 50 * a.n)),
+        None => true,
+    }
+{
     if used > keys.len() || used < 4 {
         return None;
     }
@@ -52,6 +70,7 @@ fn read_roster(expected: Context, keys: &[u8], used: usize, global: bool) -> Opt
     while seat < n
         invariant seat <= n && at <= used
         invariant previous + previous_width <= at
+        invariant global ==> at == 4 + 50 * seat
         decreases n - seat
     {
         if used - at < 2 {
@@ -117,14 +136,34 @@ pub fn exact_signers_prefix(n: usize, bitmap: &[u8], used: usize) -> bool {
     let mut i: usize = 0;
     while i < used
         invariant i <= used
+        invariant count <= 8 * i
+        invariant count == votes(bitmap, i as int)
         decreases used - i
     {
         let mut bits = bitmap[i];
-        while bits != 0
-            decreases bits
+        let mut scanned: usize = 0;
+        while scanned < 8 && bits != 0
+            invariant scanned <= 8
+            invariant count <= 8 * i + scanned
+            invariant count as int + popcount(bits as int) == votes(bitmap, i as int + 1)
+            invariant (bits as int) < bit_limit(8 - scanned as int)
+            decreases 8 - scanned
         {
-            bits &= bits - 1;
-            count += 1;
+            proof {
+                assert bit_limit(8 - scanned as int) == 2 * bit_limit(7 - scanned as int);
+                assert (bits & 1) as int == bits as int % 2;
+                assert (bits >> 1) as int == bits as int / 2;
+                assert popcount(bits as int) == popcount((bits >> 1) as int) + (bits & 1) as int;
+            }
+            if (bits & 1) != 0 {
+                count += 1;
+            }
+            bits >>= 1;
+            scanned += 1;
+        }
+        proof {
+            assert bits == 0;
+            assert count == votes(bitmap, i as int + 1);
         }
         i += 1;
     }
@@ -160,22 +199,52 @@ pub fn timeout_shape(
     let mut i: usize = 0;
     while i < signers.len()
         invariant i <= signers.len()
+        invariant ordered(signers, i as int, authority.n as int)
+        invariant timely(has_high, high_views, i as int, view)
+        invariant match maximum {
+            None => highest(has_high, high_views, i as int) == 0,
+            Some(top) => highest(has_high, high_views, i as int) == top as int + 1,
+        }
         decreases signers.len() - i
     {
         if (signers[i] as usize) >= authority.n || (i > 0 && signers[i - 1] >= signers[i]) {
+            proof { assert ordered(signers, signers.len(), authority.n as int) ==>
+                signers[i] < authority.n && (i == 0 || signers[i - 1] < signers[i]); }
             return false;
         }
+        proof { assert has_high[i] == reported_at(has_high, i as int); }
         if has_high[i] {
             let reported = high_views[i];
             if reported > view {
+                proof { assert timely(has_high, high_views, has_high.len(), view) ==> high_views[i] <= view; }
                 return false;
+            }
+            proof {
+                assert reported_at(has_high, i as int);
+                assert timely(has_high, high_views, i as int + 1, view);
+                assert highest(has_high, high_views, i as int + 1) ==
+                    (if highest(has_high, high_views, i as int) <= reported as int {
+                        reported as int + 1
+                    } else { highest(has_high, high_views, i as int) });
             }
             maximum = match maximum {
                 Some(old_view) => Some(if reported > old_view { reported } else { old_view }),
                 None => Some(reported),
             };
+        } else {
+            proof {
+                assert !reported_at(has_high, i as int);
+                assert timely(has_high, high_views, i as int + 1, view);
+                assert highest(has_high, high_views, i as int + 1)
+                    == highest(has_high, high_views, i as int);
+            }
         }
         i += 1;
+    }
+    proof {
+        assert context == authority.expected;
+        assert has_high.len() == signers.len();
+        assert high_views.len() == signers.len();
     }
     match high_qc {
         None => maximum == None && high_bitmap.len() == 0 && high_aggregate.len() == 0,
@@ -215,7 +284,11 @@ fn committee_arithmetic_and_global_policy() {
     assert five == 4 && six == 5 && maximum == 21;
 }
 
-fn test_context() -> Context {
+#[contract_model("sha256:0bd0f5f1a1eae95156a4e4c22f751063a752b35345a60a74e7500dddd3c8f783")]
+fn test_context() -> Context
+    ensures result.height == 4 && result.epoch == 2
+    ensures result.instance == [1u8; 32] && result.epoch_context == [3u8; 32]
+{
     Context { instance: [1u8; 32], epoch: 2, epoch_context: [3u8; 32], height: 4 }
 }
 
@@ -289,12 +362,22 @@ fn bitmap_width_spare_bits_and_exact_count() {
     let mut i: usize = 0;
     while i < 85
         invariant i <= 85
+        invariant forall |j in 0..i| boundary[j] == 255
+        invariant forall |j in i..128| boundary[j] == 0
         decreases 85 - i
     {
         boundary[i] = 255;
         i += 1;
     }
     boundary[127] = 224;
+    proof {
+        counted(boundary, 127, 85);
+        assert votes(boundary, 127) == 680;
+        assert boundary[127] == 224;
+        assert popcount(224) == 3;
+        assert popcount(boundary[127] as int) == 3;
+        assert votes(boundary, 128) == 683;
+    }
     let last = exact_signers(1024, &boundary);
     let overflow = exact_signers(usize::MAX, &boundary);
     assert !zero && last && !overflow;
@@ -321,6 +404,14 @@ fn qc_requires_independent_height_epoch_and_instance() {
     qc.context = context;
     qc.context.instance[31] ^= 1;
     let instance = qc_shape(authority, qc, &bitmap, &aggregate);
+    proof {
+        assert accepted;
+        assert !wrong_size;
+        assert !height;
+        assert !epoch;
+        assert !digest;
+        assert !instance;
+    }
     assert accepted && !wrong_size && !height && !epoch && !digest && !instance;
 }
 

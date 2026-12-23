@@ -28,7 +28,15 @@ pub fn geometry(payload: usize, layout: DaLayout) -> Option<Shape> {
     if maximum.chunks > layout.max_chunks || maximum.encoded > 33554432 {
         return None;
     }
-    rs16::shape(payload, layout.data_shards, layout.parity_shards, layout.chunk_size)
+    match rs16::shape(payload, layout.data_shards, layout.parity_shards, layout.chunk_size) {
+        Some(g) => {
+            if g.chunks > layout.max_chunks || g.encoded > 33554432 {
+                return None;
+            }
+            Some(g)
+        }
+        None => None,
+    }
 }
 
 pub fn row_length(m: &Manifest, index: usize) -> Option<usize> {
@@ -218,19 +226,14 @@ pub fn verify(
         return None;
     }
     let row_prefix = statement(context, origin_view, &core_hash, &availability_digest, 1);
-    let mut m = Manifest {
-        chunks: count,
-        encoded_bytes: shape.encoded,
-        geometry: shape,
-        commitments: [0u8; 32768],
-    };
+    let mut commitments = [0u8; 32768];
     let mut row: usize = 0;
     while row < count
         invariant row <= count
         decreases count - row
     {
-        let size = match row_length(&m, row) {
-            Some(v) => v,
+        let size = match rs16::chunk_range(&shape, row) {
+            Some(span) => span.end - span.start,
             None => {
                 return None;
             }
@@ -254,7 +257,7 @@ pub fn verify(
             let index = 32 * row + i;
             let byte = data[start + 4 + index];
             suffix[8 + i] = byte;
-            m.commitments[index] = byte;
+            commitments[index] = byte;
             i += 1;
         }
         let mut hash = sha2::new();
@@ -267,7 +270,12 @@ pub fn verify(
         }
         row += 1;
     }
-    Some(m)
+    Some(Manifest {
+        chunks: count,
+        encoded_bytes: shape.encoded,
+        geometry: shape,
+        commitments: commitments,
+    })
 }
 
 #[test]

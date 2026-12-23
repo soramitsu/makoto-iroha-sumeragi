@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2027"
 
 [toolchain]
-makoto = "0.1.0"
+makoto = "0.2.0"
+proof_profile = "makoto-linear/4"
 
 [library]
 modules = ["sumeragi", "qc_wire", "da_manifest"]
@@ -17,3 +18,12 @@ sha2 = { path = "../sha2" }
 blake2 = { path = "../blake2" }
 iroha_primitives = { path = "../iroha_primitives" }
 iroha_crypto = { path = "../iroha_crypto" }
+
+[verification]
+memory_safety = "required"
+arithmetic_safety = "required"
+functional_correctness = "required"
+concurrency_safety = "required"
+verified_dependencies = true
+verified_codegen = false
+allow_unproven_assumptions = false

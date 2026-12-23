@@ -1,0 +1,18 @@
+lemma counted(bitmap: Seq<u8>, n: int, full: int)
+    requires 0 <= n <= bitmap.len() && 0 <= full
+    requires forall |j in 0..n| bitmap[j] == (if j < full { 255u8 } else { 0u8 })
+    ensures votes(bitmap, n) == 8 * (if n < full { n } else { full })
+    decreases n
+{
+    if n > 0 {
+        counted(bitmap, n - 1, full);
+        if n <= full {
+            assert bitmap[n - 1] == 255;
+            assert popcount(bitmap[n - 1] as int) == 8;
+            assert votes(bitmap, n) == 8 * n;
+        } else {
+            assert bitmap[n - 1] == 0;
+            assert votes(bitmap, n) == 8 * full;
+        }
+    }
+}
